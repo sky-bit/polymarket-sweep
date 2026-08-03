@@ -2,6 +2,7 @@ mod config;
 mod store;
 mod ws;
 mod signal;
+mod market_state;
 mod rules;
 mod broker;
 
