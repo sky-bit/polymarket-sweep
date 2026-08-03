@@ -1,0 +1,90 @@
+use anyhow::Result;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use std::collections::HashMap;
+
+const MARKET_WSS: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
+
+#[derive(Debug, Clone, Default)]
+pub struct OrderBook {
+    pub best_bid: f64,
+    pub best_ask: f64,
+}
+
+#[derive(Debug, Clone)]
+pub enum MarketEvent {
+    Book { asset_id: String, book: OrderBook },
+    MarketResolved { asset_id: String, winning_asset_id: String },
+}
+
+pub struct MarketFeed {
+    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+}
+
+impl MarketFeed {
+    pub async fn connect() -> Result<Self> {
+        let (ws, _) = tokio_tungstenite::connect_async(MARKET_WSS).await?;
+        Ok(Self { ws })
+    }
+
+    pub async fn subscribe(&mut self, assets: &[String]) -> Result<()> {
+        let msg = serde_json::json!({
+            "assets_ids": assets,
+            "type": "market",
+            "custom_feature_enabled": true,
+        });
+        self.ws.send(tokio_tungstenite::tungstenite::Message::Text(msg.to_string())).await?;
+        Ok(())
+    }
+
+    /// 阻塞读取下一条消息;对 PING 心跳自动响应;返回解析后的事件。
+    pub async fn recv(&mut self) -> Result<Option<MarketEvent>> {
+        loop {
+            if let Some(msg) = self.ws.next().await {
+                let msg = msg?;
+                if msg.is_ping() {
+                    self.ws.send(tokio_tungstenite::tungstenite::Message::Pong(vec![])).await?;
+                    continue;
+                }
+                let text = msg.to_text()?;
+                if text.trim() == "PONG" { continue; }
+                let v: Value = serde_json::from_str(text)?;
+                match v["event_type"].as_str() {
+                    Some("book") => {
+                        // NB: `unwrap_or(&vec![])` in the brief dangles (temporary
+                        // dropped while borrowed, E0716). Minimal adaptation: bind an
+                        // empty vec once and borrow it for both fallbacks.
+                        let empty: Vec<Value> = vec![];
+                        let bids = v["bids"].as_array().unwrap_or(&empty);
+                        let asks = v["asks"].as_array().unwrap_or(&empty);
+                        let best_bid = bids.iter().filter_map(|b| b["price"].as_str()?.parse::<f64>().ok()).fold(0.0, f64::max);
+                        let best_ask = asks.iter().filter_map(|a| a["price"].as_str()?.parse::<f64>().ok()).fold(1e9, f64::min);
+                        let book = OrderBook { best_bid, best_ask: if best_ask > 1e8 { 1.0 } else { best_ask } };
+                        return Ok(Some(MarketEvent::Book { asset_id: v["asset_id"].as_str().unwrap_or("").into(), book }));
+                    }
+                    Some("market_resolved") => {
+                        return Ok(Some(MarketEvent::MarketResolved {
+                            asset_id: v["asset_id"].as_str().unwrap_or("").into(),
+                            winning_asset_id: v["winning_asset_id"].as_str().unwrap_or("").into(),
+                        }));
+                    }
+                    _ => continue,
+                }
+            } else {
+                return Ok(None); // 连接关闭
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parse_book_event() {
+        let json = r#"{"event_type":"book","asset_id":"tok1","timestamp":1,"bids":[{"price":"0.50","size":"100"}],"asks":[{"price":"0.99","size":"50"}]}"#;
+        let ev: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(ev["event_type"], "book");
+        assert_eq!(ev["asks"][0]["price"], "0.99");
+    }
+}
