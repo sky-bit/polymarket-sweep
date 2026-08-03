@@ -1,11 +1,42 @@
-<!doctype html>
-<html lang="zh">
-  <head>
-    <meta charset="utf-8" />
-    <title>Polymarket Sweep 看板</title>
-  </head>
-  <body>
-    <h1>Polymarket Sweep</h1>
-    <p>看板前端由 Task 18 提供,此处为占位页面。</p>
-  </body>
-</html>
+<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
+<title>Polymarket 扫尾看板</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+<style>
+  body{font-family:system-ui;margin:20px;background:#0f1117;color:#e6e6e6}
+  .row{display:flex;gap:16px;flex-wrap:wrap}
+  .card{background:#1a1d27;border:1px solid #2a2f3d;border-radius:10px;padding:14px;flex:1;min-width:320px}
+  .kpis{display:flex;gap:24px;flex-wrap:wrap}
+  .kpi b{font-size:22px;display:block}
+  .pos{color:#3ddc84}.neg{color:#ff5d5d}
+</style></head><body>
+<h2>Polymarket 扫尾机器人 · 看板</h2>
+<div class="kpis" id="kpis"></div>
+<div class="row">
+  <div class="card"><h3>目标用户 · 3个月画像</h3><div id="userChart" style="height:300px"></div></div>
+  <div class="card"><h3>回测参数扫描 Top</h3><div id="btChart" style="height:300px"></div></div>
+</div>
+<div class="row">
+  <div class="card"><h3>我们 bot · 模拟盘 PnL</h3><div id="pnlChart" style="height:300px"></div></div>
+  <div class="card"><h3>信号/成交日志</h3><pre id="log" style="height:300px;overflow:auto;font-size:12px"></pre></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+let uc=echarts.init($('userChart')), bc=echarts.init($('btChart')), pc=echarts.init($('pnlChart'));
+async function load(){
+  const u = await (await fetch('/api/user/overview')).json();
+  $('kpis').innerHTML = `
+    <div class="kpi"><b class="${u.net_pnl>=0?'pos':'neg'}">$${u.net_pnl.toLocaleString()}</b>目标用户净盈亏</div>
+    <div class="kpi"><b>${(u.win_rate*100).toFixed(2)}%</b>胜率</div>
+    <div class="kpi"><b>${u.n_markets}</b>市场数</div>
+    <div class="kpi"><b>$${u.max_drawdown.toLocaleString()}</b>最大回撤</div>`;
+  uc.setOption({ xAxis:{type:'category',data:['净盈亏','平均赢','平均输']},
+    yAxis:{type:'value'},series:[{type:'bar',data:[u.net_pnl,u.avg_win,u.avg_loss]}]});
+  const bt = await (await fetch('/api/backtest/results')).json();
+  bc.setOption({ xAxis:{type:'value'}, yAxis:{type:'category',data:bt.slice(0,8).map(b=>JSON.stringify(b.params))},
+    series:[{type:'bar',data:bt.slice(0,8).map(b=>b.total_pnl)}]});
+  const p = await (await fetch('/api/paper/pnl')).json();
+  pc.setOption({ xAxis:{type:'value'}, yAxis:{type:'value'}, series:[{type:'line',data:p.map(x=>[x.ts,x.equity])}]});
+  $('log').textContent = '最近刷新: ' + new Date().toLocaleTimeString() + '  (看板自动轮询,数据来自 sweep.db)';
+}
+load(); setInterval(load, 10000);
+</script></body></html>
