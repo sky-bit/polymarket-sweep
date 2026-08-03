@@ -1,7 +1,6 @@
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use std::collections::HashMap;
 
 const MARKET_WSS: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
 
@@ -23,7 +22,7 @@ pub struct MarketFeed {
 
 impl MarketFeed {
     pub async fn connect() -> Result<Self> {
-        let (ws, _) = tokio_tungstenite::connect_async(MARKET_WSS).await?;
+        let ws = super::connect_wss(MARKET_WSS).await?;
         Ok(Self { ws })
     }
 
@@ -49,23 +48,25 @@ impl MarketFeed {
                 let text = msg.to_text()?;
                 if text.trim() == "PONG" { continue; }
                 let v: Value = serde_json::from_str(text)?;
-                match v["event_type"].as_str() {
+                // 服务器有时把 book 快照包成数组 [{...}],取首个元素再按对象解析。
+                let m = v.as_array().and_then(|a| a.first()).cloned().unwrap_or(v);
+                match m["event_type"].as_str() {
                     Some("book") => {
                         // NB: `unwrap_or(&vec![])` in the brief dangles (temporary
                         // dropped while borrowed, E0716). Minimal adaptation: bind an
                         // empty vec once and borrow it for both fallbacks.
                         let empty: Vec<Value> = vec![];
-                        let bids = v["bids"].as_array().unwrap_or(&empty);
-                        let asks = v["asks"].as_array().unwrap_or(&empty);
+                        let bids = m["bids"].as_array().unwrap_or(&empty);
+                        let asks = m["asks"].as_array().unwrap_or(&empty);
                         let best_bid = bids.iter().filter_map(|b| b["price"].as_str()?.parse::<f64>().ok()).fold(0.0, f64::max);
                         let best_ask = asks.iter().filter_map(|a| a["price"].as_str()?.parse::<f64>().ok()).fold(1e9, f64::min);
                         let book = OrderBook { best_bid, best_ask: if best_ask > 1e8 { 1.0 } else { best_ask } };
-                        return Ok(Some(MarketEvent::Book { asset_id: v["asset_id"].as_str().unwrap_or("").into(), book }));
+                        return Ok(Some(MarketEvent::Book { asset_id: m["asset_id"].as_str().unwrap_or("").into(), book }));
                     }
                     Some("market_resolved") => {
                         return Ok(Some(MarketEvent::MarketResolved {
-                            asset_id: v["asset_id"].as_str().unwrap_or("").into(),
-                            winning_asset_id: v["winning_asset_id"].as_str().unwrap_or("").into(),
+                            asset_id: m["asset_id"].as_str().unwrap_or("").into(),
+                            winning_asset_id: m["winning_asset_id"].as_str().unwrap_or("").into(),
                         }));
                     }
                     _ => continue,
@@ -86,5 +87,16 @@ mod tests {
         let ev: serde_json::Value = serde_json::from_str(json).unwrap();
         assert_eq!(ev["event_type"], "book");
         assert_eq!(ev["asks"][0]["price"], "0.99");
+    }
+
+    #[test]
+    fn book_snapshot_may_be_array_wrapped() {
+        // 实测服务器初始 book 快照常包成数组 [{...}],recv 须解包首个元素。
+        let json = r#"[{"event_type":"book","asset_id":"tok9","timestamp":1,"bids":[{"price":"0.10","size":"9"}],"asks":[{"price":"0.99","size":"5"}]}]"#;
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        let m = v.as_array().and_then(|a| a.first()).cloned().unwrap_or(v);
+        assert_eq!(m["event_type"], "book");
+        assert_eq!(m["asset_id"], "tok9");
+        assert_eq!(m["asks"][0]["price"], "0.99");
     }
 }
