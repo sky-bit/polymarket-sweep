@@ -36,7 +36,7 @@ impl LiveBroker {
 }
 
 impl Broker for LiveBroker {
-    fn place_buy(&mut self, _asset: &str, _size: f64, _price: f64) -> Result<Fill> {
+    fn place_buy(&mut self, _asset: &str, _size: f64, _price: f64, _available_size: f64) -> Result<Fill> {
         // 本期实现签名与请求构造逻辑,但不真正发送;mode=paper 时由上层不调用
         Err(anyhow!("live broker disabled (mode=paper)"))
     }

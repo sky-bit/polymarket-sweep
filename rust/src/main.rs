@@ -177,6 +177,7 @@ async fn roll_window(
     pb: &mut PaperBroker,
     old_ctx: &mut HashMap<String, (String, WindowState, String)>,
     ref_captured_at: &mut HashMap<String, i64>,
+    window_refs: &mut HashMap<(String, i64), (f64, i64)>,
     bought: &mut HashMap<String, (f64, f64, i64)>,
     new_bucket: i64,
 ) -> Result<bool> {
@@ -216,6 +217,10 @@ async fn roll_window(
             merged.insert(a.clone(), entry);
         }
     }
+    // 清理共享基准价表:某 (underlying, start_ts) 窗口的资产全部不在 ctx 时移除(防长期运行内存增长)。
+    window_refs.retain(|(underlying, start_ts), _| {
+        merged.values().any(|(_, w, _)| w.underlying == *underlying && w.start_ts == *start_ts)
+    });
     *old_ctx = merged;
     Ok(true)
 }
@@ -265,7 +270,7 @@ async fn main() -> Result<()> {
     let cfg_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/strategy.toml");
     let cfg = Config::load(cfg_path)?;
     let db_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../sweep.db");
-    let store = Store::open(db_path)?;
+    let mut store = Store::open(db_path)?;
     let mut risk = RiskState::new();
     tracing::info!("loaded config mode={} price_min={} entry_window_s={}",
                    cfg.broker.mode, cfg.strategy.price_min, cfg.strategy.entry_window_s);
@@ -294,6 +299,9 @@ async fn main() -> Result<()> {
     tracing::info!("paper broker seeded cash={starting_cash:.2}");
     let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new(); // asset -> (size, price, opened_ts)
     let mut ref_captured_at: HashMap<String, i64> = HashMap::new(); // asset -> 基准价捕获时刻
+    // (underlying, start_ts) -> (ref_price, captured_at):同一窗口 up/down 两 asset 共享同一
+    // 基准价与捕获时刻(否则各自在略有不同的时刻 capture,方向基线不一致)。见 Book 分支。
+    let mut window_refs: HashMap<(String, i64), (f64, i64)> = HashMap::new();
     let mut book_events: u64 = 0;
     let mut resolutions: u64 = 0;
     // 滚动重试节流:gamma 尚未创建新窗口市场时,避免每事件高频重试。
@@ -322,7 +330,7 @@ async fn main() -> Result<()> {
         let next_bucket_start = engine::bucket_start(now);
         if next_bucket_start != current_bucket_start && now - last_roll_attempt_ts >= 5 {
             last_roll_attempt_ts = now;
-            match roll_window(&mut feed, &cfg, &mut pb, &mut asset_to_ctx, &mut ref_captured_at, &mut bought, next_bucket_start).await {
+            match roll_window(&mut feed, &cfg, &mut pb, &mut asset_to_ctx, &mut ref_captured_at, &mut window_refs, &mut bought, next_bucket_start).await {
                 Ok(true) => {
                     current_bucket_start = next_bucket_start;
                     tracing::info!("now trading bucket {next_bucket_start}");
@@ -336,14 +344,46 @@ async fn main() -> Result<()> {
             MarketEvent::Book { asset_id, book } => {
                 book_events += 1;
                 let Some((cond, mut w, side)) = asset_to_ctx.get(&asset_id).cloned() else { continue };
+
+                // 共享基准价捕获:同一 (underlying, window_start) 的 up/down 两个 asset 共用同一个
+                // 基准价与捕获时刻(否则两者在略有不同的时刻各自 capture,方向基线不一致)。
+                if w.reference_price.is_none() {
+                    let ref_key = (w.underlying.clone(), w.start_ts);
+                    match window_refs.get(&ref_key).copied() {
+                        Some((rp, captured)) => {
+                            w.reference_price = Some(rp);
+                            ref_captured_at.insert(asset_id.clone(), captured);
+                            asset_to_ctx.insert(asset_id.clone(), (cond.clone(), w.clone(), side.clone()));
+                            tracing::info!(
+                                "ref price shared for {asset_id}: {rp:.2} @ {captured} (end_ts={})", w.end_ts,
+                            );
+                        }
+                        None => {
+                            let sym = symbol_for(&w.underlying);
+                            if let Some(p) = prices.lock().unwrap().get(&sym).copied() {
+                                w.reference_price = Some(p);
+                                window_refs.insert(ref_key, (p, now));
+                                ref_captured_at.insert(asset_id.clone(), now);
+                                asset_to_ctx.insert(asset_id.clone(), (cond.clone(), w.clone(), side.clone()));
+                                tracing::info!("ref price {sym}={p:.2} set for {asset_id} (side={side}, end_ts={})", w.end_ts);
+                            }
+                        }
+                    }
+                }
+
+                // 空盘口(无 asks)→ 无流动性,不交易(绝不回退到合成价格)。
+                let Some(ask) = book.best_ask else {
+                    tracing::debug!("{asset_id}: empty book, skipping");
+                    continue;
+                };
                 let entry_ok = (w.end_ts - now) <= cfg.strategy.entry_window_s
                     && (now - w.end_ts) <= SETTLE_LAG_S;
 
                 // 盘口事件计数日志:放在入场判定之前,保证冒烟测试可观测到收包(即使不在入场窗)。
                 if book_events <= 5 || book_events % 50 == 0 {
                     tracing::info!(
-                        "[book#{book_events}] {asset_id} side={side} ask={:.3} end_ts={} now={} in_window={entry_ok}",
-                        book.best_ask, w.end_ts, now,
+                        "[book#{book_events}] {asset_id} side={side} ask={ask:.3} ask_size={:.0} end_ts={} now={} in_window={entry_ok}",
+                        book.best_ask_size, w.end_ts, now,
                     );
                 }
                 // 每 200 个盘口事件打印一次 RTDS 行情快照,验证 Chainlink 价格确实在流入。
@@ -353,16 +393,6 @@ async fn main() -> Result<()> {
                     tracing::info!("rtds prices snapshot: {}", snap.join(", "));
                 }
 
-                // 首次见该窗口 → 记录 Chainlink 基准价(在任何入场判定之前,冒烟即可观测)。
-                if w.reference_price.is_none() {
-                    let sym = symbol_for(&w.underlying);
-                    if let Some(p) = prices.lock().unwrap().get(&sym).copied() {
-                        w.reference_price = Some(p);
-                        ref_captured_at.insert(asset_id.clone(), now);
-                        asset_to_ctx.insert(asset_id.clone(), (cond.clone(), w.clone(), side.clone()));
-                        tracing::info!("ref price {sym}={p:.2} set for {asset_id} (side={side}, end_ts={})", w.end_ts);
-                    }
-                }
                 let (Some(ref_price), Some(cl_now)) = (
                     w.reference_price,
                     prices.lock().unwrap().get(&symbol_for(&w.underlying)).copied(),
@@ -375,27 +405,32 @@ async fn main() -> Result<()> {
                 // 只买盘口 favorite(~price_min 的高价边,唯一可被此区间命中的一侧);低价边(败者,~0.01)
                 // 即使 chainlink 误判也绝不买。同时要求基准价足够早捕获(见 signal::entry_gate)。
                 let Some(ref_captured) = ref_captured_at.get(&asset_id).copied() else { continue };
-                if !entry_gate(book.best_ask, cfg.strategy.price_min, ref_captured, w.start_ts, w.end_ts) {
+                if !entry_gate(ask, cfg.strategy.price_min, ref_captured, w.start_ts, w.end_ts) {
                     continue;
                 }
 
-                match compute_signal(book.best_ask, cl_now, ref_price, cfg.strategy.price_min, &side) {
+                match compute_signal(ask, cl_now, ref_price, cfg.strategy.price_min, &side) {
                     SignalDecision::Buy { side } => {
                         match risk.check(&cfg.strategy, now, cfg.strategy.max_size_per_window) {
                             GateResult::Allow => {
-                                let f = match pb.place_buy(&asset_id, cfg.strategy.max_size_per_window, book.best_ask) {
+                                // 实际成交受盘口最优卖价档深度封顶(book.best_ask_size);
+                                // 空盘口(ask_size <= 0)→ place_buy 返回 Err,不成交。
+                                let f = match pb.place_buy(&asset_id, cfg.strategy.max_size_per_window, ask, book.best_ask_size) {
                                     Ok(f) => f,
                                     Err(e) => { tracing::warn!("place_buy failed: {e}"); continue; }
                                 };
-                                if let Err(e) = store.record_signal(now, &cond, &asset_id, &side, book.best_ask, cl_now, ref_price, "BUY", "dual-confirm") {
-                                    tracing::warn!("record_signal failed: {e}");
-                                }
-                                if let Err(e) = store.insert_fill(&Fill {
+                                // 原子写:BUY 信号 + fill 一次提交(失败整体回滚,不留半写状态)。
+                                let fill = Fill {
                                     ts: f.ts, condition_id: cond.clone(), asset: asset_id.clone(),
                                     side: "BUY".into(), size: f.size, price: f.price,
                                     outcome: side.clone(), window_end_ts: w.end_ts,
+                                };
+                                if let Err(e) = store.transaction(|conn| {
+                                    Store::record_signal_conn(conn, now, &cond, &asset_id, &side, ask, cl_now, ref_price, "BUY", "dual-confirm")?;
+                                    Store::insert_fill_conn(conn, &fill)?;
+                                    Ok(())
                                 }) {
-                                    tracing::warn!("insert_fill failed: {e}");
+                                    tracing::warn!("buy writes failed (rolled back): {e}");
                                 }
                                 bought.insert(asset_id.clone(), (f.size, f.price, f.ts));
                                 w.bought = true;
@@ -412,12 +447,19 @@ async fn main() -> Result<()> {
                     SignalDecision::Skip { reason } => tracing::debug!("skip {cond}: {reason}"),
                 }
             }
-            MarketEvent::MarketResolved { asset_id, winning_asset_id } => {
+            MarketEvent::MarketResolved { assets_ids, winning_asset_id } => {
                 resolutions += 1;
-                tracing::info!("resolved #{resolutions}: {asset_id} -> winning {winning_asset_id}");
-                if let Some((size, price, opened_ts)) = bought.remove(&asset_id) {
+                tracing::info!(
+                    "resolved #{resolutions}: winning {winning_asset_id} assets={}",
+                    assets_ids.join(","),
+                );
+                // 一个 market_resolved 覆盖窗口内全部 token(up/down);逐个结算 bought 中命中的
+                // 持仓。历史 bug:旧解析读单个 `asset_id`(事件里没有该字段 → 空串),导致
+                // bought.remove 永不命中、sim_pnl 始终为空 —— 现已改用 `assets_ids` 数组。
+                for asset_id in &assets_ids {
+                    let Some((size, price, opened_ts)) = bought.remove(asset_id) else { continue };
                     // 我们持有该 asset 的 shares:赢 = 每 share 返 $1;输 = 全损。
-                    let won = winning_asset_id == asset_id;
+                    let won = winning_asset_id == *asset_id;
                     let pnl = if won {
                         size * (1.0 - price)
                     } else {
@@ -429,27 +471,28 @@ async fn main() -> Result<()> {
                     // settle_cash 以买入前余额为输入,先加回本次成本。
                     pb.cash = settle_cash(pb.cash + size * price, size, price, won);
                     let equity = pb.cash;
-                    if let Err(e) = store.record_pnl(now, pnl, equity) {
-                        tracing::warn!("record_pnl failed: {e}");
-                    }
+                    // 原子写:pnl + SETTLE 信号 + position 一次提交(失败整体回滚)。
                     // SETTLE 行与 BUY 行共用真实 condition_id(从 ctx 查,可 join);
                     // 找不到 ctx 时现金仍入账,仅跳过 db 侧写(理论上不发生)。
-                    match asset_to_ctx.get(&asset_id) {
-                        Some((cond, _, side)) => {
-                            let status = if pnl >= 0.0 { "WON" } else { "LOST" };
-                            if let Err(e) = store.record_signal(now, cond, &asset_id, "SETTLE", price, 0.0, 0.0,
-                                                                status, &format!("pnl={pnl:.2}")) {
-                                tracing::warn!("record_signal(SETTLE) failed: {e}");
+                    let write_res = store.transaction(|conn| {
+                        Store::record_pnl_conn(conn, now, pnl, equity)?;
+                        match asset_to_ctx.get(asset_id) {
+                            Some((cond, _, side)) => {
+                                let status = if pnl >= 0.0 { "WON" } else { "LOST" };
+                                Store::record_signal_conn(conn, now, cond, asset_id, "SETTLE", price, 0.0, 0.0,
+                                                          status, &format!("pnl={pnl:.2}"))?;
+                                Store::upsert_position_conn(conn, cond, asset_id, side, size, price,
+                                                            status, opened_ts, now)?;
+                                tracing::info!("settle {cond} status={status} pnl={pnl:.2} cash={equity:.2}");
                             }
-                            if let Err(e) = store.upsert_position(cond, &asset_id, side, size, price,
-                                                                  status, opened_ts, now) {
-                                tracing::warn!("upsert_position failed: {e}");
-                            }
-                            tracing::info!("settle {cond} status={status} pnl={pnl:.2} cash={equity:.2}");
+                            None => tracing::warn!(
+                                "settle {asset_id}: no ctx; cash credited={equity:.2}, position not written"
+                            ),
                         }
-                        None => tracing::warn!(
-                            "settle {asset_id}: no ctx; cash credited={equity:.2}, position not written"
-                        ),
+                        Ok(())
+                    });
+                    if let Err(e) = write_res {
+                        tracing::warn!("settle writes failed (rolled back): {e}");
                     }
                 }
             }
@@ -625,7 +668,7 @@ mod tests {
         // 完整 roundtrip:10000 买入 100@0.99 → 9901;胜者结算(还原买入前 10000,
         // 赎回 $1/股)→ 10001 = 初始 + 0.01*size(净利 size*(1-price))。
         let mut b = PaperBroker { cash: 10000.0 };
-        b.place_buy("asset", 100.0, 0.99).unwrap();
+        b.place_buy("asset", 100.0, 0.99, 1000.0).unwrap();
         let cash = settle_cash(b.cash() + 100.0 * 0.99, 100.0, 0.99, true);
         assert!((cash - (10000.0 + 0.01 * 100.0)).abs() < 1e-6);
     }
@@ -634,7 +677,7 @@ mod tests {
     fn settle_cash_loss_net_full_loss() {
         // 10000 买入 100@0.99 → 9901;败者结算(赎回 0)→ 9901 = 初始 - 0.99*size(全损)。
         let mut b = PaperBroker { cash: 10000.0 };
-        b.place_buy("asset", 100.0, 0.99).unwrap();
+        b.place_buy("asset", 100.0, 0.99, 1000.0).unwrap();
         let cash = settle_cash(b.cash() + 100.0 * 0.99, 100.0, 0.99, false);
         assert!((cash - (10000.0 - 0.99 * 100.0)).abs() < 1e-6);
     }
@@ -653,7 +696,7 @@ mod tests {
     fn buy_then_settle_roundtrip_matches_pnl() {
         // place_buy + settle 的完整闭环:结算后现金 = 初始现金 + pnl(成本不双重扣除)。
         let mut b = PaperBroker { cash: 10000.0 };
-        let f = b.place_buy("asset", 100.0, 0.99).unwrap();
+        let f = b.place_buy("asset", 100.0, 0.99, 1000.0).unwrap();
         let pnl_win = 100.0 * (1.0 - f.price); // +1.0
         let cash_after_win = settle_cash(b.cash() + f.size * f.price, f.size, f.price, true);
         // 结算后 = 初始 + 净利(而非 初始 - 成本 + pnl,后者双重扣成本)。

@@ -18,13 +18,17 @@ type WsReader = SplitStream<WsStream>;
 #[derive(Debug, Clone, Default)]
 pub struct OrderBook {
     pub best_bid: f64,
-    pub best_ask: f64,
+    /// 最优卖价。盘口为空(无 asks)时置 `None` —— 空盘口 = 无流动性,不应成交。
+    /// 绝不回退到合成 1.0:即使 entry_gate 会拒绝 > price_min 的价,`None` 语义也更准确。
+    pub best_ask: Option<f64>,
+    /// 最优卖价档位的可成交量(book asks 该档 size)。空盘口为 0.0;fill 按其封顶。
+    pub best_ask_size: f64,
 }
 
 #[derive(Debug, Clone)]
 pub enum MarketEvent {
     Book { asset_id: String, book: OrderBook },
-    MarketResolved { asset_id: String, winning_asset_id: String },
+    MarketResolved { assets_ids: Vec<String>, winning_asset_id: String },
 }
 
 /// 构造增量订阅/退订帧(`operation` = "subscribe" | "unsubscribe")。
@@ -121,13 +125,33 @@ where
                                 let bids = m["bids"].as_array().unwrap_or(&empty);
                                 let asks = m["asks"].as_array().unwrap_or(&empty);
                                 let best_bid = bids.iter().filter_map(|b| b["price"].as_str()?.parse::<f64>().ok()).fold(0.0, f64::max);
-                                let best_ask = asks.iter().filter_map(|a| a["price"].as_str()?.parse::<f64>().ok()).fold(1e9, f64::min);
-                                let book = OrderBook { best_bid, best_ask: if best_ask > 1e8 { 1.0 } else { best_ask } };
+                                // 最优卖价 + 该档可成交量(asks 每档 {price, size}):取价格最小档的
+                                // (price, size)。空盘口 → best_ask=None、size=0.0(无流动性,不成交)。
+                                let mut best_ask: Option<(f64, f64)> = None;
+                                for a in asks {
+                                    let price = a["price"].as_str().and_then(|s| s.parse::<f64>().ok());
+                                    let size = a["size"].as_str().and_then(|s| s.parse::<f64>().ok());
+                                    if let (Some(p), Some(sz)) = (price, size) {
+                                        if best_ask.map_or(true, |(bp, _)| p < bp) {
+                                            best_ask = Some((p, sz));
+                                        }
+                                    }
+                                }
+                                let (best_ask_price, best_ask_size) =
+                                    best_ask.map_or((None, 0.0), |(p, sz)| (Some(p), sz));
+                                let book = OrderBook { best_bid, best_ask: best_ask_price, best_ask_size };
                                 return Ok(Some(MarketEvent::Book { asset_id: m["asset_id"].as_str().unwrap_or("").into(), book }));
                             }
                             Some("market_resolved") => {
+                                // 实测(2026-08-04)market_resolved 不携带单个 `asset_id`;
+                                // 真实字段是 `assets_ids`(数组,本次结算的所有 token)+ `winning_asset_id`
+                                // + `winning_outcome`。空 asset_id 曾导致 settle 分支永远无法匹配 bought。
+                                let assets_ids = m["assets_ids"]
+                                    .as_array()
+                                    .map(|arr| arr.iter().filter_map(|a| a.as_str().map(String::from)).collect())
+                                    .unwrap_or_default();
                                 return Ok(Some(MarketEvent::MarketResolved {
-                                    asset_id: m["asset_id"].as_str().unwrap_or("").into(),
+                                    assets_ids,
                                     winning_asset_id: m["winning_asset_id"].as_str().unwrap_or("").into(),
                                 }));
                             }
@@ -258,6 +282,74 @@ mod tests {
                 panic!("recv_loop returned unexpectedly: {res:?}");
             }
             _ = poll_result => { /* PING 已捕获 */ }
+        }
+    }
+
+    #[tokio::test]
+    async fn recv_loop_parses_book_best_ask_size() {
+        // book 事件解析:best_ask 取价格最小档,`best_ask_size` 取该档 size。
+        let (mut writer, _sent) = capture_sink();
+        let json = r#"{"event_type":"book","asset_id":"tok1","timestamp":1,"bids":[{"price":"0.50","size":"100"}],"asks":[{"price":"0.99","size":"40"},{"price":"1.00","size":"5"}]}"#;
+        let script = vec![Ok::<WsMessage, _>(WsMessage::Text(json.into()))];
+        let mut reader = futures_util::stream::iter(script);
+        let mut hb = hb_interval(std::time::Duration::from_secs(60));
+        hb.tick().await;
+        let result = tokio::select! {
+            res = recv_loop(&mut reader, &mut writer, &mut hb) => res,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => panic!("timeout"),
+        };
+        match result {
+            Ok(Some(MarketEvent::Book { asset_id, book })) => {
+                assert_eq!(asset_id, "tok1");
+                assert_eq!(book.best_ask, Some(0.99));
+                assert!((book.best_ask_size - 40.0).abs() < 1e-9);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn recv_loop_book_empty_asks_no_best_ask() {
+        // 空 asks → best_ask=None、best_ask_size=0.0:空盘口=无流动性,绝不回退合成 1.0。
+        let (mut writer, _sent) = capture_sink();
+        let json = r#"{"event_type":"book","asset_id":"tok2","timestamp":1,"bids":[{"price":"0.5","size":"10"}],"asks":[]}"#;
+        let script = vec![Ok::<WsMessage, _>(WsMessage::Text(json.into()))];
+        let mut reader = futures_util::stream::iter(script);
+        let mut hb = hb_interval(std::time::Duration::from_secs(60));
+        hb.tick().await;
+        let result = tokio::select! {
+            res = recv_loop(&mut reader, &mut writer, &mut hb) => res,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => panic!("timeout"),
+        };
+        match result {
+            Ok(Some(MarketEvent::Book { book, .. })) => {
+                assert_eq!(book.best_ask, None);
+                assert_eq!(book.best_ask_size, 0.0);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn recv_loop_parses_market_resolved_assets_ids() {
+        // 实测(2026-08-04)market_resolved 用 `assets_ids` 数组(非单个 `asset_id`)。
+        // 旧解析读到空 asset_id → settle 分支永远匹配不上 bought;此测试锁死新字段。
+        let (mut writer, _sent) = capture_sink();
+        let json = r#"{"event_type":"market_resolved","assets_ids":["tok1","tok2"],"winning_asset_id":"tok1","winning_outcome":"Up","timestamp":"123"}"#;
+        let script = vec![Ok::<WsMessage, _>(WsMessage::Text(json.into()))];
+        let mut reader = futures_util::stream::iter(script);
+        let mut hb = hb_interval(std::time::Duration::from_secs(60));
+        hb.tick().await;
+        let result = tokio::select! {
+            res = recv_loop(&mut reader, &mut writer, &mut hb) => res,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => panic!("timeout"),
+        };
+        match result {
+            Ok(Some(MarketEvent::MarketResolved { assets_ids, winning_asset_id })) => {
+                assert_eq!(assets_ids, vec!["tok1", "tok2"]);
+                assert_eq!(winning_asset_id, "tok1");
+            }
+            other => panic!("unexpected: {other:?}"),
         }
     }
 
