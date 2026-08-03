@@ -58,8 +58,9 @@ def run_rules_backtest(conn, rules):
                                  rules["price_min"])
     base_pnls, ruled_pnls = [], []
     base_loss = ruled_loss = 0
-    daily = {}       # day -> ruled pnl for daily stop
-    cooldown_until = {}  # day -> ts after which allowed
+    daily = {}         # day -> ruled pnl accumulated (for daily stop)
+    cooldown_until = {}  # day -> ts; windows earlier than this are skipped
+    stopped_days = set()  # days whose running loss already breached daily_stop
     for cid, items in win.items():
         total_cost = sum(i["usdc"] for i in items)
         redeemed = red_map.get(cid, 0.0)
@@ -73,16 +74,22 @@ def run_rules_backtest(conn, rules):
             continue
         capped = min(sum(i["usdc"] for i in items), rules["max_size_per_window"])
         day = items[0]["ts"] // 86400
+        # 当日亏损达阈值即停:该日已标记停止,当天后续窗口一律不再处理(不产生盈亏)
+        if day in stopped_days:
+            continue
+        # 亏损冷却:亏损窗口后跳过 cooldown_after_loss 个窗口(每窗按 300s 计)
         if rules["cooldown_after_loss"] and day in cooldown_until and items[0]["ts"] < cooldown_until[day]:
             continue
         rpnl = (redeemed / total_cost * capped) - capped if total_cost else 0.0
         daily[day] = daily.get(day, 0.0) + rpnl
         if rules["daily_stop"] > 0 and daily[day] < -rules["daily_stop"]:
-            daily[day] = 0.0  # 当日停止,把该窗口收益归零(近似)
-            rpnl = -capped
+            # 触发窗口按真实盈亏计入;标记该日停止,后续窗口当天不再处理
+            stopped_days.add(day)
         ruled_pnls.append(rpnl)
         if rpnl < -0.01:
             ruled_loss += 1
+            if rules["cooldown_after_loss"]:
+                cooldown_until[day] = items[0]["ts"] + rules["cooldown_after_loss"] * 300
     base = metrics.pnl_stats(base_pnls)
     # brief 测试断言 res["baseline"]["n_markets"];补进 baseline 供其断言
     base["n_markets"] = len(win)
