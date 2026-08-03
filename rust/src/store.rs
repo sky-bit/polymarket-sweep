@@ -58,12 +58,28 @@ impl Store {
         Ok(())
     }
 
+    /// 写入一条结算 PnL 记录。同一秒可能有两笔结算落地(ts = PK),冲突时
+    /// upsert:realized 累加(两笔都保留),equity 取最新一笔的余额。
     pub fn record_pnl(&self, ts: i64, realized: f64, equity: f64) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO sim_pnl (ts, realized, equity) VALUES (?1,?2,?3)",
+            "INSERT INTO sim_pnl (ts, realized, equity) VALUES (?1,?2,?3)
+             ON CONFLICT(ts) DO UPDATE SET realized = sim_pnl.realized + ?2, equity = ?3",
             rusqlite::params![ts, realized, equity],
         )?;
         Ok(())
+    }
+
+    /// 最近一次持久化的 equity(看板 equity 曲线的末点)。无记录时返回 None,
+    /// 用于 PaperBroker 进程重启时以此续作起始现金(避免每次重置回 $10,000)。
+    pub fn last_equity(&self) -> Result<Option<f64>> {
+        match self.conn.query_row(
+            "SELECT equity FROM sim_pnl ORDER BY ts DESC LIMIT 1",
+            [], |r| r.get(0),
+        ) {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn upsert_position(&self, condition_id: &str, asset: &str, side: &str, size: f64,
@@ -120,12 +136,26 @@ mod tests {
         store.conn.execute_batch(PNL_SCHEMA).unwrap();
         store.record_pnl(1000, 5.0, 10005.0).unwrap();
         store.record_pnl(1001, -3.0, 10002.0).unwrap();
+        // 同一秒两笔结算(ts=1001 冲突):realized 累加、equity 取最新,行数不增加。
+        store.record_pnl(1001, -1.0, 10001.0).unwrap();
         let (n, sum_realized, min_equity): (i64, f64, f64) = store.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(realized),0), COALESCE(MIN(equity),0) FROM sim_pnl",
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).unwrap();
-        assert_eq!(n, 2);
-        assert!((sum_realized - 2.0).abs() < 1e-9);
-        assert!((min_equity - 10002.0).abs() < 1e-9);
+        assert_eq!(n, 2); // 仍是 2 行:ts=1001 被 upsert 而非新增
+        assert!((sum_realized - 1.0).abs() < 1e-9); // 5 + (-3) + (-1)
+        assert!((min_equity - 10001.0).abs() < 1e-9); // equity 被最新值覆盖
+    }
+
+    #[test]
+    fn last_equity_none_then_latest() {
+        let store = Store::open(":memory:").unwrap();
+        store.conn.execute_batch(PNL_SCHEMA).unwrap();
+        // 空表 -> None(起始回退 $10,000)
+        assert!(store.last_equity().unwrap().is_none());
+        store.record_pnl(1000, 5.0, 10005.0).unwrap();
+        store.record_pnl(1002, -3.0, 10002.0).unwrap();
+        // 非空 -> 取 ts 最大行的 equity(1002 -> 10002.0)
+        assert_eq!(store.last_equity().unwrap(), Some(10002.0));
     }
 }

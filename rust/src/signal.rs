@@ -18,21 +18,29 @@ pub enum SignalDecision {
 /// favorite_side:盘口低价边("up"/"down")。Chainlink 方向:now < ref => down 赢;now > ref => up 赢。
 /// 盘口 favorite 判定:只买 ~price_min 的高价边(胜者),绝不买 ~0.01 的低价边(败者)。
 /// 两侧 ask 之和≈1,故 favorite_floor = price_min - gap 唯一地把 favorite 与败者分开。
-pub const FAVORITE_ASK_GAP: f64 = 0.05;
+/// gap=0.01 使成交价贴近回测口径(回测只统计 >=0.99 的成交),避免滑落到 0.94~0.98。
+pub const FAVORITE_ASK_GAP: f64 = 0.01;
 /// 基准价须在窗口结束前至少提前这么多秒捕获,方向信号才可信。
 /// 启动过晚(在最后 60s 内才首次见到窗口)时只看不买,避免 ref≈cl 的抛硬币方向。
 pub const REF_MIN_LEAD_S: i64 = 60;
+/// 基准价须在窗口开盘后这么短时间内捕获,方向信号才可信。
+/// 设计要求基准价在窗口开盘时刻采集;首包迟到 > REF_MAX_LAG_S 即视为错过开盘,
+/// 整窗跳过不买(基准可能已滞后数分钟)。
+pub const REF_MAX_LAG_S: i64 = 30;
 
 /// 纯函数入场门:盘口 favorite 在价内 `[price_min - FAVORITE_ASK_GAP, price_min]` ×
-/// 基准价捕获足够早(`ref_captured_at <= end_ts - REF_MIN_LEAD_S`)。
+/// 基准价在开盘后 `REF_MAX_LAG_S` 内捕获(`ref_captured_at <= start_ts + REF_MAX_LAG_S`)×
+/// 基准价离窗口结束足够早(`ref_captured_at <= end_ts - REF_MIN_LEAD_S`)。
+/// 三条同时满足才放行;错过开盘捕获(启动过晚/首包过晚)则整窗跳过。
 ///
-/// 注意:门控的是基准价相对 `end_ts` 的前置,而非相对 `now`;入场窗的结算滞后跨骑
+/// 注意:门控的是基准价相对 `start_ts`/`end_ts` 的前置,而非相对 `now`;入场窗的结算滞后跨骑
 /// (`end_ts - now <= entry_window_s && now - end_ts <= SETTLE_LAG_S`)由主循环保留。
-pub fn entry_gate(best_ask: f64, price_min: f64, ref_captured_at: i64, end_ts: i64) -> bool {
+pub fn entry_gate(best_ask: f64, price_min: f64, ref_captured_at: i64, start_ts: i64, end_ts: i64) -> bool {
     let favorite_floor = price_min - FAVORITE_ASK_GAP;
     let in_range = best_ask >= favorite_floor && best_ask <= price_min;
+    let ref_within_max_lag = ref_captured_at <= start_ts + REF_MAX_LAG_S;
     let ref_early_enough = ref_captured_at <= end_ts - REF_MIN_LEAD_S;
-    in_range && ref_early_enough
+    in_range && ref_within_max_lag && ref_early_enough
 }
 
 pub fn compute_signal(best_ask_favorite: f64, chainlink_now: f64, reference: f64,
@@ -118,41 +126,56 @@ mod tests {
         assert!(parse_window("btc-updown-xm-123").is_none()); // 时长非数字
     }
 
-    // --- entry_gate (review round 1): 盘口 favorite 价内 × 基准价足够早 ---
+    // --- entry_gate (final review): 盘口 favorite 价内 × 基准价开盘捕获 × 基准价提前量 ---
+    // 测试窗口:start_ts=1000, end_ts=1300(5 分钟);favorite_floor = 0.99 - 0.01 = 0.98。
 
     #[test]
     fn entry_gate_rejects_loser_ask() {
-        // 败者边 ~0.01,低于 favorite_floor = price_min - 0.05,绝不买
-        assert!(!entry_gate(0.01, 0.99, 1000, 1200));
+        // 败者边 ~0.01,低于 favorite_floor = price_min - 0.01,绝不买
+        assert!(!entry_gate(0.01, 0.99, 1010, 1000, 1300));
     }
 
     #[test]
     fn entry_gate_accepts_favorite_in_range() {
-        // favorite 0.99 ∈ [0.94, 0.99],且 ref 捕获早(200s 前)-> 接受
-        assert!(entry_gate(0.99, 0.99, 1000, 1200));
+        // favorite 0.99 ∈ [0.98, 0.99],ref 开盘后 10s 捕获(< REF_MAX_LAG_S=30)-> 接受
+        assert!(entry_gate(0.99, 0.99, 1010, 1000, 1300));
     }
 
     #[test]
     fn entry_gate_rejects_above_price_min() {
         // favorite 0.995 > price_min 0.99 -> 拒绝(等更优价)
-        assert!(!entry_gate(0.995, 0.99, 1000, 1200));
+        assert!(!entry_gate(0.995, 0.99, 1010, 1000, 1300));
+    }
+
+    #[test]
+    fn entry_gate_rejects_favorite_below_new_floor() {
+        // gap 0.05→0.01 后,0.95(旧区间 [0.94, 0.99] 内)已出价内 → 拒绝,成交价贴近回测口径
+        assert!(!entry_gate(0.95, 0.99, 1010, 1000, 1300));
     }
 
     #[test]
     fn entry_gate_rejects_ref_too_late() {
         // ref 捕获于结束前 59s(< REF_MIN_LEAD_S=60)-> 拒绝(ref≈cl 抛硬币方向)
-        assert!(!entry_gate(0.99, 0.99, 1200 - 59, 1200));
+        assert!(!entry_gate(0.99, 0.99, 1300 - 59, 1000, 1300));
     }
 
     #[test]
-    fn entry_gate_accepts_ref_early() {
-        // ref 捕获于结束前 120s(>= 60s)-> 接受
-        assert!(entry_gate(0.99, 0.99, 1200 - 120, 1200));
+    fn entry_gate_rejects_ref_too_stale_from_open() {
+        // ref 捕获于开盘后 60s(> REF_MAX_LAG_S=30),即便离结束还有 240s(lead 满足)
+        // 也拒绝 —— 基准已滞后,方向信号不可信。
+        assert!(!entry_gate(0.99, 0.99, 1060, 1000, 1300));
     }
 
     #[test]
-    fn entry_gate_accepts_ref_exactly_60s() {
-        // 边界:恰好 60s 前捕获(ref_captured_at == end_ts - REF_MIN_LEAD_S)-> 接受
-        assert!(entry_gate(0.99, 0.99, 1200 - 60, 1200));
+    fn entry_gate_accepts_ref_at_max_lag_boundary() {
+        // 边界:恰好开盘后 30s 捕获(ref_captured_at == start_ts + REF_MAX_LAG_S)-> 接受
+        assert!(entry_gate(0.99, 0.99, 1030, 1000, 1300));
+    }
+
+    #[test]
+    fn entry_gate_rejects_ref_not_early_enough_lead() {
+        // 短窗口(50s):start_ts=1150, end_ts=1200。ref 开盘后 20s(<=30 满足 max-lag)
+        // 但离结束仅 30s(< REF_MIN_LEAD_S=60)-> 拒绝 —— lead 约束仍独立生效。
+        assert!(!entry_gate(0.99, 0.99, 1170, 1150, 1200));
     }
 }

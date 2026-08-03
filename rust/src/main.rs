@@ -29,8 +29,8 @@ use ws::market::{MarketEvent, MarketFeed};
 use ws::rtds::PriceFeed;
 
 /// 结算滞后窗口:名义窗口结束后仍可能收到盘口(结算约滞后 ~30s),此窗口内仍可买。
-/// (favorite 价内判定与基准价前置常驻 signal::FAVORITE_ASK_GAP / REF_MIN_LEAD_S,
-/// 由 signal::entry_gate 统一判定。)
+/// (favorite 价内判定与基准价前置常驻 signal::FAVORITE_ASK_GAP / REF_MIN_LEAD_S /
+/// REF_MAX_LAG_S,由 signal::entry_gate 统一判定。)
 const SETTLE_LAG_S: i64 = 60;
 
 fn now_ts() -> i64 {
@@ -38,6 +38,19 @@ fn now_ts() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// 结算现金记账(纯函数):输入**买入前**的现金余额,返回结算后的现金余额。
+/// 买入已扣 `size*price`,结算按赎回价值入账:
+///   胜者:赎回 $1/股 → `cash + size*(1-price)`(净利)
+///   败者:赎回 $0   → `cash - size*price`(全损)
+/// 调用方当前现金是买入后的,需先把本次成本加回再调用。
+fn settle_cash(cash: f64, size: f64, price: f64, won: bool) -> f64 {
+    if won {
+        cash + size * (1.0 - price)
+    } else {
+        cash - size * price
+    }
 }
 
 #[tokio::main]
@@ -107,8 +120,11 @@ async fn main() -> Result<()> {
     });
     tracing::info!("subscribed RTDS to [{}]", syms.join(", "));
 
-    // 5) 主循环。
-    let mut pb = PaperBroker { cash: 10_000.0 };
+    // 5) 主循环。PaperBroker 以最近一次持久化的 equity 为起始现金,避免每次进程
+    //    重置回 $10,000 造成看板 equity 锯齿;无历史记录时回退初始 $10,000。
+    let starting_cash = store.last_equity()?.unwrap_or(10_000.0);
+    let mut pb = PaperBroker { cash: starting_cash };
+    tracing::info!("paper broker seeded cash={starting_cash:.2}");
     let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new(); // asset -> (size, price, opened_ts)
     let mut ref_captured_at: HashMap<String, i64> = HashMap::new(); // asset -> 基准价捕获时刻
     let mut book_events: u64 = 0;
@@ -168,7 +184,7 @@ async fn main() -> Result<()> {
                 // 只买盘口 favorite(~price_min 的高价边,唯一可被此区间命中的一侧);低价边(败者,~0.01)
                 // 即使 chainlink 误判也绝不买。同时要求基准价足够早捕获(见 signal::entry_gate)。
                 let Some(ref_captured) = ref_captured_at.get(&asset_id).copied() else { continue };
-                if !entry_gate(book.best_ask, cfg.strategy.price_min, ref_captured, w.end_ts) {
+                if !entry_gate(book.best_ask, cfg.strategy.price_min, ref_captured, w.start_ts, w.end_ts) {
                     continue;
                 }
 
@@ -210,14 +226,17 @@ async fn main() -> Result<()> {
                 tracing::info!("resolved {asset_id} -> winning {winning_asset_id}");
                 if let Some((size, price, opened_ts)) = bought.remove(&asset_id) {
                     // 我们持有该 asset 的 shares:赢 = 每 share 返 $1;输 = 全损。
-                    let pnl = if winning_asset_id == asset_id {
+                    let won = winning_asset_id == asset_id;
+                    let pnl = if won {
                         size * (1.0 - price)
                     } else {
                         -size * price
                     };
                     risk.record_result(now, pnl, &cfg.strategy);
-                    // 入账现金 + 写 sim_pnl(equity 曲线,看板读它)。
-                    pb.cash += pnl;
+                    // 入账现金:买入已扣 size*price,结算只补赎回价值(胜 +size / 败 +0),
+                    // 而非累加 pnl(否则成本被双重扣除,equity 端到端偏低)。
+                    // settle_cash 以买入前余额为输入,先加回本次成本。
+                    pb.cash = settle_cash(pb.cash + size * price, size, price, won);
                     let equity = pb.cash;
                     if let Err(e) = store.record_pnl(now, pnl, equity) {
                         tracing::warn!("record_pnl failed: {e}");
@@ -251,4 +270,51 @@ async fn main() -> Result<()> {
         !price_task.is_finished(),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settle_cash_win_net_profit() {
+        // 完整 roundtrip:10000 买入 100@0.99 → 9901;胜者结算(还原买入前 10000,
+        // 赎回 $1/股)→ 10001 = 初始 + 0.01*size(净利 size*(1-price))。
+        let mut b = PaperBroker { cash: 10000.0 };
+        b.place_buy("asset", 100.0, 0.99).unwrap();
+        let cash = settle_cash(b.cash() + 100.0 * 0.99, 100.0, 0.99, true);
+        assert!((cash - (10000.0 + 0.01 * 100.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn settle_cash_loss_net_full_loss() {
+        // 10000 买入 100@0.99 → 9901;败者结算(赎回 0)→ 9901 = 初始 - 0.99*size(全损)。
+        let mut b = PaperBroker { cash: 10000.0 };
+        b.place_buy("asset", 100.0, 0.99).unwrap();
+        let cash = settle_cash(b.cash() + 100.0 * 0.99, 100.0, 0.99, false);
+        assert!((cash - (10000.0 - 0.99 * 100.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn settle_cash_credits_redemption_not_pnl() {
+        // 直接验证记账口径:胜者入账 size(赎回价值),败者入账 0 —— 而非 pnl(0.01*size / -0.99*size)。
+        // 买入前 10000、买入后 9901,胜者结算应回到 10001(+100 赎回),败者保持 9901。
+        let won_cash = settle_cash(10000.0, 100.0, 0.99, true);
+        assert!((won_cash - 10001.0).abs() < 1e-6);
+        let lost_cash = settle_cash(10000.0, 100.0, 0.99, false);
+        assert!((lost_cash - 9901.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn buy_then_settle_roundtrip_matches_pnl() {
+        // place_buy + settle 的完整闭环:结算后现金 = 初始现金 + pnl(成本不双重扣除)。
+        let mut b = PaperBroker { cash: 10000.0 };
+        let f = b.place_buy("asset", 100.0, 0.99).unwrap();
+        let pnl_win = 100.0 * (1.0 - f.price); // +1.0
+        let cash_after_win = settle_cash(b.cash() + f.size * f.price, f.size, f.price, true);
+        // 结算后 = 初始 + 净利(而非 初始 - 成本 + pnl,后者双重扣成本)。
+        assert!((cash_after_win - (10000.0 + pnl_win)).abs() < 1e-6); // 10001.0
+        // 结算阶段只入账赎回价值:现金增量 = size(而非 pnl=1)。
+        assert!((cash_after_win - b.cash()).abs() - f.size < 1e-6); // 10001 - 9901 = 100
+    }
 }
