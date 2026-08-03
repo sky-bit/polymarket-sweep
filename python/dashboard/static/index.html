@@ -22,21 +22,41 @@
 <script>
 const $ = id => document.getElementById(id);
 let uc=echarts.init($('userChart')), bc=echarts.init($('btChart')), pc=echarts.init($('pnlChart'));
+async function getJSON(url){
+  try{
+    const res = await fetch(url);
+    if(!res.ok){ throw new Error('HTTP ' + res.status); }
+    return await res.json();
+  }catch(e){
+    $('log').textContent = '加载失败 ' + url + ' (' + e.message + ') · ' + new Date().toLocaleTimeString();
+    return null;
+  }
+}
 async function load(){
-  const u = await (await fetch('/api/user/overview')).json();
-  $('kpis').innerHTML = `
-    <div class="kpi"><b class="${u.net_pnl>=0?'pos':'neg'}">$${u.net_pnl.toLocaleString()}</b>目标用户净盈亏</div>
-    <div class="kpi"><b>${(u.win_rate*100).toFixed(2)}%</b>胜率</div>
-    <div class="kpi"><b>${u.n_markets}</b>市场数</div>
-    <div class="kpi"><b>$${u.max_drawdown.toLocaleString()}</b>最大回撤</div>`;
-  uc.setOption({ xAxis:{type:'category',data:['净盈亏','平均赢','平均输']},
-    yAxis:{type:'value'},series:[{type:'bar',data:[u.net_pnl,u.avg_win,u.avg_loss]}]});
-  const bt = await (await fetch('/api/backtest/results')).json();
-  bc.setOption({ xAxis:{type:'value'}, yAxis:{type:'category',data:bt.slice(0,8).map(b=>JSON.stringify(b.params))},
-    series:[{type:'bar',data:bt.slice(0,8).map(b=>b.total_pnl)}]});
-  const p = await (await fetch('/api/paper/pnl')).json();
-  pc.setOption({ xAxis:{type:'value'}, yAxis:{type:'value'}, series:[{type:'line',data:p.map(x=>[x.ts,x.equity])}]});
-  $('log').textContent = '最近刷新: ' + new Date().toLocaleTimeString() + '  (看板自动轮询,数据来自 sweep.db)';
+  try{
+    const u = await getJSON('/api/user/overview');
+    if(u){
+      $('kpis').innerHTML = `
+        <div class="kpi"><b class="${u.net_pnl>=0?'pos':'neg'}">$${u.net_pnl.toLocaleString()}</b>目标用户净盈亏</div>
+        <div class="kpi"><b>${(u.win_rate*100).toFixed(2)}%</b>胜率</div>
+        <div class="kpi"><b>${u.n_markets}</b>市场数</div>
+        <div class="kpi"><b>$${u.max_drawdown.toLocaleString()}</b>最大回撤</div>`;
+      uc.setOption({ xAxis:{type:'category',data:['净盈亏','平均赢','平均输']},
+        yAxis:{type:'value'},series:[{type:'bar',data:[u.net_pnl,u.avg_win,u.avg_loss]}]});
+    }
+    const bt = await getJSON('/api/backtest/results');
+    if(bt){
+      bc.setOption({ xAxis:{type:'value'}, yAxis:{type:'category',data:bt.slice(0,8).map(b=>b.params)},
+        series:[{type:'bar',data:bt.slice(0,8).map(b=>b.total_pnl)}]});
+    }
+    const p = await getJSON('/api/paper/pnl');
+    if(p){
+      pc.setOption({ xAxis:{type:'value'}, yAxis:{type:'value'}, series:[{type:'line',data:p.map(x=>[x.ts,x.equity])}]});
+    }
+    $('log').textContent = '最近刷新: ' + new Date().toLocaleTimeString() + '  (看板自动轮询,数据来自 sweep.db)';
+  }catch(e){
+    $('log').textContent = '看板异常: ' + e.message + ' · ' + new Date().toLocaleTimeString();
+  }
 }
 load(); setInterval(load, 10000);
 </script></body></html>
