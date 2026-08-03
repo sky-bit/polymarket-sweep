@@ -6,7 +6,7 @@ windows = ["5m"]
 price_min = 0.99
 entry_window_s = 3
 max_size_per_window = 250
-daily_stop = 100.0
+daily_stop = 0.0
 cooldown_after_loss = 0
 only_5m = true
 

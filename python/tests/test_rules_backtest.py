@@ -48,19 +48,22 @@ def test_entry_window_trim_empties_window():
     assert res["ruled"]["total_pnl"] == 0.0
     assert res["ruled"]["win_rate"] == 0.0
 
-def test_max_size_caps_pnl():
-    # capped pnl = redeemed/total_cost*cap - cap;cost=100, redeemed=110, cap=50
+def test_max_size_caps_shares():
+    # max_size 语义 = SHARES 而非 USDC 名义额:窗口累计 100 份/50 USDC(price=0.5),
+    # cap=80 份 → capped_shares=80, avg_price=0.5, capped_notional=40,
+    # rpnl = 60/50*40 - 40 = 8.0。
+    # (旧的 notional 口径: cap=min(50,80)=50 → rpnl=60/50*50-50=10.0,该断言可暴露旧逻辑)
     conn = sqlite3.connect(":memory:")
     rb.init(conn)
     _rows(conn, [
-        ('t1', 'c_cap', '1785000000', 'TRADE', 'BUY', 100.0, 100.0, 0.99, 'a',
+        ('t1', 'c_cap', '1785000000', 'TRADE', 'BUY', 100.0, 50.0, 0.5, 'a',
          '0', 'Up', 'B', 'btc-updown-5m-1785000000'),
-        ('t2', 'c_cap', '1785000300', 'REDEEM', '', 110.0, 110.0, 1.0, 'a',
+        ('t2', 'c_cap', '1785000300', 'REDEEM', '', 0.0, 60.0, 1.0, 'a',
          None, None, None, None),
     ])
-    res = rb.run_rules_backtest(conn, _default_rules(max_size_per_window=50))
+    res = rb.run_rules_backtest(conn, _default_rules(max_size_per_window=80))
     assert res["n_ruled_windows"] == 1
-    assert res["ruled"]["total_pnl"] == pytest.approx(5.0)  # 110/100*50 - 50
+    assert res["ruled"]["total_pnl"] == pytest.approx(8.0)  # 60/50*40 - 40
     assert res["ruled"]["n_wins"] == 1
 
 def test_daily_stop_skips_rest_of_day():

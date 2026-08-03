@@ -1,4 +1,5 @@
 import sys, pathlib
+import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from data import polymarket_api as api
 
@@ -36,3 +37,31 @@ def test_retry_on_500(monkeypatch):
     monkeypatch.setattr(api.requests, "get", fake_get)
     monkeypatch.setattr(api.time, "sleep", lambda s: None)
     assert api.get("https://x/") == "ok"
+
+def test_retry_on_connection_error(monkeypatch):
+    # 传输层异常(ConnectionError):重试两次后成功
+    n = {"i": 0}
+    class FakeOk:
+        status_code = 200
+        def json(self): return "ok"
+    def fake_get(url, params=None, timeout=None):
+        n["i"] += 1
+        if n["i"] < 3:
+            raise api.requests.exceptions.ConnectionError("conn down")
+        return FakeOk()
+    monkeypatch.setattr(api.requests, "get", fake_get)
+    monkeypatch.setattr(api.time, "sleep", lambda s: None)
+    assert api.get("https://x/") == "ok"
+    assert n["i"] == 3
+
+def test_connection_error_raises_after_retries(monkeypatch):
+    # 传输层异常持续:重试耗尽后抛出清晰的 RuntimeError,而非未绑定 r 的 NameError
+    calls = []
+    def fake_get(url, params=None, timeout=None):
+        calls.append(1)
+        raise api.requests.exceptions.ConnectionError("down")
+    monkeypatch.setattr(api.requests, "get", fake_get)
+    monkeypatch.setattr(api.time, "sleep", lambda s: None)
+    with pytest.raises(RuntimeError, match="GET .* failed"):
+        api.get("https://x/", retries=3)
+    assert len(calls) == 3
