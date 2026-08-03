@@ -27,12 +27,13 @@ def poll_once(max_rows=2000) -> int:
         return 0
     inserted = 0
     newest = start
-    offset = 0
+    cursor = start
     while True:
-        rows = get_activity(TARGET, start, end, limit=500, offset=offset)
+        rows = get_activity(TARGET, cursor, end, limit=500)
         if not rows:
             break
-        newest = max(newest, max(r["timestamp"] for r in rows))
+        page_max = max(r["timestamp"] for r in rows)
+        newest = max(newest, page_max)
         conn = db.connect()
         for r in rows:
             if not r.get("type"):
@@ -47,7 +48,14 @@ def poll_once(max_rows=2000) -> int:
         conn.commit(); conn.close()
         if len(rows) < 500:
             break
-        offset += 500
+        # Inclusive cursor: rows sharing the page's max timestamp are re-fetched on the
+        # next page and deduped by the PK (INSERT OR IGNORE), so no rows can be skipped
+        # even if new rows land between page fetches. No-progress guard: if the cursor
+        # cannot advance (e.g. 500 rows ALL sharing the same max timestamp with nothing
+        # newer), stop instead of looping forever.
+        if page_max <= cursor:
+            break
+        cursor = page_max
         time.sleep(0.3)
     if newest > start:
         set_last_ts(newest)
