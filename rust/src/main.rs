@@ -409,7 +409,7 @@ async fn main() -> Result<()> {
                     continue;
                 }
 
-                match compute_signal(ask, cl_now, ref_price, cfg.strategy.price_min, &side) {
+                match compute_signal(ask, cl_now, ref_price, cfg.strategy.price_min, &side, now, w.end_ts) {
                     SignalDecision::Buy { side } => {
                         match risk.check(&cfg.strategy, now, cfg.strategy.max_size_per_window) {
                             GateResult::Allow => {
@@ -444,7 +444,7 @@ async fn main() -> Result<()> {
                             GateResult::Reject { reason } => tracing::warn!("reject {cond}: {reason}"),
                         }
                     }
-                    SignalDecision::Skip { reason } => tracing::debug!("skip {cond}: {reason}"),
+                    SignalDecision::Skip { reason } => tracing::info!("skip {cond}: {reason}"),
                 }
             }
             MarketEvent::MarketResolved { assets_ids, winning_asset_id } => {

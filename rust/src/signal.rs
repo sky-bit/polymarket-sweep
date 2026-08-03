@@ -44,18 +44,25 @@ pub fn entry_gate(best_ask: f64, price_min: f64, ref_captured_at: i64, start_ts:
 }
 
 pub fn compute_signal(best_ask_favorite: f64, chainlink_now: f64, reference: f64,
-                      price_min: f64, favorite_side: &str) -> SignalDecision {
+                      price_min: f64, favorite_side: &str, now: i64, end_ts: i64) -> SignalDecision {
     if best_ask_favorite > price_min {
         return SignalDecision::Skip { reason: "book not at threshold".into() };
     }
     if reference <= 0.0 {
         return SignalDecision::Skip { reason: "no reference price".into() };
     }
+    // 结算滞后(post-end):盘口 favorite 已到价(<= price_min)本身就是结果信号 —— 成交价已确定,
+    // 不再依赖脆弱的实时 Chainlink 方向(RTDS 会把小价格四舍五入到 2 位小数,ref==cl 恒判为 up,
+    // 导致下行 favorite 被误杀)。这就是本 bot 在主机会中交易结束后 0.99 favorite 的修复。
+    if now > end_ts {
+        return SignalDecision::Buy { side: favorite_side.to_string() };
+    }
+    // 结束前(pre-end):保持双信号确认 —— 盘口 favorite × Chainlink 方向一致才买。
     let chainlink_winner = if chainlink_now >= reference { "up" } else { "down" };
     if chainlink_winner == favorite_side {
         SignalDecision::Buy { side: favorite_side.to_string() }
     } else {
-        SignalDecision::Skip { reason: "chainlink contradicts book".into() }
+        SignalDecision::Skip { reason: "chainlink contradicts book (pre-end)".into() }
     }
 }
 
@@ -72,16 +79,31 @@ mod tests {
 
     #[test]
     fn buy_when_book_and_chainlink_agree() {
-        // Down 是 favorite(best_ask 0.99),行情下行(now < ref) -> Buy Down
-        let d = compute_signal(0.99, 64000.0, 64010.0, 0.99, "down");
+        // 结束前(pre-end):Down 是 favorite(best_ask 0.99),行情下行(now < ref) -> Buy Down
+        let d = compute_signal(0.99, 64000.0, 64010.0, 0.99, "down", 100, 200);
         assert!(matches!(d, SignalDecision::Buy { side } if side == "down"));
     }
 
     #[test]
     fn skip_when_chainlink_contradicts() {
-        // favorite=Down 但行情上行 -> 跳过
-        let d = compute_signal(0.99, 64020.0, 64010.0, 0.99, "down");
+        // 结束前(pre-end):favorite=Down 但行情上行 -> 跳过
+        let d = compute_signal(0.99, 64020.0, 64010.0, 0.99, "down", 100, 200);
         assert!(matches!(d, SignalDecision::Skip{..}));
+    }
+
+    #[test]
+    fn post_end_buys_book_favorite_even_when_chainlink_flat() {
+        // 结算滞后(post-end):XRP 场景 —— RTDS 把价格四舍五入到 2 位小数,ref==cl=1.08,
+        // 旧逻辑恒判 up 从而误杀 down favorite。新逻辑:now > end_ts 直接信盘口 → Buy Down。
+        let d = compute_signal(0.99, 1.08, 1.08, 0.99, "down", 250, 200);
+        assert!(matches!(d, SignalDecision::Buy { side } if side == "down"));
+    }
+
+    #[test]
+    fn post_end_buys_book_favorite_regardless_of_direction() {
+        // 结算滞后(post-end):即使 chainlink 明确反对(up),盘口 down favorite 依然照买。
+        let d = compute_signal(0.99, 64020.0, 64010.0, 0.99, "down", 250, 200);
+        assert!(matches!(d, SignalDecision::Buy { side } if side == "down"));
     }
 
     #[test]
@@ -96,7 +118,7 @@ mod tests {
     #[test]
     fn skip_when_book_above_threshold() {
         assert!(matches!(
-            compute_signal(0.995, 64000.0, 64010.0, 0.99, "down"),
+            compute_signal(0.995, 64000.0, 64010.0, 0.99, "down", 100, 200),
             SignalDecision::Skip { .. }
         ));
     }
@@ -105,15 +127,15 @@ mod tests {
     fn skip_when_reference_missing() {
         // reference <= 0 -> 无基准价,跳过(即便盘口已到价)
         assert!(matches!(
-            compute_signal(0.99, 64000.0, 0.0, 0.99, "down"),
+            compute_signal(0.99, 64000.0, 0.0, 0.99, "down", 100, 200),
             SignalDecision::Skip { .. }
         ));
     }
 
     #[test]
     fn buy_at_equal_price_flat_market() {
-        // best_ask == price_min 视为到价;now == ref 时上边赢(>= 语义)
-        let d = compute_signal(0.99, 64010.0, 64010.0, 0.99, "up");
+        // best_ask == price_min 视为到价;now == ref 时上边赢(>= 语义)。pre-end 双信号确认。
+        let d = compute_signal(0.99, 64010.0, 64010.0, 0.99, "up", 100, 200);
         assert!(matches!(d, SignalDecision::Buy { side } if side == "up"));
     }
 
