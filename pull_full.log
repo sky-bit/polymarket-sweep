@@ -1,0 +1,212 @@
+2026-03-24: rows=314 trades=290
+2026-03-25: rows=1039 trades=969
+2026-03-26: rows=960 trades=871
+2026-03-27: rows=1154 trades=1089
+2026-03-28: rows=1222 trades=1126
+2026-03-29: rows=797 trades=691
+2026-03-30: rows=598 trades=531
+2026-03-31: rows=744 trades=695
+2026-04-01: rows=984 trades=827
+2026-04-02: rows=948 trades=847
+2026-04-03: rows=671 trades=557
+2026-04-04: rows=1054 trades=957
+2026-04-05: rows=1424 trades=1272
+2026-04-06: rows=729 trades=665
+2026-04-07: rows=942 trades=840
+2026-04-08: rows=851 trades=745
+2026-04-09: rows=1188 trades=1065
+2026-04-10: rows=1068 trades=922
+2026-04-11: rows=1181 trades=988
+2026-04-12: rows=1301 trades=1121
+2026-04-13: rows=957 trades=800
+2026-04-14: rows=1200 trades=1095
+2026-04-15: rows=1252 trades=1121
+2026-04-16: rows=990 trades=873
+2026-04-17: rows=1854 trades=1592
+2026-04-18: rows=1500 trades=1224
+2026-04-19: rows=2069 trades=1360
+2026-04-20: rows=1250 trades=881
+2026-04-21: rows=1377 trades=1200
+2026-04-22: rows=1393 trades=1201
+2026-04-23: rows=1331 trades=1168
+2026-04-24: rows=1331 trades=1154
+2026-04-25: rows=1274 trades=1071
+2026-04-26: rows=1495 trades=1270
+2026-04-27: rows=886 trades=744
+2026-04-28: rows=861 trades=747
+2026-04-29: rows=1303 trades=1138
+2026-04-30: rows=1383 trades=1216
+2026-05-01: rows=860 trades=737
+2026-05-02: rows=0 trades=0
+2026-05-03: rows=872 trades=731
+2026-05-04: rows=0 trades=0
+2026-05-05: rows=1499 trades=1356
+2026-05-06: rows=1533 trades=1355
+2026-05-07: rows=1477 trades=1322
+2026-05-08: rows=1262 trades=1118
+2026-05-09: rows=1371 trades=1234
+2026-05-10: rows=1502 trades=1307
+2026-05-11: rows=918 trades=782
+2026-05-12: rows=824 trades=714
+2026-05-13: rows=1084 trades=934
+2026-05-14: rows=1089 trades=908
+2026-05-15: rows=913 trades=808
+2026-05-16: rows=1113 trades=970
+2026-05-17: rows=951 trades=783
+2026-05-18: rows=891 trades=793
+2026-05-19: rows=1056 trades=968
+2026-05-20: rows=1345 trades=1187
+2026-05-21: rows=1292 trades=1118
+2026-05-22: rows=1076 trades=910
+Exception in thread Thread-319 (_readerthread):
+Traceback (most recent call last):
+  File "C:\Python314\Lib\threading.py", line 1082, in _bootstrap_inner
+    self._context.run(self.run)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "C:\Python314\Lib\threading.py", line 1024, in run
+    self._target(*self._args, **self._kwargs)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python314\Lib\subprocess.py", line 1613, in _readerthread
+    buffer.append(fh.read())
+                  ~~~~~~~^^
+UnicodeDecodeError: 'gbk' codec can't decode byte 0x93 in position 384885: illegal multibyte sequence
+  retry 0 the JSON object must be str, bytes or bytearray, not NoneType
+Exception in thread Thread-321 (_readerthread):
+Traceback (most recent call last):
+  File "C:\Python314\Lib\threading.py", line 1082, in _bootstrap_inner
+    self._context.run(self.run)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "C:\Python314\Lib\threading.py", line 1024, in run
+    self._target(*self._args, **self._kwargs)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python314\Lib\subprocess.py", line 1613, in _readerthread
+    buffer.append(fh.read())
+                  ~~~~~~~^^
+UnicodeDecodeError: 'gbk' codec can't decode byte 0x93 in position 384885: illegal multibyte sequence
+  retry 1 the JSON object must be str, bytes or bytearray, not NoneType
+Exception in thread Thread-323 (_readerthread):
+Traceback (most recent call last):
+  File "C:\Python314\Lib\threading.py", line 1082, in _bootstrap_inner
+    self._context.run(self.run)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "C:\Python314\Lib\threading.py", line 1024, in run
+    self._target(*self._args, **self._kwargs)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python314\Lib\subprocess.py", line 1613, in _readerthread
+    buffer.append(fh.read())
+                  ~~~~~~~^^
+UnicodeDecodeError: 'gbk' codec can't decode byte 0x93 in position 384885: illegal multibyte sequence
+  retry 2 the JSON object must be str, bytes or bytearray, not NoneType
+2026-05-23: rows=0 trades=0
+2026-05-24: rows=1607 trades=1358
+2026-05-25: rows=1077 trades=908
+2026-05-26: rows=917 trades=791
+2026-05-27: rows=1393 trades=1209
+2026-05-28: rows=1126 trades=966
+2026-05-29: rows=564 trades=487
+Exception in thread Thread-361 (_readerthread):
+Traceback (most recent call last):
+  File "C:\Python314\Lib\threading.py", line 1082, in _bootstrap_inner
+    self._context.run(self.run)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "C:\Python314\Lib\threading.py", line 1024, in run
+    self._target(*self._args, **self._kwargs)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python314\Lib\subprocess.py", line 1613, in _readerthread
+    buffer.append(fh.read())
+                  ~~~~~~~^^
+UnicodeDecodeError: 'gbk' codec can't decode byte 0x93 in position 319516: illegal multibyte sequence
+  retry 0 the JSON object must be str, bytes or bytearray, not NoneType
+Exception in thread Thread-363 (_readerthread):
+Traceback (most recent call last):
+  File "C:\Python314\Lib\threading.py", line 1082, in _bootstrap_inner
+    self._context.run(self.run)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "C:\Python314\Lib\threading.py", line 1024, in run
+    self._target(*self._args, **self._kwargs)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python314\Lib\subprocess.py", line 1613, in _readerthread
+    buffer.append(fh.read())
+                  ~~~~~~~^^
+UnicodeDecodeError: 'gbk' codec can't decode byte 0x93 in position 319516: illegal multibyte sequence
+  retry 1 the JSON object must be str, bytes or bytearray, not NoneType
+Exception in thread Thread-365 (_readerthread):
+Traceback (most recent call last):
+  File "C:\Python314\Lib\threading.py", line 1082, in _bootstrap_inner
+    self._context.run(self.run)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "C:\Python314\Lib\threading.py", line 1024, in run
+    self._target(*self._args, **self._kwargs)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python314\Lib\subprocess.py", line 1613, in _readerthread
+    buffer.append(fh.read())
+                  ~~~~~~~^^
+UnicodeDecodeError: 'gbk' codec can't decode byte 0x93 in position 319516: illegal multibyte sequence
+  retry 2 the JSON object must be str, bytes or bytearray, not NoneType
+2026-05-30: rows=500 trades=423
+2026-05-31: rows=1094 trades=970
+2026-06-01: rows=1061 trades=855
+2026-06-02: rows=1003 trades=867
+2026-06-03: rows=1195 trades=1049
+2026-06-04: rows=834 trades=730
+2026-06-05: rows=620 trades=540
+2026-06-06: rows=342 trades=270
+2026-06-07: rows=345 trades=275
+2026-06-08: rows=235 trades=179
+2026-06-09: rows=368 trades=302
+2026-06-10: rows=378 trades=318
+2026-06-11: rows=418 trades=349
+2026-06-12: rows=940 trades=786
+2026-06-13: rows=1054 trades=902
+2026-06-14: rows=1471 trades=1296
+2026-06-15: rows=1136 trades=983
+2026-06-16: rows=898 trades=782
+2026-06-17: rows=840 trades=750
+2026-06-18: rows=1117 trades=1034
+2026-06-19: rows=399 trades=344
+2026-06-20: rows=570 trades=512
+2026-06-21: rows=178 trades=137
+2026-06-22: rows=249 trades=189
+2026-06-23: rows=739 trades=668
+2026-06-24: rows=167 trades=130
+2026-06-25: rows=204 trades=164
+2026-06-26: rows=491 trades=462
+2026-06-27: rows=926 trades=864
+2026-06-28: rows=623 trades=574
+2026-06-29: rows=256 trades=210
+2026-06-30: rows=697 trades=628
+2026-07-01: rows=345 trades=287
+2026-07-02: rows=310 trades=254
+2026-07-03: rows=349 trades=298
+2026-07-04: rows=475 trades=414
+2026-07-05: rows=320 trades=256
+2026-07-06: rows=376 trades=335
+2026-07-07: rows=374 trades=338
+2026-07-08: rows=340 trades=233
+2026-07-09: rows=232 trades=168
+2026-07-10: rows=230 trades=182
+2026-07-11: rows=175 trades=128
+2026-07-12: rows=225 trades=160
+2026-07-13: rows=187 trades=146
+2026-07-14: rows=272 trades=221
+2026-07-15: rows=155 trades=116
+2026-07-16: rows=290 trades=231
+2026-07-17: rows=306 trades=250
+2026-07-18: rows=527 trades=453
+2026-07-19: rows=182 trades=140
+2026-07-20: rows=159 trades=135
+2026-07-21: rows=237 trades=187
+2026-07-22: rows=150 trades=102
+2026-07-23: rows=212 trades=149
+2026-07-24: rows=125 trades=94
+2026-07-25: rows=68 trades=43
+2026-07-26: rows=74 trades=45
+2026-07-27: rows=86 trades=65
+2026-07-28: rows=102 trades=73
+2026-07-29: rows=209 trades=173
+2026-07-30: rows=136 trades=102
+2026-07-31: rows=175 trades=140
+2026-08-01: rows=56 trades=39
+2026-08-02: rows=23 trades=18
+2026-08-03: rows=131 trades=109
+DONE days=133 errors=3
