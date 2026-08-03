@@ -75,8 +75,10 @@ def run_rules_backtest(conn, rules):
         # max_size_per_window 语义 = 每窗口最多买入的 SHARES(与 Rust 执行端传给 PaperBroker 的
         # 份额口径一致,校准结论才与真实执行一致)。窗口实际成交集合(trim 后)累计 win_shares 份、
         # 成本 win_cost;真实数据 usdc_size == size*price,故均价 avg_price = win_cost/win_shares
-        # 即份额加权均价。只买 capped_shares 份 → 名义投入 capped_notional = capped_shares * avg_price,
-        # 赎回按投入比例折算:rpnl = redeemed * capped_notional/win_cost - capped_notional。
+        # 即份额加权均价。只买 capped_shares 份 → 名义投入 capped_notional = capped_shares * avg_price。
+        # 折算分母必须用 FULL 窗口总成本 total_cost(trim 前):窗口总投资 = total_cost,赎回按
+        # 投入比例分配 rpnl = redeemed * capped_notional/total_cost - capped_notional。若用
+        # trim 后的 win_cost,当 trim 只留临收盘成交时 win_cost 很小,PnL 会被放大 10-60x。
         win_cost = sum(i["usdc"] for i in items)
         win_shares = sum(i["size"] for i in items)
         avg_price = (win_cost / win_shares) if win_shares else 0.0
@@ -89,7 +91,7 @@ def run_rules_backtest(conn, rules):
         # 亏损冷却:亏损窗口后跳过 cooldown_after_loss 个窗口(每窗按 300s 计)
         if rules["cooldown_after_loss"] and day in cooldown_until and items[0]["ts"] < cooldown_until[day]:
             continue
-        rpnl = (redeemed / win_cost * capped_notional) - capped_notional if win_cost else 0.0
+        rpnl = (redeemed / total_cost * capped_notional) - capped_notional if total_cost else 0.0
         daily[day] = daily.get(day, 0.0) + rpnl
         if rules["daily_stop"] > 0 and daily[day] < -rules["daily_stop"]:
             # 触发窗口按真实盈亏计入;标记该日停止,后续窗口当天不再处理

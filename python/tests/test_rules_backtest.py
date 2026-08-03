@@ -49,21 +49,28 @@ def test_entry_window_trim_empties_window():
     assert res["ruled"]["win_rate"] == 0.0
 
 def test_max_size_caps_shares():
-    # max_size 语义 = SHARES 而非 USDC 名义额:窗口累计 100 份/50 USDC(price=0.5),
-    # cap=80 份 → capped_shares=80, avg_price=0.5, capped_notional=40,
-    # rpnl = 60/50*40 - 40 = 8.0。
-    # (旧的 notional 口径: cap=min(50,80)=50 → rpnl=60/50*50-50=10.0,该断言可暴露旧逻辑)
+    # max_size 语义 = SHARES 而非 USDC 名义额;且 PnL 折算分母 = FULL 窗口成本(trim 前)。
+    # 同一窗口两笔成交(A 在 entry window 内保留,B 被 trim):
+    #   A: 80 份/40 USDC @0.5,距窗口结束 50s(entry_window_s=60 → 保留)
+    #   B: 20 份/10 USDC @0.5,距窗口结束 200s(→ 被 trim)
+    # total_cost=50(trim 前), win_cost=40, win_shares=80, redeemed=60
+    # cap=60 份 → capped_shares=60, avg_price=0.5, capped_notional=30
+    # rpnl = 60/50*30 - 30 = 6.0
+    # (buggy 用 trim 后 win_cost 折算:60/40*30-30=15,该断言可暴露 bug)
     conn = sqlite3.connect(":memory:")
     rb.init(conn)
     _rows(conn, [
-        ('t1', 'c_cap', '1785000000', 'TRADE', 'BUY', 100.0, 50.0, 0.5, 'a',
+        ('t1', 'c_cap', '1785000250', 'TRADE', 'BUY', 80.0, 40.0, 0.5, 'a',
          '0', 'Up', 'B', 'btc-updown-5m-1785000000'),
-        ('t2', 'c_cap', '1785000300', 'REDEEM', '', 0.0, 60.0, 1.0, 'a',
+        ('t2', 'c_cap', '1785000100', 'TRADE', 'BUY', 20.0, 10.0, 0.5, 'a',
+         '0', 'Up', 'B', 'btc-updown-5m-1785000000'),
+        ('t3', 'c_cap', '1785000300', 'REDEEM', '', 0.0, 60.0, 1.0, 'a',
          None, None, None, None),
     ])
-    res = rb.run_rules_backtest(conn, _default_rules(max_size_per_window=80))
+    res = rb.run_rules_backtest(conn, _default_rules(entry_window_s=60,
+                                                     max_size_per_window=60))
     assert res["n_ruled_windows"] == 1
-    assert res["ruled"]["total_pnl"] == pytest.approx(8.0)  # 60/50*40 - 40
+    assert res["ruled"]["total_pnl"] == pytest.approx(6.0)  # 60/50*30 - 30
     assert res["ruled"]["n_wins"] == 1
 
 def test_daily_stop_skips_rest_of_day():
