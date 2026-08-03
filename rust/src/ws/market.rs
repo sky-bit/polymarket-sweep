@@ -34,6 +34,7 @@ fn subscription_frame(operation: &str, assets: &[String]) -> Value {
         "assets_ids": assets,
         "operation": operation,
         "type": "market",
+        "custom_feature_enabled": true,
     })
 }
 
@@ -210,6 +211,7 @@ mod tests {
         let frame = subscription_frame("subscribe", &assets);
         assert_eq!(frame["operation"], "subscribe");
         assert_eq!(frame["type"], "market");
+        assert_eq!(frame["custom_feature_enabled"], true);
         assert_eq!(frame["assets_ids"], serde_json::json!(["tok_a", "tok_b"]));
     }
 
@@ -220,6 +222,7 @@ mod tests {
         let frame = subscription_frame("unsubscribe", &assets);
         assert_eq!(frame["operation"], "unsubscribe");
         assert_eq!(frame["type"], "market");
+        assert_eq!(frame["custom_feature_enabled"], true);
         assert_eq!(frame["assets_ids"], serde_json::json!(["tok_x"]));
     }
 
