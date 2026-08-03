@@ -28,10 +28,12 @@ use store::{Fill, Store};
 use ws::market::{MarketEvent, MarketFeed};
 use ws::rtds::rtds_loop;
 
-/// 结算滞后窗口:名义窗口结束后仍可能收到盘口(结算约滞后 ~30s),此窗口内仍可买。
+/// 结算滞后窗口:名义窗口结束后仍可能收到盘口与结算事件。实测 0.99 favorite 在名义
+/// 结束后 +22..+92s 出现(中位 +31.5s),故 SETTLE_LAG_S 取 95 覆盖该尾部;此窗口内仍可买
+/// (post-end 买入)并可收到 market_resolved 入账。
 /// (favorite 价内判定与基准价前置常驻 signal::FAVORITE_ASK_GAP / REF_MIN_LEAD_S /
 /// REF_MAX_LAG_S,由 signal::entry_gate 统一判定。)
-const SETTLE_LAG_S: i64 = 60;
+const SETTLE_LAG_S: i64 = 95;
 
 fn now_ts() -> i64 {
     std::time::SystemTime::now()
@@ -92,27 +94,32 @@ fn roll_assets(
     (merged, new_assets, stale_assets)
 }
 
-/// 判定旧窗口资产在滚动时是否应被**保留**等待结算:
-/// true 当且仅当持有未结算 bought 持仓、且当前时刻仍在结算滞后窗内(`now <= end_ts + settle_lag_s`)。
-/// 保留的资产继续订阅、留在 ctx,直到 market_resolved 到达(settle 分支入账)或结算窗过期(退回成本)。
-fn should_retain(bought: bool, now: i64, end_ts: i64, settle_lag_s: i64) -> bool {
-    bought && now <= end_ts + settle_lag_s
+/// 判定旧窗口资产在滚动时是否应被**保留**:
+/// true 当且仅当当前时刻仍在结算滞后窗内(`now <= end_ts + settle_lag_s`)。
+/// 旧窗口资产在结算窗内**无论是否已买入**都保留订阅与 ctx:
+///   - 未买入的保留,是为了在名义结束后继续接收盘口并买入 post-end 0.99 favorite
+///     (该 favorite 在 +22..+92s 出现,正是结算滞后窗口的覆盖区间);
+///   - 已买入的保留,是为了继续接收 market_resolved 事件,由 settle 分支入账。
+/// 结算窗过期后该资产才算真正 stale:有 bought 则退回成本(孤儿持仓),随后退订。
+fn should_retain(now: i64, end_ts: i64, settle_lag_s: i64) -> bool {
+    now <= end_ts + settle_lag_s
 }
 
 /// 滚动时 stale 旧窗口资产的三分类结果。
 struct RollStaleClass {
-    /// 需退订并移出 ctx 的资产:纯过期订阅 / 已结算(bought 已被 settle 分支移除)/ 孤儿持仓。
+    /// 需退订并移出 ctx 的资产:结算窗已过且无持仓 / 已结算(bought 已被 settle 分支移除)/ 孤儿持仓。
     to_unsub: Vec<String>,
-    /// 有未结算 bought 且仍在结算窗内 → 保留订阅与 ctx,继续接收 market_resolved 事件。
+    /// 仍在结算窗内(`now <= end_ts + settle_lag_s`)→ 保留订阅与 ctx:
+    /// 未买入的继续接收盘口以买入 post-end 0.99 favorite,已买入的继续收 market_resolved。
     retained: Vec<String>,
     /// 孤儿持仓(结算窗过期仍未结算)的退款总额,调用方应 `cash += refund`。
     refund: f64,
 }
 
-/// 对 stale 资产按 bought 持仓与结算窗分类(纯逻辑,便于单测):
-///   - 有未结算 bought 且 `now <= end_ts + settle_lag_s` → 保留(等 market_resolved 入账);
-///   - 有 bought 但结算窗已过(孤儿)→ 移出 bought、计入退款、退订;
-///   - 无 bought → 退订。
+/// 对 stale 资产按结算窗分类(纯逻辑,便于单测):
+///   - `now <= end_ts + settle_lag_s` → 保留(无论 bought 与否:未买入等 post-end favorite,
+///     已买入等 market_resolved 入账);
+///   - 结算窗已过:有 bought(孤儿)→ 移出 bought、计入退款、退订;无 bought → 直接退订。
 /// 副作用仅在 `bought` 上:移除被判为孤儿的持仓条目(保留/退订的都不动)。
 fn classify_stale(
     stale_assets: &[String],
@@ -126,14 +133,21 @@ fn classify_stale(
     let mut refund = 0.0;
     for a in stale_assets {
         let end_ts = old_ctx.get(a).map(|(_, w, _)| w.end_ts).unwrap_or(0);
-        match bought.get(a).copied() {
-            Some((size, price, opened_ts)) if should_retain(true, now, end_ts, settle_lag_s) => {
-                retained.push(a.clone());
-                tracing::info!(
+        if should_retain(now, end_ts, settle_lag_s) {
+            retained.push(a.clone());
+            match bought.get(a).copied() {
+                Some((size, price, opened_ts)) => tracing::info!(
                     "roll: retaining un-settled position {a} size={size} price={price:.3} opened_ts={opened_ts} end_ts={end_ts} (settle-window open until {})",
                     end_ts + settle_lag_s,
-                );
+                ),
+                None => tracing::info!(
+                    "roll: retaining old-window asset {a} without position (settle-window open until {}; waiting for post-end favorite)",
+                    end_ts + settle_lag_s,
+                ),
             }
+            continue;
+        }
+        match bought.get(a).copied() {
             Some((size, price, _opened_ts)) => {
                 bought.remove(a);
                 refund += size * price;
@@ -144,7 +158,7 @@ fn classify_stale(
             }
             None => {
                 to_unsub.push(a.clone());
-                tracing::debug!("roll: removing stale subscription {a} (no un-settled position)");
+                tracing::debug!("roll: removing stale subscription {a} (settle-window expired, no position)");
             }
         }
     }
@@ -153,9 +167,10 @@ fn classify_stale(
 
 /// 滚动到下一个 5-min bucket:重发现新窗口市场 → 增量订阅新资产、退订旧资产 → 替换 ctx。
 /// 新窗口尚无市场(gamma 尚未创建)时返回 Ok(false),调用方延迟重试,不动旧订阅。
-/// 旧窗口 stale 资产按 bought 持仓与结算窗分三类(见 `classify_stale`):
-/// 未结算且窗内的**保留**(不退订、留在 ctx,等 market_resolved 入账),孤儿持仓退订并退还成本,
-/// 其余(纯订阅 / 已结算)正常退订。结算滞后最长可达 SETTLE_LAG_S 之后,故滚动不再丢弃未结算持仓。
+/// 旧窗口 stale 资产按结算窗分类(见 `classify_stale`):结算窗内的**全部保留**(不退订、留在 ctx,
+/// 未买入的继续收盘口以买 post-end 0.99 favorite,已买入的等 market_resolved 入账),
+/// 孤儿持仓退订并退还成本,其余(窗已过 / 已结算)正常退订。结算滞后最长可达 SETTLE_LAG_S 之后,
+/// 故滚动既不丢弃未结算持仓,也不丢弃仍可能买入的未持仓旧窗口资产。
 async fn roll_window(
     feed: &mut MarketFeed,
     cfg: &Config,
@@ -503,26 +518,29 @@ mod tests {
     }
 
     #[test]
-    fn should_retain_keeps_bought_within_settlement_lag() {
-        // 有 bought 且结算窗未过(闭区间)→ 保留等待 market_resolved。
-        assert!(should_retain(true, 60, 60, 60));   // now == end_ts
-        assert!(should_retain(true, 119, 60, 60));  // 窗内
-        assert!(should_retain(true, 120, 60, 60));  // now == end_ts + settle_lag_s 边界
+    fn should_retain_keeps_within_settlement_lag() {
+        // 结算窗未过(闭区间)→ 保留。保留不再要求 bought:未买入的旧窗口资产也要留着
+        // 等 post-end 0.99 favorite,已买入的等 market_resolved 入账。
+        assert!(should_retain(60, 60, 95));   // now == end_ts
+        assert!(should_retain(154, 60, 95));  // 窗内
+        assert!(should_retain(155, 60, 95));  // now == end_ts + settle_lag_s 边界
     }
 
     #[test]
-    fn should_retain_retires_bought_past_lag() {
-        // 有 bought 但结算窗已过 → 退役(孤儿持仓退款)。
-        assert!(!should_retain(true, 121, 60, 60));
-        assert!(!should_retain(true, 1000, 60, 60));
+    fn should_retain_retires_past_lag() {
+        // 结算窗已过 → 退役(孤儿持仓退款 / 纯订阅退订)。
+        assert!(!should_retain(156, 60, 95));
+        assert!(!should_retain(1000, 60, 95));
     }
 
     #[test]
-    fn should_retain_removes_not_bought() {
-        // 无 bought(纯过期订阅,或已结算)→ 移除。
-        assert!(!should_retain(false, 60, 60, 60));
-        assert!(!should_retain(false, 100, 60, 60));
-        assert!(!should_retain(false, 0, 60, 60));
+    fn should_retain_holds_unbought_through_lag_for_post_end_buy() {
+        // 核心修复的判定层:0.99 favorite 名义结束后 +22..+92s 出现(中位 +31.5s),
+        // 未买入的旧窗口资产只要还在结算窗内就必须保留订阅,否则 favorite 一出现就被退订漏买。
+        assert!(should_retain(60, 60, 95));    // 结束时刻
+        assert!(should_retain(91, 60, 95));    // +31s(中位出现点)
+        assert!(should_retain(152, 60, 95));   // +92s(实测尾点)
+        assert!(!should_retain(160, 60, 95));  // +100s 已过窗 → 退订
     }
 
     #[test]
@@ -554,16 +572,52 @@ mod tests {
 
     #[test]
     fn classify_stale_removes_settled_assets_with_no_bought() {
-        // 已结算资产(bought 已被 settle 分支移除)→ 无 bought → 直接退订,无退款。
+        // 已结算资产(bought 已被 settle 分支移除)→ 结算窗过(now=500 > end_ts=400+60)→ 直接退订,无退款。
         let old = HashMap::from([
             ("settled".into(), ("c1".to_string(), ws(100, Some(0.5), true), "up".to_string())),
         ]);
         let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new();
         let stale: Vec<String> = vec!["settled".into()];
-        let cls = classify_stale(&stale, &old, &mut bought, 150, 60);
+        let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
         assert_eq!(cls.to_unsub, vec!["settled"]);
         assert!(cls.retained.is_empty());
         assert_eq!(cls.refund, 0.0);
+    }
+
+    #[test]
+    fn classify_stale_retains_unbought_within_lag_for_post_end_buy() {
+        // 核心修复:未买入的旧窗口资产在结算窗内**保留**(为了买名义结束后 +22..+92s 才出现的
+        // 0.99 favorite),结算窗过后才退订;已买入 + 窗内保留等结算,已买入 + 窗过 = 孤儿退款。
+        // ws(start) → end_ts = start + 300,三条 asset 的 end_ts 均为 300。
+        let old = HashMap::from([
+            ("not_bought_fav".into(), ("c1".to_string(), ws(0, Some(0.5), false), "up".to_string())),
+            ("bought_fav".into(), ("c2".to_string(), ws(0, Some(0.5), true), "up".to_string())),
+            ("not_bought_stale".into(), ("c3".to_string(), ws(0, None, false), "down".to_string())),
+        ]);
+        // now=350, settle_lag=95:窗内(end_ts+95=395)→ 全部保留,即使未买入。
+        let stale: Vec<String> = vec!["not_bought_fav".into(), "bought_fav".into(), "not_bought_stale".into()];
+        let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::from([
+            ("bought_fav".into(), (250.0, 0.99, 280)),
+        ]);
+        let cls = classify_stale(&stale, &old, &mut bought, 350, 95);
+        let mut retained = cls.retained.clone();
+        retained.sort();
+        assert_eq!(retained, vec!["bought_fav", "not_bought_fav", "not_bought_stale"]);
+        assert!(cls.to_unsub.is_empty());
+        assert_eq!(cls.refund, 0.0);
+        assert!(bought.contains_key("bought_fav"));
+
+        // 同一批资产,now=396 已过窗(> 395)→ 未买入的退订,已买入的孤儿退款 size*price。
+        let mut bought2: HashMap<String, (f64, f64, i64)> = HashMap::from([
+            ("bought_fav".into(), (250.0, 0.99, 280)),
+        ]);
+        let cls2 = classify_stale(&stale, &old, &mut bought2, 396, 95);
+        let mut to_unsub2 = cls2.to_unsub.clone();
+        to_unsub2.sort();
+        assert_eq!(to_unsub2, vec!["bought_fav", "not_bought_fav", "not_bought_stale"]);
+        assert!(cls2.retained.is_empty());
+        assert!((cls2.refund - 250.0 * 0.99).abs() < 1e-6);
+        assert!(!bought2.contains_key("bought_fav"));
     }
 
     #[test]
