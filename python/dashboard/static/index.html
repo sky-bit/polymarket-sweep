@@ -1,62 +1,526 @@
-<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
-<title>Polymarket 扫尾看板</title>
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>扫尾 · SWEEP TERMINAL</title>
 <script src="/static/echarts.min.js"></script>
 <style>
-  body{font-family:system-ui;margin:20px;background:#0f1117;color:#e6e6e6}
-  .row{display:flex;gap:16px;flex-wrap:wrap}
-  .card{background:#1a1d27;border:1px solid #2a2f3d;border-radius:10px;padding:14px;flex:1;min-width:320px}
-  .kpis{display:flex;gap:24px;flex-wrap:wrap}
-  .kpi b{font-size:22px;display:block}
-  .pos{color:#3ddc84}.neg{color:#ff5d5d}
-</style></head><body>
-<h2>Polymarket 扫尾机器人 · 看板</h2>
-<div class="kpis" id="kpis"></div>
-<div class="row">
-  <div class="card"><h3>目标用户 · 3个月画像</h3><div id="userChart" style="height:300px"></div></div>
-  <div class="card"><h3>回测参数扫描 Top</h3><div id="btChart" style="height:300px"></div></div>
-</div>
-<div class="row">
-  <div class="card"><h3>我们 bot · 模拟盘 PnL</h3><div id="pnlChart" style="height:300px"></div></div>
-  <div class="card"><h3>信号/成交日志</h3><pre id="log" style="height:300px;overflow:auto;font-size:12px"></pre></div>
-</div>
+:root{
+  --bg:#0B0E14;
+  --panel:#141922;
+  --panel2:#1B2330;
+  --line:#232C3C;
+  --ink:#E7EAF2;
+  --muted:#8B93A7;
+  --amber:#E8B84B;
+  --teal:#5FD4C8;
+  --win:#3DDC84;
+  --loss:#FF5D6C;
+  --mono:"SF Mono","Cascadia Code","JetBrains Mono",Consolas,"Courier New",monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+}
+*{box-sizing:border-box}
+html{color-scheme:dark}
+body{
+  margin:0;
+  background:var(--bg);
+  background-image:radial-gradient(1100px 480px at 50% -12%, #141C2B 0%, var(--bg) 62%);
+  background-attachment:fixed;
+  color:var(--ink);
+  font-family:var(--sans);
+  font-size:14px;
+  line-height:1.5;
+  padding:18px 20px 28px;
+}
+:focus-visible{outline:2px solid var(--amber); outline-offset:2px; border-radius:3px}
+.num{font-family:var(--mono); font-variant-numeric:tabular-nums; letter-spacing:.02em}
+
+/* ---------- top bar ---------- */
+.topbar{
+  display:flex; align-items:center; justify-content:space-between;
+  gap:14px; flex-wrap:wrap;
+  padding-bottom:14px; margin-bottom:16px;
+  border-bottom:1px solid var(--line);
+}
+.brand{display:flex; align-items:baseline; gap:10px}
+.brand-cn{font-size:19px; font-weight:600; letter-spacing:.1em}
+.sweep-dot{color:var(--amber); font-weight:700}
+.brand-en{font-size:11px; font-weight:600; letter-spacing:.34em; color:var(--muted); text-transform:uppercase}
+.topbar-right{display:flex; align-items:center; gap:10px; flex-wrap:wrap}
+.chip{
+  display:inline-flex; align-items:center; gap:8px;
+  font-family:var(--mono); font-size:11.5px; color:var(--muted);
+  border:1px solid var(--line); background:var(--panel);
+  padding:6px 12px; border-radius:999px; white-space:nowrap;
+}
+.chip.live{color:var(--teal); border-color:rgba(95,212,200,.38)}
+.pulse{width:7px; height:7px; border-radius:50%; background:var(--teal); display:inline-block; animation:pulse 2.4s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
+
+/* ---------- KPI strip ---------- */
+.kpis{
+  display:flex; margin-bottom:16px;
+  border:1px solid var(--line); background:var(--panel); border-radius:8px;
+}
+.kpi-group{flex:1; padding:14px 16px; min-width:0}
+.kpi-group + .kpi-group{border-left:1px solid var(--line)}
+.group-label{
+  display:flex; align-items:baseline; gap:8px;
+  font-size:11px; font-weight:600; letter-spacing:.16em; color:var(--muted); text-transform:uppercase;
+  margin-bottom:12px;
+}
+.group-label .sub{font-size:10px; letter-spacing:.08em; text-transform:none; opacity:.65}
+.kpi-row{display:grid; grid-template-columns:repeat(auto-fit,minmax(108px,1fr)); gap:10px}
+.kpi{display:flex; flex-direction:column; gap:3px; min-width:0}
+.kpi-label{font-size:11px; color:var(--muted); letter-spacing:.06em; white-space:nowrap}
+.kpi-val{font-family:var(--mono); font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; line-height:1.15; white-space:nowrap}
+.kpi-val.pos{color:var(--win)}
+.kpi-val.neg{color:var(--loss)}
+.kpi-val.amber{color:var(--amber)}
+.kpi-val.dim{color:var(--muted)}
+
+/* ---------- main grid ---------- */
+.grid{
+  display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1fr);
+  gap:16px; margin-bottom:16px; align-items:stretch;
+}
+.panel{
+  border:1px solid var(--line); background:var(--panel); border-radius:8px;
+  min-width:0; display:flex; flex-direction:column;
+}
+.panel-head{
+  display:flex; align-items:baseline; justify-content:space-between; gap:8px;
+  padding:12px 16px; border-bottom:1px solid var(--line);
+}
+.panel-head h2{margin:0; font-size:12px; font-weight:600; letter-spacing:.14em; color:var(--ink); text-transform:uppercase}
+.panel-sub{font-size:10.5px; color:var(--muted); letter-spacing:.04em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.chart{height:224px; min-height:190px; flex:none}
+.col-c{display:flex; flex-direction:column; gap:16px; min-width:0}
+.col-c .panel{flex:1}
+
+/* target-user compact stats */
+.stats-block{display:flex; border-top:1px solid var(--line); margin-top:auto}
+.stat{flex:1; padding:11px 14px; min-width:0}
+.stat + .stat{border-left:1px solid var(--line)}
+.stat-label{display:block; font-size:10.5px; color:var(--muted); letter-spacing:.06em; margin-bottom:4px}
+.stat-val{font-family:var(--mono); font-size:15px; font-weight:600; font-variant-numeric:tabular-nums; white-space:nowrap}
+.stat-val.amber{color:var(--amber)}
+
+/* sweep ledger */
+.ledger-body{
+  font-family:var(--mono); font-size:12px;
+  padding:6px 16px 10px; overflow:auto; max-height:206px; min-height:120px;
+}
+.ledger-row{
+  display:flex; align-items:center; gap:14px;
+  padding:6px 0; border-bottom:1px dashed var(--line); white-space:nowrap;
+}
+.ledger-row:last-child{border-bottom:none}
+.l-time{color:var(--muted)}
+.l-win{color:var(--win); font-weight:700}
+.l-loss{color:var(--loss); font-weight:700}
+.l-label{color:var(--ink)}
+.l-edge{color:var(--amber); font-weight:600}
+.l-amt{font-weight:700}
+.l-amt.win{color:var(--win)}
+.l-amt.loss{color:var(--loss)}
+.ledger-note{
+  font-family:var(--mono); font-size:10px; color:var(--muted); opacity:.75;
+  padding:0 16px 12px;
+}
+.tag{
+  font-family:var(--mono); font-size:10px; letter-spacing:.1em;
+  padding:2px 8px; border-radius:3px; border:1px solid;
+}
+.tag.demo{color:var(--muted); border-color:var(--line); background:var(--panel2)}
+.tag.live{color:var(--teal); border-color:rgba(95,212,200,.4); background:rgba(95,212,200,.08)}
+
+/* ---------- bottom rail ---------- */
+.rail{
+  display:flex; align-items:flex-start; gap:14px;
+  border:1px solid var(--line); background:var(--panel); border-radius:8px;
+  padding:11px 14px; min-height:42px;
+}
+.rail-label{
+  flex-shrink:0; padding-top:2px;
+  font-size:11px; font-weight:600; letter-spacing:.14em; color:var(--muted); text-transform:uppercase;
+}
+.rail-log{
+  font-family:var(--mono); font-size:12px; color:var(--muted);
+  margin:0; white-space:pre-wrap; word-break:break-word;
+}
+.rail-log .ok{color:var(--teal)}
+.rail-log .err{color:var(--loss)}
+
+/* ---------- responsive ---------- */
+@media(max-width:1120px){
+  .grid{grid-template-columns:1fr}
+}
+@media(max-width:720px){
+  body{padding:14px 12px 22px}
+  .kpis{flex-direction:column}
+  .kpi-group + .kpi-group{border-left:none; border-top:1px solid var(--line)}
+  .kpi-val{font-size:19px}
+}
+@media (prefers-reduced-motion: reduce){
+  .pulse{animation:none}
+  *{transition:none !important}
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-cn">扫尾</span><span class="sweep-dot">·</span>
+    <span class="brand-en">Sweep Terminal</span>
+  </div>
+  <div class="topbar-right">
+    <span class="chip live" role="status" tabindex="0" title="FastAPI :8000 · 模拟盘每 10s 轮询"><span class="pulse"></span>模拟盘运行中</span>
+    <span class="chip" id="winReadout">窗口 待结算</span>
+    <span class="chip" id="lastRefresh">上次刷新 —:—:—</span>
+  </div>
+</header>
+
+<section class="kpis" aria-label="关键指标">
+  <div class="kpi-group">
+    <div class="group-label">目标用户 <span class="sub">3个月画像</span></div>
+    <div class="kpi-row">
+      <div class="kpi"><span class="kpi-label">净盈亏</span><span class="kpi-val num dim" id="kNetPnl">—</span></div>
+      <div class="kpi"><span class="kpi-label">胜率</span><span class="kpi-val num amber" id="kWinRate">—</span></div>
+      <div class="kpi"><span class="kpi-label">市场数</span><span class="kpi-val num" id="kMarkets">—</span></div>
+      <div class="kpi"><span class="kpi-label">最大回撤</span><span class="kpi-val num" id="kMaxDD">—</span></div>
+    </div>
+  </div>
+  <div class="kpi-group">
+    <div class="group-label">模拟盘 <span class="sub">实盘仿真</span></div>
+    <div class="kpi-row">
+      <div class="kpi"><span class="kpi-label">权益</span><span class="kpi-val num dim" id="kEquity">—</span></div>
+      <div class="kpi"><span class="kpi-label">已实现盈亏</span><span class="kpi-val num dim" id="kRealized">—</span></div>
+      <div class="kpi"><span class="kpi-label">未平仓位</span><span class="kpi-val num dim" id="kOpenPos">—</span></div>
+      <div class="kpi"><span class="kpi-label">最近结算</span><span class="kpi-val num dim" id="kLastSettle">—</span></div>
+    </div>
+  </div>
+</section>
+
+<main class="grid">
+  <section class="panel">
+    <header class="panel-head">
+      <h2>目标用户画像</h2>
+      <span class="panel-sub">净盈亏构成 · 单位 USDC</span>
+    </header>
+    <div class="chart" id="userChart" role="img" aria-label="目标用户净盈亏与平均赢输柱状图"></div>
+    <div class="stats-block">
+      <div class="stat"><span class="stat-label">累计投入</span><span class="stat-val num" id="sSpent">—</span></div>
+      <div class="stat"><span class="stat-label">累计赎回</span><span class="stat-val num" id="sRedeemed">—</span></div>
+      <div class="stat"><span class="stat-label">赎回 / 投入</span><span class="stat-val num amber" id="sRatio">—</span></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <header class="panel-head">
+      <h2>回测参数扫描</h2>
+      <span class="panel-sub">Top 8 配置 · 按累计盈亏</span>
+    </header>
+    <div class="chart" id="btChart" role="img" aria-label="回测参数扫描横向柱状图"></div>
+  </section>
+
+  <div class="col-c">
+    <section class="panel">
+      <header class="panel-head">
+        <h2>模拟盘权益</h2>
+        <span class="panel-sub" id="pnlSub">暂无数据 · 模拟盘写入后自动显示</span>
+      </header>
+      <div class="chart" id="pnlChart" role="img" aria-label="模拟盘权益曲线"></div>
+    </section>
+
+    <section class="panel">
+      <header class="panel-head">
+        <h2>扫尾台账 · Sweep Ledger</h2>
+        <span class="tag demo" id="ledgerTag">示例</span>
+      </header>
+      <div class="ledger-body num" id="ledger" aria-live="polite" aria-label="扫尾台账,最近成交结算"></div>
+      <div class="ledger-note" id="ledgerNote">演示数据 · 非真实成交 · 模拟盘结算后自动切换为实时台账</div>
+    </section>
+  </div>
+</main>
+
+<footer class="rail">
+  <span class="rail-label">信号 / 活动日志</span>
+  <code class="rail-log" id="log" aria-live="polite">就绪 · 连接 :8000</code>
+</footer>
+
 <script>
+(function(){
+'use strict';
 const $ = id => document.getElementById(id);
-let uc=echarts.init($('userChart')), bc=echarts.init($('btChart')), pc=echarts.init($('pnlChart'));
-async function getJSON(url){
-  try{
-    const res = await fetch(url);
-    if(!res.ok){ throw new Error('HTTP ' + res.status); }
-    return await res.json();
-  }catch(e){
-    $('log').textContent = '加载失败 ' + url + ' (' + e.message + ') · ' + new Date().toLocaleTimeString();
-    return null;
+const C = {
+  bg:'#0B0E14', panel:'#141922', panel2:'#1B2330', line:'#232C3C',
+  ink:'#E7EAF2', muted:'#8B93A7', amber:'#E8B84B', teal:'#5FD4C8',
+  win:'#3DDC84', loss:'#FF5D6D'
+};
+const MONO = '"SF Mono","Cascadia Code","JetBrains Mono",Consolas,"Courier New",monospace';
+const SANS = '-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
+
+const num = n => { const v = Number(n); return isFinite(v) ? v : 0; };
+const fmtUSD = n => { const v = num(n); return (v < 0 ? '-' : '') + '$' + Math.abs(v).toLocaleString('en-US', {maximumFractionDigits:0}); };
+const fmtUSDP = n => { const v = num(n); return (v < 0 ? '-' : '') + '$' + Math.abs(v).toFixed(2); };
+const parseTs = ts => {
+  if (ts == null) return null;
+  let t;
+  if (typeof ts === 'number') t = ts < 1e12 ? ts * 1000 : ts;
+  else t = Date.parse(String(ts));
+  return isNaN(t) ? null : new Date(t);
+};
+const fmtClock = d => {
+  if (!d || isNaN(d.getTime())) return '--:--:--';
+  const p = n => String(n).padStart(2, '0');
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+};
+const shortLabel = s => {
+  try {
+    const o = JSON.parse(s);
+    const w = o.entry_window_s != null ? o.entry_window_s + 's' : '?';
+    const p = o.price_min != null ? num(o.price_min).toFixed(2) : '?';
+    const m = o.max_size_per_window != null ? '$' + o.max_size_per_window : '?';
+    return 'win' + w + ' · p' + p + ' · ' + m;
+  } catch (e) {
+    return (String(s) || '').slice(0, 24);
   }
+};
+const humanErr = (url, err) => {
+  const tag = url.replace('/api/', '');
+  if (err instanceof TypeError) return tag + ' 网络请求失败 · 确认 FastAPI 服务在 :8000 运行中';
+  return tag + ' 加载失败 (' + (err && err.message ? err.message : '未知错误') + ')';
+};
+
+const TOOLTIP = {
+  backgroundColor:C.panel2, borderColor:C.line, borderWidth:1,
+  padding:[6,10], textStyle:{color:C.ink, fontFamily:MONO, fontSize:11},
+  extraCssText:'box-shadow:none;border-radius:4px;'
+};
+
+/* Inline demo ledger — clearly NOT real data. Swapped for derived rows
+   once /api/paper/pnl returns settle points (see renderLedger). */
+const DEMO_LEDGER = [
+  { time:'23:58:42', win:true,  label:'btc-up 250@', from:'0.990', to:'1.000', amount:2.50 },
+  { time:'23:53:07', win:true,  label:'eth-up 250@', from:'0.990', to:'1.000', amount:2.50 },
+  { time:'23:47:51', win:false, label:'sol-up 100@', from:'0.990', to:'0.000', amount:-99.00 },
+  { time:'23:42:19', win:true,  label:'btc-up 250@', from:'0.990', to:'1.000', amount:2.50 },
+  { time:'23:36:44', win:true,  label:'xrp-up 250@', from:'0.990', to:'1.000', amount:2.50 }
+];
+
+let uc = null, bc = null, pc = null;
+
+function showEmpty(chart, text) {
+  chart.clear();
+  chart.setOption({
+    graphic: [{ type:'text', left:'center', top:'middle', silent:true,
+      style:{ text, fill:C.muted, font:'12px ' + SANS } }]
+  });
 }
-async function load(){
-  try{
-    const u = await getJSON('/api/user/overview');
-    if(u){
-      $('kpis').innerHTML = `
-        <div class="kpi"><b class="${u.net_pnl>=0?'pos':'neg'}">$${u.net_pnl.toLocaleString()}</b>目标用户净盈亏</div>
-        <div class="kpi"><b>${(u.win_rate*100).toFixed(2)}%</b>胜率</div>
-        <div class="kpi"><b>${u.n_markets}</b>市场数</div>
-        <div class="kpi"><b>$${u.max_drawdown.toLocaleString()}</b>最大回撤</div>`;
-      uc.setOption({ xAxis:{type:'category',data:['净盈亏','平均赢','平均输']},
-        yAxis:{type:'value'},series:[{type:'bar',data:[u.net_pnl,u.avg_win,u.avg_loss]}]});
-    }
-    const bt = await getJSON('/api/backtest/results');
-    if(bt){
-      bc.setOption({ xAxis:{type:'value'}, yAxis:{type:'category',data:bt.slice(0,8).map(b=>b.params)},
-        series:[{type:'bar',data:bt.slice(0,8).map(b=>b.total_pnl)}]});
-    }
-    const p = await getJSON('/api/paper/pnl');
-    if(p){
-      pc.setOption({ xAxis:{type:'value'}, yAxis:{type:'value'}, series:[{type:'line',data:p.map(x=>[x.ts,x.equity])}]});
-    }
-    $('log').textContent = '最近刷新: ' + new Date().toLocaleTimeString() + '  (看板自动轮询,数据来自 sweep.db)';
-  }catch(e){
-    $('log').textContent = '看板异常: ' + e.message + ' · ' + new Date().toLocaleTimeString();
+
+function renderUser(u) {
+  const net = num(u.net_pnl);
+  const kNet = $('kNetPnl');
+  kNet.textContent = fmtUSD(net);
+  kNet.className = 'kpi-val num ' + (net >= 0 ? 'pos' : 'neg');
+  $('kWinRate').textContent = (num(u.win_rate) * 100).toFixed(2) + '%';
+  $('kMarkets').textContent = num(u.n_markets).toLocaleString('en-US');
+  $('kMaxDD').textContent = fmtUSD(u.max_drawdown);
+
+  $('sSpent').textContent = fmtUSD(u.total_spent);
+  $('sRedeemed').textContent = fmtUSD(u.total_redeemed);
+  const spent = num(u.total_spent), red = num(u.total_redeemed);
+  $('sRatio').textContent = spent > 0 ? (red / spent * 100).toFixed(2) + '%' : '—';
+
+  const avgWin = num(u.avg_win), avgLoss = num(u.avg_loss);
+  const axisLbl = { color:C.muted, fontSize:11 };
+  uc.setOption({
+    grid: [
+      { left:10, right:14, top:6, height:'36%' },
+      { left:10, right:14, top:'56%', bottom:4 }
+    ],
+    xAxis: [
+      { type:'category', data:['净盈亏'], gridIndex:0, axisTick:{show:false}, axisLine:{lineStyle:{color:C.line}}, axisLabel:axisLbl },
+      { type:'category', data:['平均赢','平均输'], gridIndex:1, axisTick:{show:false}, axisLine:{lineStyle:{color:C.line}}, axisLabel:axisLbl }
+    ],
+    yAxis: [
+      { type:'value', gridIndex:0, axisLabel:{ color:C.muted, fontSize:10, formatter:v => fmtUSD(v) }, splitLine:{ lineStyle:{color:C.line} } },
+      { type:'value', gridIndex:1, axisLabel:{ color:C.muted, fontSize:10, formatter:v => fmtUSD(v) }, splitLine:{ lineStyle:{color:C.line} } }
+    ],
+    tooltip: { ...TOOLTIP, formatter: p => {
+      const it = Array.isArray(p) ? p[0] : p;
+      return it.marker + ' ' + it.name + '<br/><span class="num">' + fmtUSD(it.value) + '</span>';
+    }},
+    series: [
+      { type:'bar', xAxisIndex:0, yAxisIndex:0, barWidth:26,
+        data: [{ value:net, itemStyle:{ color:net >= 0 ? C.win : C.loss, borderRadius:[3,3,0,0] } }],
+        label:{ show:true, position:'top', color:C.muted, fontSize:11, fontFamily:MONO, formatter:p => fmtUSD(p.value) } },
+      { type:'bar', xAxisIndex:1, yAxisIndex:1, barWidth:26,
+        data: [
+          { value:avgWin,  itemStyle:{ color:C.teal, borderRadius:[3,3,0,0] } },
+          { value:avgLoss, itemStyle:{ color:C.loss, borderRadius:[3,3,0,0] } }
+        ],
+        label:{ show:true, position:'top', color:C.muted, fontSize:11, fontFamily:MONO, formatter:p => fmtUSD(p.value) } }
+    ]
+  }, true);
+}
+
+function renderBacktest(rows) {
+  if (!rows || !rows.length) { showEmpty(bc, '等待参数扫描写入…'); return; }
+  const top = rows.slice(0, 8);
+  bc.setOption({
+    grid: { left:8, right:34, top:8, bottom:4, containLabel:true },
+    tooltip: { ...TOOLTIP, formatter: p => {
+      const it = Array.isArray(p) ? p[0] : p;
+      return it.marker + ' ' + it.name + '<br/><span class="num">' + fmtUSD(it.value) + '</span>';
+    }},
+    xAxis: { type:'value', axisLabel:{ color:C.muted, fontSize:10, formatter:v => fmtUSD(v) }, splitLine:{ lineStyle:{color:C.line} } },
+    yAxis: {
+      type:'category', inverse:true, data:top.map(r => shortLabel(r.params)),
+      axisLine:{ lineStyle:{color:C.line} }, axisTick:{show:false},
+      axisLabel:{ color:C.ink, fontSize:10, fontFamily:MONO, width:120, overflow:'truncate' }
+    },
+    series: [{
+      type:'bar', barWidth:9,
+      data: top.map(r => ({ value:num(r.total_pnl), itemStyle:{ color:C.amber, borderRadius:[0,3,3,0] } })),
+      label:{ show:true, position:'right', color:C.muted, fontSize:10, fontFamily:MONO, formatter:p => fmtUSD(p.value) }
+    }]
+  }, true);
+}
+
+function renderPnl(p) {
+  const pts = Array.isArray(p) && p.length
+    ? p.map(x => { const d = parseTs(x.ts); return d ? { d, equity:num(x.equity), realized:num(x.realized) } : null; }).filter(Boolean)
+    : [];
+  if (!pts.length) {
+    showEmpty(pc, '等待模拟盘首个结算…');
+    $('pnlSub').textContent = '暂无数据 · 模拟盘写入后自动显示';
+    ['kEquity','kRealized','kOpenPos','kLastSettle'].forEach(id => {
+      const el = $(id); el.textContent = '—'; el.className = 'kpi-val num dim';
+    });
+    $('winReadout').textContent = '窗口 待结算';
+    return;
   }
+  const last = pts[pts.length - 1];
+  const totalReal = pts.reduce((a, b) => a + b.realized, 0);
+
+  const kE = $('kEquity'); kE.textContent = fmtUSDP(last.equity); kE.className = 'kpi-val num';
+  const kR = $('kRealized'); kR.textContent = fmtUSDP(totalReal); kR.className = 'kpi-val num ' + (totalReal >= 0 ? 'pos' : 'neg');
+  const kO = $('kOpenPos'); kO.textContent = '—'; kO.className = 'kpi-val num dim';
+  const kS = $('kLastSettle'); kS.textContent = fmtUSDP(last.realized) + ' ' + (last.realized >= 0 ? '▲' : '▼');
+  kS.className = 'kpi-val num ' + (last.realized >= 0 ? 'pos' : 'neg');
+
+  $('winReadout').textContent = '窗口 ' + fmtClock(last.d);
+  $('pnlSub').textContent = fmtClock(last.d) + ' · 共 ' + pts.length + ' 点';
+
+  pc.setOption({
+    grid: { left:10, right:14, top:18, bottom:6, containLabel:true },
+    tooltip: { ...TOOLTIP, trigger:'axis', valueFormatter:v => fmtUSDP(v) },
+    xAxis: { type:'time', axisLabel:{ color:C.muted, fontSize:10, formatter:val => fmtClock(new Date(val)) }, axisLine:{ lineStyle:{color:C.line} }, splitLine:{show:false} },
+    yAxis: { type:'value', scale:true, axisLabel:{ color:C.muted, fontSize:10, formatter:v => fmtUSD(v) }, splitLine:{ lineStyle:{color:C.line} } },
+    series: [{
+      type:'line', data:pts.map(x => [x.d.getTime(), x.equity]), showSymbol:false, smooth:true,
+      lineStyle:{ color:C.teal, width:2 },
+      areaStyle:{ color:new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+        { offset:0, color:'rgba(95,212,200,0.28)' },
+        { offset:1, color:'rgba(95,212,200,0)' }
+      ]) }
+    }]
+  }, true);
 }
-load(); setInterval(load, 10000);
-</script></body></html>
+
+function rowHTML(r) {
+  const tag = r.win ? '<span class="l-win">[WIN]</span>' : '<span class="l-loss">[LOSS]</span>';
+  const edge = r.from
+    ? '<span class="l-edge">' + r.from + '→' + r.to + '</span>'
+    : '<span class="l-edge">→' + r.to + '</span>';
+  const amt = (r.amount >= 0 ? '+' : '-') + Math.abs(r.amount).toFixed(2);
+  return '<div class="ledger-row">' +
+    '<span class="l-time">' + r.time + '</span>' + tag +
+    '<span class="l-label">' + r.label + '</span>' + edge +
+    '<span class="l-amt ' + (r.win ? 'win' : 'loss') + '">' + amt + '</span>' +
+    '</div>';
+}
+
+function renderLedger(p) {
+  const has = Array.isArray(p) && p.length;
+  const box = $('ledger'), tag = $('ledgerTag'), note = $('ledgerNote');
+  let rows;
+  if (has) {
+    const pts = p.map(x => ({ d:parseTs(x.ts), realized:num(x.realized) }))
+                 .filter(x => x.d && !isNaN(x.d.getTime()))
+                 .slice(-5);
+    if (pts.length) {
+      tag.textContent = '实时'; tag.className = 'tag live';
+      note.style.display = 'none';
+      const base = p.length - pts.length + 1;
+      rows = pts.map((x, i) => ({
+        time:fmtClock(x.d), win:x.realized >= 0,
+        label:'settle#' + (base + i), from:null, to:'1.000', amount:x.realized
+      }));
+    } else { rows = null; }
+  } else { rows = null; }
+
+  if (!rows) {
+    tag.textContent = '示例'; tag.className = 'tag demo';
+    note.style.display = 'block';
+    rows = DEMO_LEDGER;
+  }
+  box.innerHTML = rows.map(rowHTML).join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+async function getJSON(url) {
+  const res = await fetch(url, { cache:'no-store' });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return await res.json();
+}
+
+async function load() {
+  const t0 = new Date();
+  const [uRes, bRes, pRes] = await Promise.allSettled([
+    getJSON('/api/user/overview'),
+    getJSON('/api/backtest/results'),
+    getJSON('/api/paper/pnl')
+  ]);
+  const errs = [];
+  if (uRes.status === 'fulfilled') renderUser(uRes.value); else errs.push(humanErr('/api/user/overview', uRes.reason));
+  if (bRes.status === 'fulfilled') renderBacktest(bRes.value); else errs.push(humanErr('/api/backtest/results', bRes.reason));
+  if (pRes.status === 'fulfilled') { renderPnl(pRes.value); renderLedger(pRes.value); }
+  else errs.push(humanErr('/api/paper/pnl', pRes.reason));
+
+  const log = $('log');
+  const now = fmtClock(t0);
+  if (errs.length) {
+    log.innerHTML = '<span class="err">[' + now + ']</span> 部分接口异常 — ' + errs.join(' · ');
+  } else {
+    log.innerHTML = '<span class="ok">[' + now + ']</span> 已刷新 · 3/3 接口正常 · 每 10s 自动轮询';
+  }
+  $('lastRefresh').textContent = '上次刷新 ' + now;
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  if (typeof echarts === 'undefined') {
+    $('log').innerHTML = '<span class="err">ECharts 未加载</span> 请确认 /static/echarts.min.js 存在且可访问';
+    return;
+  }
+  uc = echarts.init($('userChart'));
+  bc = echarts.init($('btChart'));
+  pc = echarts.init($('pnlChart'));
+  renderLedger(null); /* signature element is never blank */
+  load();
+  setInterval(load, 10000);
+  let rt;
+  window.addEventListener('resize', () => {
+    clearTimeout(rt);
+    rt = setTimeout(() => { uc && uc.resize(); bc && bc.resize(); pc && pc.resize(); }, 150);
+  });
+});
+})();
+</script>
+</body>
+</html>
