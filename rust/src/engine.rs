@@ -11,7 +11,6 @@
 
 use anyhow::Result;
 use serde_json::Value;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const WINDOW_SECS: i64 = 300; // 5m
 
@@ -42,13 +41,6 @@ pub fn parse_token_ids(v: &Value) -> Vec<String> {
         }
         None => Vec::new(),
     }
-}
-
-/// 列出给定 underlying 当前 bucket 的活跃 updown 市场,返回
-/// (slug, up_token, down_token, condition_id)。
-pub async fn discover_active_markets(underlying: &str) -> Result<Vec<(String, String, String, String)>> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-    discover_bucket(underlying, bucket_start(now)).await
 }
 
 /// 解析指定 bucket 的市场(slug 由时钟推导,path 形式解析)。

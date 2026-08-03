@@ -22,7 +22,7 @@ use config::Config;
 use market_state::{parse_window, symbol_for, WindowState};
 use rules::{GateResult, RiskState};
 use signal::{compute_signal, entry_gate, SignalDecision};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use store::{Fill, Store};
 use ws::market::{MarketEvent, MarketFeed};
@@ -53,6 +53,84 @@ fn settle_cash(cash: f64, size: f64, price: f64, won: bool) -> f64 {
     }
 }
 
+/// 时钟式发现给定 bucket 的所有 underlying 市场,构建 asset -> (condition_id, WindowState, side)。
+/// 启动与窗口滚动共用:同一 engine 发现函数、同一 WindowState 装配。
+async fn discover_ctx(cfg: &Config, bucket: i64) -> Result<HashMap<String, (String, WindowState, String)>> {
+    let mut asset_to_ctx: HashMap<String, (String, WindowState, String)> = HashMap::new();
+    for u in &cfg.market.underlyings {
+        let found = engine::discover_bucket(u, bucket).await?;
+        tracing::info!("discover {u} bucket {bucket}: {} market(s)", found.len());
+        for (slug, up, down, cond) in found {
+            if let Some(w) = parse_window(&slug) {
+                let w = WindowState { max_size: cfg.strategy.max_size_per_window, ..w };
+                asset_to_ctx.insert(up.clone(), (cond.clone(), w.clone(), "up".into()));
+                asset_to_ctx.insert(down.clone(), (cond.clone(), w, "down".into()));
+            } else {
+                tracing::warn!("cannot parse window from slug: {slug}");
+            }
+        }
+    }
+    Ok(asset_to_ctx)
+}
+
+/// 计算窗口滚动的资产差异。返回 (合并后的 ctx, 需新增订阅的 assets, 需退订的 stale assets)。
+/// 合并规则:新旧窗口共有的 asset 保留旧 ctx(基准价 / bought 状态不丢),其余以新窗口为准。
+fn roll_assets(
+    old_ctx: &HashMap<String, (String, WindowState, String)>,
+    new_ctx: HashMap<String, (String, WindowState, String)>,
+) -> (HashMap<String, (String, WindowState, String)>, Vec<String>, Vec<String>) {
+    let old_set: HashSet<String> = old_ctx.keys().cloned().collect();
+    let new_set: HashSet<String> = new_ctx.keys().cloned().collect();
+    let mut merged = new_ctx;
+    for (asset, entry) in old_ctx {
+        if new_set.contains(asset) {
+            merged.insert(asset.clone(), entry.clone());
+        }
+    }
+    let new_assets: Vec<String> = new_set.difference(&old_set).cloned().collect();
+    let stale_assets: Vec<String> = old_set.difference(&new_set).cloned().collect();
+    (merged, new_assets, stale_assets)
+}
+
+/// 滚动到下一个 5-min bucket:重发现新窗口市场 → 增量订阅新资产、退订旧资产 → 替换 ctx。
+/// 新窗口尚无市场(gamma 尚未创建)时返回 Ok(false),调用方延迟重试,不动旧订阅。
+/// 旧窗口未结算的 bought 持仓被丢弃并记日志(un-settled)。
+async fn roll_window(
+    feed: &mut MarketFeed,
+    cfg: &Config,
+    old_ctx: &mut HashMap<String, (String, WindowState, String)>,
+    ref_captured_at: &mut HashMap<String, i64>,
+    bought: &mut HashMap<String, (f64, f64, i64)>,
+    new_bucket: i64,
+) -> Result<bool> {
+    tracing::info!("=== rolling to bucket {new_bucket} ===");
+    let new_ctx = discover_ctx(cfg, new_bucket).await?;
+    if new_ctx.is_empty() {
+        tracing::warn!("roll bucket {new_bucket}: no markets discovered yet; deferring (old subscriptions kept)");
+        return Ok(false);
+    }
+    let (merged, new_assets, stale_assets) = roll_assets(old_ctx, new_ctx);
+
+    if !new_assets.is_empty() {
+        tracing::info!("roll bucket {new_bucket}: subscribing {} new assets", new_assets.len());
+        feed.add_subscription(&new_assets).await?;
+    }
+    if !stale_assets.is_empty() {
+        tracing::info!("roll bucket {new_bucket}: unsubscribing {} stale assets", stale_assets.len());
+        feed.remove_subscription(&stale_assets).await?;
+        for a in &stale_assets {
+            if let Some((size, price, opened_ts)) = bought.remove(a) {
+                tracing::warn!(
+                    "roll: un-settled position dropped for {a}: size={size} price={price:.3} opened_ts={opened_ts}"
+                );
+            }
+            ref_captured_at.remove(a);
+        }
+    }
+    *old_ctx = merged;
+    Ok(true)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
@@ -67,25 +145,11 @@ async fn main() -> Result<()> {
                    cfg.broker.mode, cfg.strategy.price_min, cfg.strategy.entry_window_s);
 
     // 2) 时钟式市场发现:当前 5-min bucket 的 slug 是确定的。
-    let mut markets: Vec<(String, String, String, String)> = Vec::new();
-    for u in &cfg.market.underlyings {
-        let found = engine::discover_active_markets(u).await?;
-        tracing::info!("discover {u}: {} market(s)", found.len());
-        markets.extend(found);
-    }
+    let mut current_bucket_start = engine::bucket_start(now_ts());
     // asset -> (condition_id, WindowState, side)
-    let mut asset_to_ctx: HashMap<String, (String, WindowState, String)> = HashMap::new();
-    for (slug, up, down, cond) in &markets {
-        if let Some(w) = parse_window(slug) {
-            let w = WindowState { max_size: cfg.strategy.max_size_per_window, ..w };
-            asset_to_ctx.insert(up.clone(), (cond.clone(), w.clone(), "up".into()));
-            asset_to_ctx.insert(down.clone(), (cond.clone(), w, "down".into()));
-        } else {
-            tracing::warn!("cannot parse window from slug: {slug}");
-        }
-    }
+    let mut asset_to_ctx = discover_ctx(&cfg, current_bucket_start).await?;
     let assets: Vec<String> = asset_to_ctx.keys().cloned().collect();
-    tracing::info!("discovered {} assets across {} markets", assets.len(), markets.len());
+    tracing::info!("discovered {} assets in bucket {current_bucket_start}", assets.len());
 
     // 3) 订阅 CLOB market channel 盘口(connect/subscribe 加超时,避免挂死)。
     tracing::info!("connecting market WSS ...");
@@ -129,6 +193,8 @@ async fn main() -> Result<()> {
     let mut ref_captured_at: HashMap<String, i64> = HashMap::new(); // asset -> 基准价捕获时刻
     let mut book_events: u64 = 0;
     let mut resolutions: u64 = 0;
+    // 滚动重试节流:gamma 尚未创建新窗口市场时,避免每事件高频重试。
+    let mut last_roll_attempt_ts: i64 = 0;
 
     loop {
         let ev = match feed.recv().await? {
@@ -140,6 +206,20 @@ async fn main() -> Result<()> {
             }
         };
         let now = now_ts();
+
+        // 窗口滚动:跨入新 5-min bucket 时,增量订阅新窗口、退订旧窗口,继续交易。
+        let next_bucket_start = engine::bucket_start(now);
+        if next_bucket_start != current_bucket_start && now - last_roll_attempt_ts >= 5 {
+            last_roll_attempt_ts = now;
+            match roll_window(&mut feed, &cfg, &mut asset_to_ctx, &mut ref_captured_at, &mut bought, next_bucket_start).await {
+                Ok(true) => {
+                    current_bucket_start = next_bucket_start;
+                    tracing::info!("now trading bucket {next_bucket_start}");
+                }
+                Ok(false) => tracing::warn!("roll bucket {next_bucket_start} deferred (no markets yet), retrying"),
+                Err(e) => tracing::warn!("roll to bucket {next_bucket_start} failed, will retry: {e}"),
+            }
+        }
 
         match ev {
             MarketEvent::Book { asset_id, book } => {
@@ -275,6 +355,62 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 测试用 WindowState 构造器。
+    fn ws(start: i64, reference_price: Option<f64>, bought: bool) -> WindowState {
+        WindowState {
+            underlying: "btc".into(),
+            minutes: 5,
+            start_ts: start,
+            end_ts: start + 300,
+            reference_price,
+            bought,
+            buy_side: if bought { Some("up".into()) } else { None },
+            max_size: 250.0,
+        }
+    }
+
+    #[test]
+    fn roll_assets_adds_new_and_drops_stale_preserving_overlap() {
+        // 旧窗口:up1/down1(两窗共存)+ stale_only(仅旧);新窗口:up1/down1(共存)+ up2/down2(新增)。
+        let old = HashMap::from([
+            ("up1".into(), ("cond_old".to_string(), ws(100, Some(0.5), true), "up".to_string())),
+            ("down1".into(), ("cond_old".to_string(), ws(100, Some(0.5), false), "down".to_string())),
+            ("stale_only".into(), ("cond_stale".to_string(), ws(100, None, false), "up".to_string())),
+        ]);
+        let new = HashMap::from([
+            ("up1".into(), ("cond_new".to_string(), ws(400, None, false), "up".to_string())),
+            ("down1".into(), ("cond_new".to_string(), ws(400, None, false), "down".to_string())),
+            ("up2".into(), ("cond_new2".to_string(), ws(400, None, false), "up".to_string())),
+            ("down2".into(), ("cond_new2".to_string(), ws(400, None, false), "down".to_string())),
+        ]);
+        let (merged, new_assets, stale_assets) = roll_assets(&old, new);
+        // 新窗口 4 个 asset 都在;stale_only 被剔除。
+        assert!(merged.contains_key("up1") && merged.contains_key("down1"));
+        assert!(merged.contains_key("up2") && merged.contains_key("down2"));
+        assert!(!merged.contains_key("stale_only"));
+        // 共有的 up1 保留旧 ctx:基准价与 bought 状态不丢。
+        assert_eq!(merged["up1"].1.reference_price, Some(0.5));
+        assert!(merged["up1"].1.bought);
+        // 新增 = up2/down2;退订 = stale_only。
+        let mut new_sorted = new_assets.clone();
+        new_sorted.sort();
+        assert_eq!(new_sorted, vec!["down2", "up2"]);
+        let mut stale_sorted = stale_assets.clone();
+        stale_sorted.sort();
+        assert_eq!(stale_sorted, vec!["stale_only"]);
+    }
+
+    #[test]
+    fn roll_assets_empty_new_window_keeps_nothing_and_subscribes_nothing_new() {
+        // 新窗口发现为空(空 HashMap)时:merged 为空、无新增、全部旧 asset 被判 stale。
+        // 该分支由 roll_window 前置的 `new_ctx.is_empty()` 拦截,不会真正走到退订。
+        let old = HashMap::from([("up1".into(), ("c".to_string(), ws(100, None, false), "up".to_string()))]);
+        let (merged, new_assets, stale_assets) = roll_assets(&old, HashMap::new());
+        assert!(merged.is_empty());
+        assert!(new_assets.is_empty());
+        assert_eq!(stale_assets, vec!["up1"]);
+    }
 
     #[test]
     fn settle_cash_win_net_profit() {

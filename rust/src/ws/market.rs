@@ -16,6 +16,16 @@ pub enum MarketEvent {
     MarketResolved { asset_id: String, winning_asset_id: String },
 }
 
+/// 构造增量订阅/退订帧(`operation` = "subscribe" | "unsubscribe")。
+/// 窗口滚动时对资产集合做增量增/删订阅,与初次 `subscribe` 共用同一 `market` 通道。
+fn subscription_frame(operation: &str, assets: &[String]) -> Value {
+    serde_json::json!({
+        "assets_ids": assets,
+        "operation": operation,
+        "type": "market",
+    })
+}
+
 pub struct MarketFeed {
     ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 }
@@ -32,6 +42,20 @@ impl MarketFeed {
             "type": "market",
             "custom_feature_enabled": true,
         });
+        self.ws.send(tokio_tungstenite::tungstenite::Message::Text(msg.to_string())).await?;
+        Ok(())
+    }
+
+    /// 增量订阅新资产(窗口滚动时):发送 `{"assets_ids":..., "operation":"subscribe", "type":"market"}`。
+    pub async fn add_subscription(&mut self, assets: &[String]) -> Result<()> {
+        let msg = subscription_frame("subscribe", assets);
+        self.ws.send(tokio_tungstenite::tungstenite::Message::Text(msg.to_string())).await?;
+        Ok(())
+    }
+
+    /// 增量退订旧窗口资产(窗口滚动时):发送 `{"assets_ids":..., "operation":"unsubscribe", "type":"market"}`。
+    pub async fn remove_subscription(&mut self, assets: &[String]) -> Result<()> {
+        let msg = subscription_frame("unsubscribe", assets);
         self.ws.send(tokio_tungstenite::tungstenite::Message::Text(msg.to_string())).await?;
         Ok(())
     }
@@ -98,5 +122,25 @@ mod tests {
         assert_eq!(m["event_type"], "book");
         assert_eq!(m["asset_id"], "tok9");
         assert_eq!(m["asks"][0]["price"], "0.99");
+    }
+
+    #[test]
+    fn add_subscription_frame_has_operation_and_assets() {
+        // 校验增量订阅帧:operation=subscribe + 原样携带 assets_ids(解析 JSON,不开真实 socket)。
+        let assets = vec!["tok_a".into(), "tok_b".into()];
+        let frame = subscription_frame("subscribe", &assets);
+        assert_eq!(frame["operation"], "subscribe");
+        assert_eq!(frame["type"], "market");
+        assert_eq!(frame["assets_ids"], serde_json::json!(["tok_a", "tok_b"]));
+    }
+
+    #[test]
+    fn remove_subscription_frame_has_operation_and_assets() {
+        // 校验增量退订帧:operation=unsubscribe + 原样携带 assets_ids。
+        let assets = vec!["tok_x".into()];
+        let frame = subscription_frame("unsubscribe", &assets);
+        assert_eq!(frame["operation"], "unsubscribe");
+        assert_eq!(frame["type"], "market");
+        assert_eq!(frame["assets_ids"], serde_json::json!(["tok_x"]));
     }
 }
