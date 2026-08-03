@@ -27,3 +27,8 @@ def test_paper_pnl():
     r = client.get("/api/paper/pnl")
     assert r.status_code == 200
     assert isinstance(r.json(), list)
+
+def test_overview_full_notional_fields():
+    """Overview must expose full-notional spend/redeem sums across all rows."""
+    data = TestClient(app).get("/api/user/overview").json()
+    assert data["total_spent"] > 0 and data["total_redeemed"] > 0
