@@ -1,7 +1,43 @@
 import itertools
+import json
+import time
+
+from data import db
 from .rules_backtest import run_rules_backtest
 
-def sweep(conn, grid=None):
+BACKTEST_RESULTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS backtest_results (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  params TEXT NOT NULL,
+  total_pnl REAL,
+  win_rate REAL,
+  max_drawdown REAL,
+  n_markets INTEGER,
+  run_ts INTEGER
+);
+"""
+
+def persist_results(conn, results, limit=20) -> int:
+    """清空 backtest_results 表并写入 top-N 回测结果,返回插入行数。
+
+    params 存为 rules 字典的 JSON 字符串,run_ts 为当前 Unix 时间戳。
+    """
+    conn.executescript(BACKTEST_RESULTS_SCHEMA + "DELETE FROM backtest_results;")
+    top = sorted(results, key=lambda r: r.get("total_pnl") or 0.0, reverse=True)[:limit]
+    now = int(time.time())
+    rows = [
+        (json.dumps(r["rules"], ensure_ascii=False, sort_keys=True),
+         r.get("total_pnl"), r.get("win_rate"), r.get("max_drawdown"),
+         r.get("n_markets"), now)
+        for r in top
+    ]
+    conn.executemany(
+        "INSERT INTO backtest_results (params, total_pnl, win_rate, max_drawdown, n_markets, run_ts) "
+        "VALUES (?,?,?,?,?,?)", rows)
+    conn.commit()
+    return len(rows)
+
+def sweep(conn, grid=None, persist=False):
     if grid is None:
         grid = []
         for ew, thr, ms, cooldown, dstop in itertools.product(
@@ -15,6 +51,9 @@ def sweep(conn, grid=None):
         out.append({"rules": rules, **res["ruled"], "baseline_pnl": res["baseline"]["total_pnl"],
                     "n_markets": res.get("n_markets"), "big_losses_ruled": res.get("big_losses", {}).get("ruled")})
     out.sort(key=lambda x: x["total_pnl"], reverse=True)
+    if persist:
+        with db.connect() as sconn:
+            persist_results(sconn, out)
     return out
 
 TOML_TEMPLATE = """\
