@@ -1,8 +1,9 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const RTDS_WSS: &str = "wss://ws-live-data.polymarket.com";
 
@@ -13,9 +14,10 @@ pub struct PriceFeed {
 }
 
 impl PriceFeed {
-    pub async fn connect() -> Result<Self> {
+    /// 连接 RTDS WSS,复用调用方提供的共享价格表(重连场景:价格表须跨重连存活)。
+    pub async fn connect_shared(prices: Arc<Mutex<HashMap<String, f64>>>) -> Result<Self> {
         let ws = super::connect_wss(RTDS_WSS).await?;
-        Ok(Self { ws, prices: Arc::new(Mutex::new(HashMap::new())), wanted: Vec::new() })
+        Ok(Self { ws, prices, wanted: Vec::new() })
     }
 
     /// 订阅 Chainlink 行情。
@@ -60,7 +62,32 @@ impl PriceFeed {
         Ok(())
     }
 
-    pub fn shared(&self) -> Arc<Mutex<HashMap<String, f64>>> { self.prices.clone() }
+}
+
+/// RTDS 后台泵循环(在独立 tokio 任务中运行):连接 → 订阅 → 持续 pump 直到出错/关闭,
+/// 然后指数退避(1s 起 ×2 封顶 30s)重连。共享价格表 `prices` 跨重连存活,永不返回。
+pub async fn rtds_loop(prices: Arc<Mutex<HashMap<String, f64>>>, symbols: Vec<String>) {
+    let mut backoff_s: u64 = 1;
+    loop {
+        match rtds_connect_and_pump(prices.clone(), &symbols).await {
+            Ok(()) => tracing::warn!("rtds pump ended (connection closed); reconnecting"),
+            Err(e) => tracing::warn!("rtds pump error: {e}; reconnecting"),
+        }
+        tokio::time::sleep(Duration::from_secs(backoff_s)).await;
+        backoff_s = (backoff_s * 2).min(30);
+    }
+}
+
+/// 单次 RTDS 连接会话:connect(15s 超时)→ 订阅 → 持续 pump 直到出错/关闭。
+async fn rtds_connect_and_pump(
+    prices: Arc<Mutex<HashMap<String, f64>>>,
+    symbols: &[String],
+) -> Result<()> {
+    let mut pf = tokio::time::timeout(Duration::from_secs(15), PriceFeed::connect_shared(prices))
+        .await
+        .map_err(|_| anyhow!("rtds connect timed out"))??;
+    pf.subscribe(symbols).await?;
+    pf.pump().await
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use store::{Fill, Store};
 use ws::market::{MarketEvent, MarketFeed};
-use ws::rtds::PriceFeed;
+use ws::rtds::rtds_loop;
 
 /// 结算滞后窗口:名义窗口结束后仍可能收到盘口(结算约滞后 ~30s),此窗口内仍可买。
 /// (favorite 价内判定与基准价前置常驻 signal::FAVORITE_ASK_GAP / REF_MIN_LEAD_S /
@@ -131,6 +131,43 @@ async fn roll_window(
     Ok(true)
 }
 
+/// 连接 market WSS 并订阅指定资产(connect/subscribe 各带 15s 超时,避免挂死)。
+/// 任一失败返回 Err;启动路径 fail-fast,重连路径由 `reconnect_market_feed` 退避重试。
+async fn connect_market_feed(assets: &[String]) -> Result<MarketFeed> {
+    tracing::info!("connecting market WSS ...");
+    let mut feed = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        MarketFeed::connect(),
+    ).await.map_err(|_| anyhow::anyhow!("market WSS connect timed out"))??;
+    tracing::info!("market WSS connected; subscribing {} assets ...", assets.len());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        feed.subscribe(assets),
+    ).await.map_err(|_| anyhow::anyhow!("market WSS subscribe timed out"))??;
+    tracing::info!("subscribed market WSS to {} assets", assets.len());
+    Ok(feed)
+}
+
+/// 断线重连:指数退避(1s 起 ×2 封顶 30s)反复尝试 connect+subscribe,重新订阅
+/// `asset_to_ctx` 中所有当前资产(含窗口滚动新增的);成功完成订阅后才返回。
+/// 永不返回 None —— 失败只会增大退避间隔继续重试。
+async fn reconnect_market_feed(
+    asset_to_ctx: &HashMap<String, (String, WindowState, String)>,
+) -> MarketFeed {
+    let mut backoff_s: u64 = 1;
+    loop {
+        let assets: Vec<String> = asset_to_ctx.keys().cloned().collect();
+        match connect_market_feed(&assets).await {
+            Ok(feed) => return feed,
+            Err(e) => {
+                tracing::warn!("market WSS reconnect failed ({e}); retrying in {backoff_s}s");
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_s)).await;
+                backoff_s = (backoff_s * 2).min(30);
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
@@ -152,37 +189,14 @@ async fn main() -> Result<()> {
     tracing::info!("discovered {} assets in bucket {current_bucket_start}", assets.len());
 
     // 3) 订阅 CLOB market channel 盘口(connect/subscribe 加超时,避免挂死)。
-    tracing::info!("connecting market WSS ...");
-    let mut feed = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        MarketFeed::connect(),
-    ).await.map_err(|_| anyhow::anyhow!("market WSS connect timed out"))??;
-    tracing::info!("market WSS connected; subscribing {} assets ...", assets.len());
-    tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        feed.subscribe(&assets),
-    ).await.map_err(|_| anyhow::anyhow!("market WSS subscribe timed out"))??;
-    tracing::info!("subscribed market WSS to {} assets", assets.len());
+    let mut feed = connect_market_feed(&assets).await?;
 
-    // 4) 订阅 RTDS Chainlink 行情(后台 pump 写共享价格表)。
-    tracing::info!("connecting RTDS ...");
-    let mut price_feed = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        PriceFeed::connect(),
-    ).await.map_err(|_| anyhow::anyhow!("rtds connect timed out"))??;
+    // 4) 订阅 RTDS Chainlink 行情(后台 pump 写共享价格表)。pump 循环自身指数退避
+    //    重连(1s ×2 封顶 30s),共享价格表 `prices` 跨重连存活;连接失败不阻塞主循环。
     let syms: Vec<String> = cfg.market.underlyings.iter().map(|u| symbol_for(u)).collect();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        price_feed.subscribe(&syms),
-    ).await.map_err(|_| anyhow::anyhow!("rtds subscribe timed out"))??;
-    let prices: Arc<Mutex<HashMap<String, f64>>> = price_feed.shared();
-    let price_task = tokio::spawn(async move {
-        match price_feed.pump().await {
-            Ok(()) => tracing::warn!("rtds pump ended (connection closed)"),
-            Err(e) => tracing::warn!("rtds pump error: {e}"),
-        }
-    });
-    tracing::info!("subscribed RTDS to [{}]", syms.join(", "));
+    let prices: Arc<Mutex<HashMap<String, f64>>> = Arc::new(Mutex::new(HashMap::new()));
+    tracing::info!("spawning RTDS pump loop for [{}]", syms.join(", "));
+    tokio::spawn(rtds_loop(prices.clone(), syms));
 
     // 5) 主循环。PaperBroker 以最近一次持久化的 equity 为起始现金,避免每次进程
     //    重置回 $10,000 造成看板 equity 锯齿;无历史记录时回退初始 $10,000。
@@ -197,12 +211,20 @@ async fn main() -> Result<()> {
     let mut last_roll_attempt_ts: i64 = 0;
 
     loop {
-        let ev = match feed.recv().await? {
-            Some(ev) => ev,
-            None => {
-                // WSS 关闭:本迭代不自动重连,记录后退出(重连留给下个迭代)。
-                tracing::warn!("market WSS recv returned None (connection closed); no reconnect this iteration");
-                break;
+        let ev = match feed.recv().await {
+            Ok(Some(ev)) => ev,
+            Ok(None) => {
+                // WSS 关闭:不退出 —— 指数退避重连并重新订阅当前全部资产。
+                // 交易状态(asset_to_ctx/ref_captured_at/bought/risk)按 asset 键存于 main 侧,跨重连存活。
+                tracing::warn!("market WSS recv returned None (connection closed); reconnecting with backoff");
+                feed = reconnect_market_feed(&asset_to_ctx).await;
+                continue;
+            }
+            Err(e) => {
+                // WSS 协议/IO 错误(如 `Connection reset without closing handshake`):同样不退出,退避重连。
+                tracing::warn!("market WSS recv error: {e}; reconnecting with backoff");
+                feed = reconnect_market_feed(&asset_to_ctx).await;
+                continue;
             }
         };
         let now = now_ts();
@@ -303,7 +325,7 @@ async fn main() -> Result<()> {
             }
             MarketEvent::MarketResolved { asset_id, winning_asset_id } => {
                 resolutions += 1;
-                tracing::info!("resolved {asset_id} -> winning {winning_asset_id}");
+                tracing::info!("resolved #{resolutions}: {asset_id} -> winning {winning_asset_id}");
                 if let Some((size, price, opened_ts)) = bought.remove(&asset_id) {
                     // 我们持有该 asset 的 shares:赢 = 每 share 返 $1;输 = 全损。
                     let won = winning_asset_id == asset_id;
@@ -344,12 +366,6 @@ async fn main() -> Result<()> {
             }
         }
     }
-
-    tracing::info!(
-        "loop ended: {book_events} book events, {resolutions} resolutions; rtds task running={}",
-        !price_task.is_finished(),
-    );
-    Ok(())
 }
 
 #[cfg(test)]
