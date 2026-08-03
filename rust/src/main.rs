@@ -92,12 +92,74 @@ fn roll_assets(
     (merged, new_assets, stale_assets)
 }
 
+/// 判定旧窗口资产在滚动时是否应被**保留**等待结算:
+/// true 当且仅当持有未结算 bought 持仓、且当前时刻仍在结算滞后窗内(`now <= end_ts + settle_lag_s`)。
+/// 保留的资产继续订阅、留在 ctx,直到 market_resolved 到达(settle 分支入账)或结算窗过期(退回成本)。
+fn should_retain(bought: bool, now: i64, end_ts: i64, settle_lag_s: i64) -> bool {
+    bought && now <= end_ts + settle_lag_s
+}
+
+/// 滚动时 stale 旧窗口资产的三分类结果。
+struct RollStaleClass {
+    /// 需退订并移出 ctx 的资产:纯过期订阅 / 已结算(bought 已被 settle 分支移除)/ 孤儿持仓。
+    to_unsub: Vec<String>,
+    /// 有未结算 bought 且仍在结算窗内 → 保留订阅与 ctx,继续接收 market_resolved 事件。
+    retained: Vec<String>,
+    /// 孤儿持仓(结算窗过期仍未结算)的退款总额,调用方应 `cash += refund`。
+    refund: f64,
+}
+
+/// 对 stale 资产按 bought 持仓与结算窗分类(纯逻辑,便于单测):
+///   - 有未结算 bought 且 `now <= end_ts + settle_lag_s` → 保留(等 market_resolved 入账);
+///   - 有 bought 但结算窗已过(孤儿)→ 移出 bought、计入退款、退订;
+///   - 无 bought → 退订。
+/// 副作用仅在 `bought` 上:移除被判为孤儿的持仓条目(保留/退订的都不动)。
+fn classify_stale(
+    stale_assets: &[String],
+    old_ctx: &HashMap<String, (String, WindowState, String)>,
+    bought: &mut HashMap<String, (f64, f64, i64)>,
+    now: i64,
+    settle_lag_s: i64,
+) -> RollStaleClass {
+    let mut to_unsub = Vec::new();
+    let mut retained = Vec::new();
+    let mut refund = 0.0;
+    for a in stale_assets {
+        let end_ts = old_ctx.get(a).map(|(_, w, _)| w.end_ts).unwrap_or(0);
+        match bought.get(a).copied() {
+            Some((size, price, opened_ts)) if should_retain(true, now, end_ts, settle_lag_s) => {
+                retained.push(a.clone());
+                tracing::info!(
+                    "roll: retaining un-settled position {a} size={size} price={price:.3} opened_ts={opened_ts} end_ts={end_ts} (settle-window open until {})",
+                    end_ts + settle_lag_s,
+                );
+            }
+            Some((size, price, _opened_ts)) => {
+                bought.remove(a);
+                refund += size * price;
+                to_unsub.push(a.clone());
+                tracing::warn!(
+                    "roll: settlement window expired for orphaned position {a} size={size} price={price:.3} end_ts={end_ts}; refunded cost",
+                );
+            }
+            None => {
+                to_unsub.push(a.clone());
+                tracing::debug!("roll: removing stale subscription {a} (no un-settled position)");
+            }
+        }
+    }
+    RollStaleClass { to_unsub, retained, refund }
+}
+
 /// 滚动到下一个 5-min bucket:重发现新窗口市场 → 增量订阅新资产、退订旧资产 → 替换 ctx。
 /// 新窗口尚无市场(gamma 尚未创建)时返回 Ok(false),调用方延迟重试,不动旧订阅。
-/// 旧窗口未结算的 bought 持仓被丢弃并记日志(un-settled)。
+/// 旧窗口 stale 资产按 bought 持仓与结算窗分三类(见 `classify_stale`):
+/// 未结算且窗内的**保留**(不退订、留在 ctx,等 market_resolved 入账),孤儿持仓退订并退还成本,
+/// 其余(纯订阅 / 已结算)正常退订。结算滞后最长可达 SETTLE_LAG_S 之后,故滚动不再丢弃未结算持仓。
 async fn roll_window(
     feed: &mut MarketFeed,
     cfg: &Config,
+    pb: &mut PaperBroker,
     old_ctx: &mut HashMap<String, (String, WindowState, String)>,
     ref_captured_at: &mut HashMap<String, i64>,
     bought: &mut HashMap<String, (f64, f64, i64)>,
@@ -109,22 +171,34 @@ async fn roll_window(
         tracing::warn!("roll bucket {new_bucket}: no markets discovered yet; deferring (old subscriptions kept)");
         return Ok(false);
     }
-    let (merged, new_assets, stale_assets) = roll_assets(old_ctx, new_ctx);
+    let now = now_ts();
+    let (mut merged, new_assets, stale_assets) = roll_assets(old_ctx, new_ctx);
 
     if !new_assets.is_empty() {
         tracing::info!("roll bucket {new_bucket}: subscribing {} new assets", new_assets.len());
         feed.add_subscription(&new_assets).await?;
     }
-    if !stale_assets.is_empty() {
-        tracing::info!("roll bucket {new_bucket}: unsubscribing {} stale assets", stale_assets.len());
-        feed.remove_subscription(&stale_assets).await?;
-        for a in &stale_assets {
-            if let Some((size, price, opened_ts)) = bought.remove(a) {
-                tracing::warn!(
-                    "roll: un-settled position dropped for {a}: size={size} price={price:.3} opened_ts={opened_ts}"
-                );
-            }
+
+    let cls = classify_stale(&stale_assets, old_ctx, bought, now, SETTLE_LAG_S);
+    if !cls.to_unsub.is_empty() {
+        tracing::info!("roll bucket {new_bucket}: unsubscribing {} stale assets", cls.to_unsub.len());
+        feed.remove_subscription(&cls.to_unsub).await?;
+        for a in &cls.to_unsub {
             ref_captured_at.remove(a);
+        }
+    }
+    if cls.refund > 0.0 {
+        // 孤儿持仓从未结算,已扣的成本应退回,否则 paper equity 永久偏低。
+        pb.cash += cls.refund;
+        tracing::warn!(
+            "roll: refunded {:.2} cost of orphaned un-settled positions, cash={:.2}",
+            cls.refund, pb.cash(),
+        );
+    }
+    // 保留的未结算持仓继续留在 ctx(roll_assets 已把它们从 merged 剔除),持续收 market_resolved。
+    for a in &cls.retained {
+        if let Some(entry) = old_ctx.get(a).cloned() {
+            merged.insert(a.clone(), entry);
         }
     }
     *old_ctx = merged;
@@ -233,7 +307,7 @@ async fn main() -> Result<()> {
         let next_bucket_start = engine::bucket_start(now);
         if next_bucket_start != current_bucket_start && now - last_roll_attempt_ts >= 5 {
             last_roll_attempt_ts = now;
-            match roll_window(&mut feed, &cfg, &mut asset_to_ctx, &mut ref_captured_at, &mut bought, next_bucket_start).await {
+            match roll_window(&mut feed, &cfg, &mut pb, &mut asset_to_ctx, &mut ref_captured_at, &mut bought, next_bucket_start).await {
                 Ok(true) => {
                     current_bucket_start = next_bucket_start;
                     tracing::info!("now trading bucket {next_bucket_start}");
@@ -426,6 +500,70 @@ mod tests {
         assert!(merged.is_empty());
         assert!(new_assets.is_empty());
         assert_eq!(stale_assets, vec!["up1"]);
+    }
+
+    #[test]
+    fn should_retain_keeps_bought_within_settlement_lag() {
+        // 有 bought 且结算窗未过(闭区间)→ 保留等待 market_resolved。
+        assert!(should_retain(true, 60, 60, 60));   // now == end_ts
+        assert!(should_retain(true, 119, 60, 60));  // 窗内
+        assert!(should_retain(true, 120, 60, 60));  // now == end_ts + settle_lag_s 边界
+    }
+
+    #[test]
+    fn should_retain_retires_bought_past_lag() {
+        // 有 bought 但结算窗已过 → 退役(孤儿持仓退款)。
+        assert!(!should_retain(true, 121, 60, 60));
+        assert!(!should_retain(true, 1000, 60, 60));
+    }
+
+    #[test]
+    fn should_retain_removes_not_bought() {
+        // 无 bought(纯过期订阅,或已结算)→ 移除。
+        assert!(!should_retain(false, 60, 60, 60));
+        assert!(!should_retain(false, 100, 60, 60));
+        assert!(!should_retain(false, 0, 60, 60));
+    }
+
+    #[test]
+    fn classify_stale_retains_unsettled_within_lag_and_refunds_orphans() {
+        // old_ctx:retained(end_ts=500,买过)、orphan(end_ts=400,买过)、plain(没买过)。
+        // now=500, settle_lag=60:retained 结算窗到 560(未过)→ 保留;orphan 到 460(<500)→ 退款退订;plain → 退订。
+        let old = HashMap::from([
+            ("retained".into(), ("c1".to_string(), ws(200, Some(0.5), true), "up".to_string())),
+            ("orphan".into(), ("c2".to_string(), ws(100, Some(0.5), true), "up".to_string())),
+            ("plain".into(), ("c3".to_string(), ws(100, None, false), "down".to_string())),
+        ]);
+        let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::from([
+            ("retained".into(), (250.0, 0.99, 470)),
+            ("orphan".into(), (100.0, 0.90, 430)),
+        ]);
+        let stale: Vec<String> = vec!["retained".into(), "orphan".into(), "plain".into()];
+        let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
+
+        assert_eq!(cls.retained, vec!["retained"]);
+        let mut to_unsub = cls.to_unsub.clone();
+        to_unsub.sort();
+        assert_eq!(to_unsub, vec!["orphan", "plain"]);
+        // 孤儿持仓退款 = size*price = 100*0.90 = 90.0。
+        assert!((cls.refund - 90.0).abs() < 1e-6);
+        // orphan 已从 bought 移除,retained 仍在(等 settle 分支后续入账)。
+        assert!(!bought.contains_key("orphan"));
+        assert!(bought.contains_key("retained"));
+    }
+
+    #[test]
+    fn classify_stale_removes_settled_assets_with_no_bought() {
+        // 已结算资产(bought 已被 settle 分支移除)→ 无 bought → 直接退订,无退款。
+        let old = HashMap::from([
+            ("settled".into(), ("c1".to_string(), ws(100, Some(0.5), true), "up".to_string())),
+        ]);
+        let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new();
+        let stale: Vec<String> = vec!["settled".into()];
+        let cls = classify_stale(&stale, &old, &mut bought, 150, 60);
+        assert_eq!(cls.to_unsub, vec!["settled"]);
+        assert!(cls.retained.is_empty());
+        assert_eq!(cls.refund, 0.0);
     }
 
     #[test]
