@@ -6,5 +6,5 @@ __pycache__/
 target/
 .pytest_cache/
 .venv/
-data/act_full/
+act_full/
 *.log
