@@ -1,0 +1,30 @@
+[package]
+name = "sweep-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+rusqlite = { version = "0.31", features = ["bundled"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+anyhow = "1"
+alloy-primitives = "0.7"
+# NB: brief pinned `alloy-signer = { version = "0.7", features = ["mnemonic"] }`,
+# but alloy-signer 0.7 has NO `mnemonic` feature and the 0.7 `alloy-signer-wallet`
+# crate (which carried mnemonic support) is yanked from crates.io (only
+# 0.0.0-reserved remains). Adapted minimally: drop the broken feature. Mnemonic
+# wallet signing for Task 16 (broker) will need a resolvable crate (e.g. newer
+# alloy line) — resolved there, not here.
+alloy-signer = "0.7"
+alloy-signer-local = "0.7"
+alloy-consensus = "0.7"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
