@@ -4,7 +4,8 @@
 // 订阅 CLOB market WSS(盘口)+ RTDS(Chainlink 行情,后台 pump) →
 // 盘口事件到达时:记录基准价 → 入场窗判定(含结算延迟的窗口结束后一小段) →
 // compute_signal → RiskState::check → PaperBroker::place_buy → 落库 →
-// MarketResolved 判定输赢入账(本任务以日志 + record_signal 落库为准,不写现金)。
+// MarketResolved 判定输赢入账:credit 现金、写 sim_pnl + sim_positions,
+// SETTLE 信号行使用与 BUY 行相同的真实 condition_id(可 join)。
 
 mod broker;
 mod config;
@@ -20,7 +21,7 @@ use broker::{paper::PaperBroker, Broker};
 use config::Config;
 use market_state::{parse_window, symbol_for, WindowState};
 use rules::{GateResult, RiskState};
-use signal::{compute_signal, SignalDecision};
+use signal::{compute_signal, entry_gate, SignalDecision};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use store::{Fill, Store};
@@ -28,13 +29,9 @@ use ws::market::{MarketEvent, MarketFeed};
 use ws::rtds::PriceFeed;
 
 /// 结算滞后窗口:名义窗口结束后仍可能收到盘口(结算约滞后 ~30s),此窗口内仍可买。
+/// (favorite 价内判定与基准价前置常驻 signal::FAVORITE_ASK_GAP / REF_MIN_LEAD_S,
+/// 由 signal::entry_gate 统一判定。)
 const SETTLE_LAG_S: i64 = 60;
-/// 盘口 favorite 判定:只买 ~price_min 的高价边(胜者),绝不买 ~0.01 的低价边(败者)。
-/// 两侧 ask 之和≈1,故 favorite_floor = price_min - gap 唯一地把 favorite 与败者分开。
-const FAVORITE_ASK_GAP: f64 = 0.05;
-/// 基准价须在窗口结束前至少提前这么多秒捕获,方向信号才可信。
-/// 启动过晚(在最后 60s 内才首次见到窗口)时只看不买,避免 ref≈cl 的抛硬币方向。
-const REF_MIN_LEAD_S: i64 = 60;
 
 fn now_ts() -> i64 {
     std::time::SystemTime::now()
@@ -112,7 +109,7 @@ async fn main() -> Result<()> {
 
     // 5) 主循环。
     let mut pb = PaperBroker { cash: 10_000.0 };
-    let mut bought: HashMap<String, (f64, f64)> = HashMap::new(); // asset -> (size, price)
+    let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new(); // asset -> (size, price, opened_ts)
     let mut ref_captured_at: HashMap<String, i64> = HashMap::new(); // asset -> 基准价捕获时刻
     let mut book_events: u64 = 0;
     let mut resolutions: u64 = 0;
@@ -168,17 +165,12 @@ async fn main() -> Result<()> {
                 if !entry_ok { continue; }
                 if w.bought { continue; }
 
-                // 只买盘口 favorite(~price_min 的高价边,唯一可被此区间命中的一侧);
-                // 低价边(败者,~0.01)即使 chainlink 误判也绝不买。
-                let favorite_floor = cfg.strategy.price_min - FAVORITE_ASK_GAP;
-                if book.best_ask < favorite_floor || book.best_ask > cfg.strategy.price_min {
+                // 只买盘口 favorite(~price_min 的高价边,唯一可被此区间命中的一侧);低价边(败者,~0.01)
+                // 即使 chainlink 误判也绝不买。同时要求基准价足够早捕获(见 signal::entry_gate)。
+                let Some(ref_captured) = ref_captured_at.get(&asset_id).copied() else { continue };
+                if !entry_gate(book.best_ask, cfg.strategy.price_min, ref_captured, w.end_ts) {
                     continue;
                 }
-                // 基准价必须足够早捕获,方向信号才可信;启动过晚(最后 60s 内首见)则只看不买。
-                let ref_ok = ref_captured_at.get(&asset_id).copied()
-                    .map(|t| t <= w.end_ts - REF_MIN_LEAD_S)
-                    .unwrap_or(false);
-                if !ref_ok { continue; }
 
                 match compute_signal(book.best_ask, cl_now, ref_price, cfg.strategy.price_min, &side) {
                     SignalDecision::Buy { side } => {
@@ -198,7 +190,7 @@ async fn main() -> Result<()> {
                                 }) {
                                     tracing::warn!("insert_fill failed: {e}");
                                 }
-                                bought.insert(asset_id.clone(), (f.size, f.price));
+                                bought.insert(asset_id.clone(), (f.size, f.price, f.ts));
                                 w.bought = true;
                                 w.buy_side = Some(side.clone());
                                 asset_to_ctx.insert(asset_id.clone(), (cond.clone(), w.clone(), side.clone()));
@@ -216,7 +208,7 @@ async fn main() -> Result<()> {
             MarketEvent::MarketResolved { asset_id, winning_asset_id } => {
                 resolutions += 1;
                 tracing::info!("resolved {asset_id} -> winning {winning_asset_id}");
-                if let Some((size, price)) = bought.remove(&asset_id) {
+                if let Some((size, price, opened_ts)) = bought.remove(&asset_id) {
                     // 我们持有该 asset 的 shares:赢 = 每 share 返 $1;输 = 全损。
                     let pnl = if winning_asset_id == asset_id {
                         size * (1.0 - price)
@@ -224,12 +216,31 @@ async fn main() -> Result<()> {
                         -size * price
                     };
                     risk.record_result(now, pnl, &cfg.strategy);
-                    if let Err(e) = store.record_signal(now, &asset_id, &asset_id, "SETTLE", price, 0.0, 0.0,
-                                                        if pnl >= 0.0 { "WON" } else { "LOST" },
-                                                        &format!("pnl={pnl:.2}")) {
-                        tracing::warn!("record_signal(SETTLE) failed: {e}");
+                    // 入账现金 + 写 sim_pnl(equity 曲线,看板读它)。
+                    pb.cash += pnl;
+                    let equity = pb.cash;
+                    if let Err(e) = store.record_pnl(now, pnl, equity) {
+                        tracing::warn!("record_pnl failed: {e}");
                     }
-                    tracing::info!("settle pnl={pnl:.2} (cash not credited this iteration)");
+                    // SETTLE 行与 BUY 行共用真实 condition_id(从 ctx 查,可 join);
+                    // 找不到 ctx 时现金仍入账,仅跳过 db 侧写(理论上不发生)。
+                    match asset_to_ctx.get(&asset_id) {
+                        Some((cond, _, side)) => {
+                            let status = if pnl >= 0.0 { "WON" } else { "LOST" };
+                            if let Err(e) = store.record_signal(now, cond, &asset_id, "SETTLE", price, 0.0, 0.0,
+                                                                status, &format!("pnl={pnl:.2}")) {
+                                tracing::warn!("record_signal(SETTLE) failed: {e}");
+                            }
+                            if let Err(e) = store.upsert_position(cond, &asset_id, side, size, price,
+                                                                  status, opened_ts, now) {
+                                tracing::warn!("upsert_position failed: {e}");
+                            }
+                            tracing::info!("settle {cond} status={status} pnl={pnl:.2} cash={equity:.2}");
+                        }
+                        None => tracing::warn!(
+                            "settle {asset_id}: no ctx; cash credited={equity:.2}, position not written"
+                        ),
+                    }
                 }
             }
         }

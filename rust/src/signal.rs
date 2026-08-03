@@ -16,6 +16,25 @@ pub enum SignalDecision {
 
 /// 双信号:盘口 favorite(best_ask <= price_min) × Chainlink 方向一致。
 /// favorite_side:盘口低价边("up"/"down")。Chainlink 方向:now < ref => down 赢;now > ref => up 赢。
+/// 盘口 favorite 判定:只买 ~price_min 的高价边(胜者),绝不买 ~0.01 的低价边(败者)。
+/// 两侧 ask 之和≈1,故 favorite_floor = price_min - gap 唯一地把 favorite 与败者分开。
+pub const FAVORITE_ASK_GAP: f64 = 0.05;
+/// 基准价须在窗口结束前至少提前这么多秒捕获,方向信号才可信。
+/// 启动过晚(在最后 60s 内才首次见到窗口)时只看不买,避免 ref≈cl 的抛硬币方向。
+pub const REF_MIN_LEAD_S: i64 = 60;
+
+/// 纯函数入场门:盘口 favorite 在价内 `[price_min - FAVORITE_ASK_GAP, price_min]` ×
+/// 基准价捕获足够早(`ref_captured_at <= end_ts - REF_MIN_LEAD_S`)。
+///
+/// 注意:门控的是基准价相对 `end_ts` 的前置,而非相对 `now`;入场窗的结算滞后跨骑
+/// (`end_ts - now <= entry_window_s && now - end_ts <= SETTLE_LAG_S`)由主循环保留。
+pub fn entry_gate(best_ask: f64, price_min: f64, ref_captured_at: i64, end_ts: i64) -> bool {
+    let favorite_floor = price_min - FAVORITE_ASK_GAP;
+    let in_range = best_ask >= favorite_floor && best_ask <= price_min;
+    let ref_early_enough = ref_captured_at <= end_ts - REF_MIN_LEAD_S;
+    in_range && ref_early_enough
+}
+
 pub fn compute_signal(best_ask_favorite: f64, chainlink_now: f64, reference: f64,
                       price_min: f64, favorite_side: &str) -> SignalDecision {
     if best_ask_favorite > price_min {
@@ -97,5 +116,43 @@ mod tests {
         assert!(parse_window("btc-updown-5m").is_none()); // 缺 start ts
         assert!(parse_window("btc-updown-5m-abc").is_none()); // start 非数字
         assert!(parse_window("btc-updown-xm-123").is_none()); // 时长非数字
+    }
+
+    // --- entry_gate (review round 1): 盘口 favorite 价内 × 基准价足够早 ---
+
+    #[test]
+    fn entry_gate_rejects_loser_ask() {
+        // 败者边 ~0.01,低于 favorite_floor = price_min - 0.05,绝不买
+        assert!(!entry_gate(0.01, 0.99, 1000, 1200));
+    }
+
+    #[test]
+    fn entry_gate_accepts_favorite_in_range() {
+        // favorite 0.99 ∈ [0.94, 0.99],且 ref 捕获早(200s 前)-> 接受
+        assert!(entry_gate(0.99, 0.99, 1000, 1200));
+    }
+
+    #[test]
+    fn entry_gate_rejects_above_price_min() {
+        // favorite 0.995 > price_min 0.99 -> 拒绝(等更优价)
+        assert!(!entry_gate(0.995, 0.99, 1000, 1200));
+    }
+
+    #[test]
+    fn entry_gate_rejects_ref_too_late() {
+        // ref 捕获于结束前 59s(< REF_MIN_LEAD_S=60)-> 拒绝(ref≈cl 抛硬币方向)
+        assert!(!entry_gate(0.99, 0.99, 1200 - 59, 1200));
+    }
+
+    #[test]
+    fn entry_gate_accepts_ref_early() {
+        // ref 捕获于结束前 120s(>= 60s)-> 接受
+        assert!(entry_gate(0.99, 0.99, 1200 - 120, 1200));
+    }
+
+    #[test]
+    fn entry_gate_accepts_ref_exactly_60s() {
+        // 边界:恰好 60s 前捕获(ref_captured_at == end_ts - REF_MIN_LEAD_S)-> 接受
+        assert!(entry_gate(0.99, 0.99, 1200 - 60, 1200));
     }
 }

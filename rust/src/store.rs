@@ -58,6 +58,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn record_pnl(&self, ts: i64, realized: f64, equity: f64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sim_pnl (ts, realized, equity) VALUES (?1,?2,?3)",
+            rusqlite::params![ts, realized, equity],
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_position(&self, condition_id: &str, asset: &str, side: &str, size: f64,
                            avg_price: f64, status: &str, opened_ts: i64, resolved_ts: i64) -> Result<()> {
         self.conn.execute(
@@ -97,5 +105,27 @@ mod tests {
         store.insert_fill(&f).unwrap();
         let n: i64 = store.conn.query_row("SELECT COUNT(*) FROM sim_fills", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
+    }
+
+    // sim_pnl is the dashboard's equity curve (ts PK). Mirror the Python schema exactly.
+    const PNL_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sim_pnl (
+      ts INTEGER PRIMARY KEY,
+      realized REAL,
+      equity REAL
+    );";
+
+    #[test]
+    fn roundtrip_pnl() {
+        let store = Store::open(":memory:").unwrap();
+        store.conn.execute_batch(PNL_SCHEMA).unwrap();
+        store.record_pnl(1000, 5.0, 10005.0).unwrap();
+        store.record_pnl(1001, -3.0, 10002.0).unwrap();
+        let (n, sum_realized, min_equity): (i64, f64, f64) = store.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(realized),0), COALESCE(MIN(equity),0) FROM sim_pnl",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(n, 2);
+        assert!((sum_realized - 2.0).abs() < 1e-9);
+        assert!((min_equity - 10002.0).abs() < 1e-9);
     }
 }
