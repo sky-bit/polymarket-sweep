@@ -8,3 +8,4 @@ target/
 .venv/
 act_full/
 *.log
+python/data/state.json
