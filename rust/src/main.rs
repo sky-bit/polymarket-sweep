@@ -31,8 +31,8 @@ use ws::rtds::rtds_loop;
 /// 结算滞后窗口:名义窗口结束后仍可能收到盘口与结算事件。实测 0.99 favorite 在名义
 /// 结束后 +22..+92s 出现(中位 +31.5s),故 SETTLE_LAG_S 取 95 覆盖该尾部;此窗口内仍可买
 /// (post-end 买入)并可收到 market_resolved 入账。
-/// (favorite 价内判定与基准价前置常驻 signal::FAVORITE_ASK_GAP / REF_MIN_LEAD_S /
-/// REF_MAX_LAG_S,由 signal::entry_gate 统一判定。)
+/// (favorite 价内判定为 [price_min, 1.0) 下界区间 —— 含 0.999、不含 1.0 —— 与基准价前置
+/// 常驻 signal::entry_gate(REF_MIN_LEAD_S / REF_MAX_LAG_S),统一判定。)
 const SETTLE_LAG_S: i64 = 95;
 
 fn now_ts() -> i64 {

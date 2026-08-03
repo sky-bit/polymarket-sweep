@@ -14,12 +14,11 @@ pub enum SignalDecision {
     Skip { reason: String },
 }
 
-/// 双信号:盘口 favorite(best_ask <= price_min) × Chainlink 方向一致。
+/// 双信号:盘口 favorite(best_ask ∈ [price_min, 1.0)) × Chainlink 方向一致。
 /// favorite_side:盘口低价边("up"/"down")。Chainlink 方向:now < ref => down 赢;now > ref => up 赢。
 /// 盘口 favorite 判定:只买 ~price_min 的高价边(胜者),绝不买 ~0.01 的低价边(败者)。
-/// 两侧 ask 之和≈1,故 favorite_floor = price_min - gap 唯一地把 favorite 与败者分开。
-/// gap=0.01 使成交价贴近回测口径(回测只统计 >=0.99 的成交),避免滑落到 0.94~0.98。
-pub const FAVORITE_ASK_GAP: f64 = 0.01;
+/// price_min 是回测口径的下界(floor):ask >= price_min 即价内,含 0.999 —— 回测成交集中在
+/// 0.99 与 0.999,旧逻辑把 price_min 当上界导致 0.999 被漏买;上界取 < 1.0:1.0 买入零边际,永不买。
 /// 基准价须在窗口结束前至少提前这么多秒捕获,方向信号才可信。
 /// 启动过晚(在最后 60s 内才首次见到窗口)时只看不买,避免 ref≈cl 的抛硬币方向。
 pub const REF_MIN_LEAD_S: i64 = 60;
@@ -28,7 +27,7 @@ pub const REF_MIN_LEAD_S: i64 = 60;
 /// 整窗跳过不买(基准可能已滞后数分钟)。
 pub const REF_MAX_LAG_S: i64 = 30;
 
-/// 纯函数入场门:盘口 favorite 在价内 `[price_min - FAVORITE_ASK_GAP, price_min]` ×
+/// 纯函数入场门:盘口 favorite 在价内 `[price_min, 1.0)`(price_min 是回测口径下界,含 0.999)×
 /// 基准价在开盘后 `REF_MAX_LAG_S` 内捕获(`ref_captured_at <= start_ts + REF_MAX_LAG_S`)×
 /// 基准价离窗口结束足够早(`ref_captured_at <= end_ts - REF_MIN_LEAD_S`)。
 /// 三条同时满足才放行;错过开盘捕获(启动过晚/首包过晚)则整窗跳过。
@@ -36,8 +35,7 @@ pub const REF_MAX_LAG_S: i64 = 30;
 /// 注意:门控的是基准价相对 `start_ts`/`end_ts` 的前置,而非相对 `now`;入场窗的结算滞后跨骑
 /// (`end_ts - now <= entry_window_s && now - end_ts <= SETTLE_LAG_S`)由主循环保留。
 pub fn entry_gate(best_ask: f64, price_min: f64, ref_captured_at: i64, start_ts: i64, end_ts: i64) -> bool {
-    let favorite_floor = price_min - FAVORITE_ASK_GAP;
-    let in_range = best_ask >= favorite_floor && best_ask <= price_min;
+    let in_range = best_ask >= price_min && best_ask < 1.0;
     let ref_within_max_lag = ref_captured_at <= start_ts + REF_MAX_LAG_S;
     let ref_early_enough = ref_captured_at <= end_ts - REF_MIN_LEAD_S;
     in_range && ref_within_max_lag && ref_early_enough
@@ -45,13 +43,13 @@ pub fn entry_gate(best_ask: f64, price_min: f64, ref_captured_at: i64, start_ts:
 
 pub fn compute_signal(best_ask_favorite: f64, chainlink_now: f64, reference: f64,
                       price_min: f64, favorite_side: &str, now: i64, end_ts: i64) -> SignalDecision {
-    if best_ask_favorite > price_min {
+    if best_ask_favorite < price_min {
         return SignalDecision::Skip { reason: "book not at threshold".into() };
     }
     if reference <= 0.0 {
         return SignalDecision::Skip { reason: "no reference price".into() };
     }
-    // 结算滞后(post-end):盘口 favorite 已到价(<= price_min)本身就是结果信号 —— 成交价已确定,
+    // 结算滞后(post-end):盘口 favorite 已到价(>= price_min,含 0.999)本身就是结果信号 —— 成交价已确定,
     // 不再依赖脆弱的实时 Chainlink 方向(RTDS 会把小价格四舍五入到 2 位小数,ref==cl 恒判为 up,
     // 导致下行 favorite 被误杀)。这就是本 bot 在主机会中交易结束后 0.99 favorite 的修复。
     if now > end_ts {
@@ -116,11 +114,23 @@ mod tests {
     // --- edge cases (self-review) ---
 
     #[test]
-    fn skip_when_book_above_threshold() {
+    fn buy_favorite_at_0_999() {
+        // 0.999 ∈ [price_min, 1.0):回测成交集中在 0.99 与 0.999,这是旧逻辑(best_ask <= price_min)
+        // 漏掉的最常见成交价。price_min=0.99 是下界(floor),0.999 在价内 → Buy + entry_gate 放行。
+        let d = compute_signal(0.999, 64000.0, 64010.0, 0.99, "down", 100, 200);
+        assert!(matches!(d, SignalDecision::Buy { side } if side == "down"));
+        assert!(entry_gate(0.999, 0.99, 1010, 1000, 1300));
+    }
+
+    #[test]
+    fn reject_ask_below_price_min_floor() {
+        // 0.98 < price_min(0.99):低于回测下界,compute_signal Skip、entry_gate 拒绝。
+        // 旧逻辑允许 [0.98, 0.99],现改为 [price_min, 1.0) 后 0.98 不再价内。
         assert!(matches!(
-            compute_signal(0.995, 64000.0, 64010.0, 0.99, "down", 100, 200),
+            compute_signal(0.98, 64000.0, 64010.0, 0.99, "down", 100, 200),
             SignalDecision::Skip { .. }
         ));
+        assert!(!entry_gate(0.98, 0.99, 1010, 1000, 1300));
     }
 
     #[test]
@@ -149,29 +159,30 @@ mod tests {
     }
 
     // --- entry_gate (final review): 盘口 favorite 价内 × 基准价开盘捕获 × 基准价提前量 ---
-    // 测试窗口:start_ts=1000, end_ts=1300(5 分钟);favorite_floor = 0.99 - 0.01 = 0.98。
+    // 测试窗口:start_ts=1000, end_ts=1300(5 分钟);price_min=0.99 作为价内下界。
 
     #[test]
     fn entry_gate_rejects_loser_ask() {
-        // 败者边 ~0.01,低于 favorite_floor = price_min - 0.01,绝不买
+        // 败者边 ~0.01,低于 price_min(0.99)下界,绝不买
         assert!(!entry_gate(0.01, 0.99, 1010, 1000, 1300));
     }
 
     #[test]
     fn entry_gate_accepts_favorite_in_range() {
-        // favorite 0.99 ∈ [0.98, 0.99],ref 开盘后 10s 捕获(< REF_MAX_LAG_S=30)-> 接受
+        // favorite 0.99 ∈ [0.99, 1.0),ref 开盘后 10s 捕获(< REF_MAX_LAG_S=30)-> 接受
         assert!(entry_gate(0.99, 0.99, 1010, 1000, 1300));
     }
 
     #[test]
-    fn entry_gate_rejects_above_price_min() {
-        // favorite 0.995 > price_min 0.99 -> 拒绝(等更优价)
-        assert!(!entry_gate(0.995, 0.99, 1010, 1000, 1300));
+    fn entry_gate_rejects_literal_one_no_edge() {
+        // 1.0 买入零边际(胜者只返 $1),上界 < 1.0 → 拒绝;0.995 已属价内(>= price_min)。
+        assert!(!entry_gate(1.0, 0.99, 1010, 1000, 1300));
+        assert!(entry_gate(0.995, 0.99, 1010, 1000, 1300));
     }
 
     #[test]
-    fn entry_gate_rejects_favorite_below_new_floor() {
-        // gap 0.05→0.01 后,0.95(旧区间 [0.94, 0.99] 内)已出价内 → 拒绝,成交价贴近回测口径
+    fn entry_gate_rejects_favorite_below_price_min_floor() {
+        // 0.95 < price_min(0.99):低于回测下界 → 拒绝,成交价贴近回测口径(>= 0.99,含 0.999)。
         assert!(!entry_gate(0.95, 0.99, 1010, 1000, 1300));
     }
 
