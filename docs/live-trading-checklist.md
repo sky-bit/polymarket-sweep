@@ -38,19 +38,19 @@
 | P1A-04 | redeem 交易 | 构造并签名 redeem 交易(Exchange / NegRiskAdapter) | 1d | ⬜ |
 | P1A-05 | receipt 确认 | 等待并确认 redeem 上链成功 | 0.5d | ⬜ |
 | P1A-06 | 余额刷新 | 刷新 USDC / token 余额 | 0.25d | ⬜ |
-| P1A-07 | 本地账本关闭 | 持仓归零 + 记录最终 PnL + 风控入账 | 0.25d | 🔶 纸面有 |
+| P1A-07 | 本地账本关闭 | RedemptionService REDEEMED 终态 | 0.25d | 🔶 骨架 |
 
 ### 1B 订单生命周期与异常恢复
 | ID | 项 | 描述 | 工作量 | 状态 |
 |---|---|---|---|---|
-| P1B-01 | post_order 延迟成交 | 下单成功后 trade 事件延迟出现的确认 | 0.5d | ⬜ |
+| P1B-01 | post_order 延迟成交 | sidecar OrderTracker 对账(fetch /data/order) | 0.5d | 🔶 骨架已建,实盘待验 |
 | P1B-02 | FOK 零成交确认 | FOK 未成交的最终状态确认 | 0.25d | ⬜ |
-| P1B-03 | FAK 部分成交终态 | FAK 部分成交的剩余撤单状态 | 0.5d | ⬜ |
+| P1B-03 | FAK 部分成交终态 | OrderTracker PARTIAL→REDEEMED/CANCELLED | 0.5d | 🔶 |
 | P1B-04 | GTD 到期处理 | 到期订单清理 | 0.25d | ⬜ |
 | P1B-05 | 崩溃后 pending 恢复 | 重启后从 `/data/orders` 恢复未知订单状态 | 1d | ⬜ |
 | P1B-06 | 远程未知订单 | 对账未知订单(撤单/置 pending) | 0.5d | ⬜ |
 | P1B-07 | 取消结果确认 | cancel 的最终确认 | 0.25d | ⬜ |
-| P1B-08 | 防重复下单 | 不确定状态下禁止重复下单(idempotency) | 0.5d | ⬜ |
+| P1B-08 | 防重复下单 | OrderTracker 幂等 + 409 | 0.5d | ✅ 骨架 |
 
 ### 1C 钱包与 Approval(非 EOA 支持)
 | ID | 项 | 描述 | 工作量 | 状态 |
@@ -64,7 +64,7 @@
 ### 1D 数值安全(金额类型)
 | ID | 项 | 描述 | 工作量 | 状态 |
 |---|---|---|---|---|
-| P1D-01 | Decimal 类型 | 金额改 Decimal(或整数 token units)替代 f64 | 1d | ⬜ (21 处 f64) |
+| P1D-01 | Decimal 边界 | numeric.to_decimal 拒 NaN/Inf + tick 量化 | 1d | 🔶 边界已做,内部 f64 待渐进 |
 | P1D-02 | 价格 tick quantization | 明确 tick 量化对齐 | 0.5d | ⬜ |
 | P1D-03 | size quantization | 明确尺寸量化 | 0.25d | ⬜ |
 | P1D-04 | 费用/成交成本计算 | 明确 taker/maker 费率与滑点模型 | 0.5d | ⬜ |
@@ -72,23 +72,23 @@
 ### 1E 认证与签名
 | ID | 项 | 描述 | 工作量 | 状态 |
 |---|---|---|---|---|
-| P1E-01 | L2 签名 known-answer 验证 | STANDARD vs URL_SAFE base64,对 py clob_client 核对 | 0.5d | ⬜ |
+| P1E-01 | 签名 known-answer | 真实 SDK wire probe + FakeClient 对齐 | 0.5d | 🔶 骨架 |
 | P1E-02 | EIP-712 订单签名 | alloy 实现 Order 签名(注意 alloy mnemonic feature 被 yank,需重新解决) | 1d | ⬜ |
 
 ## Phase 2 · 安全层(fail-closed)
 
 | ID | 项 | 描述 | 工作量 | 状态 |
 |---|---|---|---|---|
-| P2-01 | 行情陈旧拒单 | 行情过期 → 拒绝开仓(不只是重连) | 0.5d | 🔶 看门狗有,拒单缺 |
+| P2-01 | 行情陈旧拒单 | sidecar 盘口复核拒单 | 0.5d | 🔶 骨架 |
 | P2-02 | DB 写失败停 | 事务失败 → 停止并告警 | 0.25d | 🔶 事务有,停机缺 |
 | P2-03 | 余额不足停 | 余额不足 → 拒绝下单 | 0.25d | ⬜ |
-| P2-04 | 协议不确定停 | 未知协议状态 → fail closed | 0.25d | ⬜ |
+| P2-04 | 协议不确定停 | fail-closed 双联锁 | 0.25d | ✅ 骨架 |
 
 ## Phase 3 · 验证层
 
 | ID | 项 | 描述 | 工作量 | 状态 |
 |---|---|---|---|---|
-| P3-01 | 协议级集成测试 | 真实订单生命周期(下单→成交→结算→赎回→余额) | 1-2d | ⬜ |
+| P3-01 | 协议级集成测试 | 订单生命周期(下单→成交→结算→赎回→幂等→账本关闭) | 1-2d | 🔶 mock 端到端已建,真实 CLOB 待验 |
 | P3-02 | 小额沙盒验证 | 最小额度真实资金跑通 | 0.5-1d | ⬜ |
 
 ## Phase 4 · 运营层

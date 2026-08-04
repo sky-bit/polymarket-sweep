@@ -13,7 +13,8 @@ from executor.mock_clob import create_mock_clob
 def st():
     s = {"balances": {"USDC": 10000.0}, "positions": {},
          "markets": {"c1": {"winner": "t1"}},
-         "books": {"t1": [("0.99", 500.0)]}}
+         "books": {"t1": [("0.99", 500.0)]},
+         "orders": {}, "tick_sizes": {}, "next_error": None, "log": [], "auth_ok": True}
     return s
 
 
@@ -43,6 +44,77 @@ def test_balance_and_positions(st):
     c = TestClient(create_mock_clob(st))
     assert c.get("/data/balance").json()["USDC"] == 10000.0
     assert c.get("/data/positions").json() == {"positions": {}}
+
+
+# ---- Task 10 覆盖率补强:mock HTTP 面其余端点(fail-closed/404/V2 解析) ----
+
+def test_auth_fail(st):
+    st["auth_ok"] = False
+    assert TestClient(create_mock_clob(st)).get("/auth").status_code == 401
+
+
+def test_version_and_tick_size(st):
+    c = TestClient(create_mock_clob(st))
+    assert c.get("/version").json() == {"version": 2}
+    assert c.get("/tick-size", params={"token_id": "t1"}).json()["minimum_tick_size"] == "0.01"
+    st["tick_sizes"]["t1"] = "0.001"
+    assert c.get("/tick-size", params={"token_id": "t1"}).json()["minimum_tick_size"] == "0.001"
+
+
+def test_order_next_error_400(st):
+    st["next_error"] = "boom"
+    c = TestClient(create_mock_clob(st))
+    r = c.post("/order", json={"token": "t1", "price": 0.99, "size": 100, "order_type": "FOK"})
+    assert r.status_code == 400 and r.json()["error"] == "boom"
+
+
+def test_order_below_best_ask_zero_fill(st):
+    # 报价低于卖一 → 盘口循环 break,零成交 → FOK refunded
+    c = TestClient(create_mock_clob(st))
+    r = c.post("/order", json={"token": "t1", "price": 0.50, "size": 100, "order_type": "FOK"})
+    assert r.json()["status"] == "refunded"
+
+
+def test_sdk_style_v2_order_amounts(st):
+    # 真实 py-clob-client-v2 v1.1.0 请求体(V2 订单):maker/taker 为 6 位小数缩放整数。
+    # BUY: price=maker/taker=99000000/100000000=0.99, size=taker/1e6=100。
+    c = TestClient(create_mock_clob(st))
+    r = c.post("/order", json={
+        "order": {"tokenId": "t1", "makerAmount": 99000000, "takerAmount": 100000000,
+                  "side": "BUY"},
+        "orderType": "FOK"})
+    assert r.json()["status"] == "matched"
+    assert float(r.json()["matched"]) == 100.0
+    assert st["positions"]["t1"] == 100.0
+
+
+def test_data_order_and_orders(st):
+    c = TestClient(create_mock_clob(st))
+    assert c.get("/data/order/zzz").status_code == 404
+    c.post("/order", json={"token": "t1", "price": 0.99, "size": 100, "order_type": "FOK"})
+    oid = list(st["orders"])[0]
+    assert c.get(f"/data/order/{oid}").json()["status"] == "matched"
+    assert len(c.get("/data/orders").json()["orders"]) == 1
+
+
+def test_market_404(st):
+    assert TestClient(create_mock_clob(st)).get("/markets/does-not-exist").status_code == 404
+
+
+def test_cancel_endpoint(st):
+    c = TestClient(create_mock_clob(st))
+    assert c.delete("/orders/zzz").status_code == 404
+    c.post("/order", json={"token": "t1", "price": 0.99, "size": 100, "order_type": "FOK"})
+    oid = list(st["orders"])[0]
+    assert c.delete(f"/orders/{oid}").json()["status"] == "cancelled"
+    assert st["orders"][oid]["status"] == "cancelled"
+
+
+def test_log_endpoint(st):
+    c = TestClient(create_mock_clob(st))
+    assert c.get("/__log").json()["log"] == []
+    c.post("/order", json={"token": "t1", "price": 0.99, "size": 100, "order_type": "FOK"})
+    assert len(c.get("/__log").json()["log"]) == 1
 
 
 # ---------------------------------------------------------------------------

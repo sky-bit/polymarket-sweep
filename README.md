@@ -67,6 +67,87 @@ Dashboard:目标用户画像 + 回测结果 + 模拟盘表现
   `live broker disabled (mode=paper)`,**实盘启用已留待后续**——需先用真实 secret
   做端到端验签通过后,再放开 `place_buy` 并接入交易员 / API key 配置(见设计文档 §1.3)。
 
+## Sidecar 执行层(Python FastAPI)
+
+「Rust 热路径 → Python sidecar → Polymarket CLOB」的实盘执行骨架(`python/executor/`)。
+Rust 主循环在 `mode=sidecar` 下把下单/结算决策发到本机 sidecar HTTP API;Rust 与 sidecar
+共享同一个 `sweep.db`(live_orders 表)订单账本,sidecar 单写者负责订单生命周期状态机
+(SUBMITTED→OPEN→FILLED→REDEEMED)。
+
+### 架构
+
+```
+Rust 热路径(mode=sidecar)──HTTP──▶ sidecar(FastAPI:8899)──▶ py-clob-client-v2 ──▶ Polymarket CLOB
+    │                                 │   ├─ OrderTracker   (SQLite live_orders 状态机 + 幂等 + 崩溃恢复)
+    │                                 │   ├─ Executor       (下单/撤单/余额/持仓,薄封装 SDK)
+    │                                 │   └─ RedemptionService (结算→REDEEMED 记账)
+    └────────────── sweep.db(共享账本,跨语言只读) ◀───────────┘
+```
+
+- `python/executor/app.py`:`create_app` 暴露 `/order /cancel /redeem/{cid} /open_orders /balance /positions /health`;
+  拒单原因回写 `missed_windows`(Rust 侧)。
+- `python/executor/order_tracker.py`:状态机 + SQLite 持久化 + 防重复下单(同 condition 只允许一个活跃订单,FILLED 后重放 → 409)。
+- `python/executor/client.py`:`Executor` 封装 `py-clob-client-v2`;测试注入 `FakeClobClient`(与 SDK v1.1.0 面同构)。
+- `python/executor/redemption.py`:`REDEEMED` 终态记账(真实链上 redeem 广播推迟,范围外)。
+
+### .env.executor(模板)
+
+```bash
+# 复制为仓库根 .env.executor(已被 gitignore),sidecar 启动时自动加载
+CLOB_HOST=http://127.0.0.1:18080      # mock | Amoy 测试网 CLOB | https://clob.polymarket.com(生产)
+CLOB_SIGNER_KEY=0x...                  # 签名私钥(必填,缺失 fail fast)
+CLOB_FUNDER=0x...                      # 资金账户(可空 = signer)
+CLOB_CHAIN_ID=137                      # 137 Polygon / 80002 Amoy
+CLOB_API_KEY=                          # 已有 API key;空则启动时 create_or_derive
+CLOB_API_SECRET=
+CLOB_API_PASSPHRASE=
+CLOB_SIGNATURE_TYPE=0                  # auto | 0 EOA | 2 Gnosis Safe
+CLOB_DB_PATH=sweep.db
+SIDECAR_HOST=127.0.0.1
+SIDECAR_PORT=8899
+# 生产主机需要双联锁:env 的 ALLOW_REAL=1 + CLI 的 --real
+ALLOW_REAL=0
+```
+
+### 运行
+
+```bash
+# 依赖(锁定 py-clob-client-v2==1.1.0,升版前先跑 wire probe,见 requirements.txt)
+pip install -r requirements.txt
+
+# 端到端验证(自启 mock CLOB + sidecar,模拟 Rust 调用,打印 E2E PASS)
+cd python && python scripts/e2e_sidecar.py
+# 等价 pytest 版本(全量闭环断言)
+python -m pytest python/tests/test_e2e_sidecar.py -q
+
+# 启动 sidecar(连 mock / 测试环境)
+python -m executor --host 127.0.0.1 --port 8899
+```
+
+### 安全联锁(ALLOW_REAL=1 + --real 双联锁)
+
+生产主机 `https://clob.polymarket.com` 被双层联锁:
+
+1. `executor/config.py:load_config`:host 命中 `PROD_HOSTS` 且环境变量 `ALLOW_REAL != "1"` → 直接抛错拒绝启动。
+2. `executor/__main__.py`:host 命中生产且未传 CLI 标志 `--real` → `REFUSED` 退出。
+
+只有 `ALLOW_REAL=1`(env)与 `--real`(CLI)同时满足才允许连生产 CLOB——任一缺失 fail closed。
+另有运行时联锁:`app.py` 的 `/order` 先做盘口复核(价格/深度不符即拒),下单异常一律把预留行
+标记 FAILED,绝不复买。
+
+### 目标环境
+
+| 环境 | `CLOB_HOST` | 说明 |
+|---|---|---|
+| mock | `http://127.0.0.1:18080` | 离线确定性,e2e 脚本/测试默认 |
+| Amoy 测试网 | 测试网 CLOB(URL 待配) | 需真实签名,骨架期未验 |
+| 生产 | `https://clob.polymarket.com` | 双联锁 + 真实资金,未启用 |
+
+### 执行层测试
+
+`python/executor` 覆盖率 ≥80%(当前 88%)。端到端闭环(下单→成交→结算→赎回→幂等→账本关闭)
+在 `python/tests/test_e2e_sidecar.py` + `python/scripts/e2e_sidecar.py`。
+
 ## 看板
 
 FastAPI + ECharts 单页(`python/dashboard/`),三个区块对应三个只读接口:

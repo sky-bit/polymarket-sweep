@@ -162,3 +162,124 @@ def test_cancel_filled_order_409(app):
     rr = c.post(f"/cancel/{r.json()['order_id']}")
     assert rr.status_code == 409
     assert "FILLED" in rr.json()["error"]
+
+
+# ---------------------------------------------------------------------------
+# Task 10 覆盖率补强:app.py fail-closed 分支 + 只读端点(此前全部无测试)
+# ---------------------------------------------------------------------------
+
+def test_order_missing_condition_token_422(app):
+    r = TestClient(app).post("/order", json={"size": 100, "price": 0.99, "tif": "FOK"})
+    assert r.status_code == 422  # condition_id/token_id required
+
+
+def test_order_book_moved_reject(app):
+    # 盘口卖一高于报价(best_ask > price)→ fail-closed 拒单,不落任何订单
+    c = TestClient(app)
+    r = c.post("/order", json={"condition_id": "c1", "token_id": "t1", "size": 100,
+                               "price": 0.50, "tif": "FOK", "entry_ts": 1700000000})
+    assert r.status_code == 400
+    assert "book moved" in r.json()["error"]
+
+
+class _ExplodingBookClob(FakeClobClient):
+    def get_order_book(self, token_id):
+        raise RuntimeError("clob unreachable")
+
+
+def test_order_book_check_failure_503(tmp_path):
+    # 盘口复核本身失败 → 503 fail-closed,绝不冒险下单
+    cfg = _cfg(tmp_path)
+    tracker = OrderTracker(cfg.db_path)
+    ex = Executor(cfg, client=_ExplodingBookClob(book=[("0.99", 500.0)]))
+    a = create_app(cfg, tracker, ex, _StubRedemption())
+    r = TestClient(a).post("/order", json={"condition_id": "c1", "token_id": "t1", "size": 100,
+                                           "price": 0.99, "tif": "FOK", "entry_ts": 1700000000})
+    assert r.status_code == 503
+    assert "book check failed" in r.json()["error"]
+    assert len(tracker.all_open()) == 0  # 预检失败 → 无 SUBMITTED 残留
+
+
+def test_order_rejected_marks_failed(tmp_path):
+    # CLOB 拒单(OrderRejected)→ 400 + 预留行 FAILED(fail-closed:绝不复买)
+    cfg = _cfg(tmp_path)
+    tracker = OrderTracker(cfg.db_path)
+    ex = Executor(cfg, client=FakeClobClient(book=[("0.99", 500.0)], fill_policy="reject"))
+    a = create_app(cfg, tracker, ex, _StubRedemption())
+    r = TestClient(a).post("/order", json={"condition_id": "c1", "token_id": "t1", "size": 100,
+                                           "price": 0.99, "tif": "FOK", "entry_ts": 1700000000})
+    assert r.status_code == 400
+    rec = tracker.any_for_condition("c1")
+    assert rec is not None and rec.status == "FAILED"
+
+
+class _ExplodingPlaceClob(FakeClobClient):
+    def create_and_post_order(self, order_args, options=None, order_type=None, post_only=False, defer_exec=False):
+        raise ConnectionError("clob down")
+
+
+def test_order_place_error_marks_failed_502(tmp_path):
+    cfg = _cfg(tmp_path)
+    tracker = OrderTracker(cfg.db_path)
+    ex = Executor(cfg, client=_ExplodingPlaceClob(book=[("0.99", 500.0)]))
+    a = create_app(cfg, tracker, ex, _StubRedemption())
+    r = TestClient(a).post("/order", json={"condition_id": "c1", "token_id": "t1", "size": 100,
+                                           "price": 0.99, "tif": "FOK", "entry_ts": 1700000000})
+    assert r.status_code == 502
+    assert tracker.get(r.json().get("order_id") or tracker.any_for_condition("c1").order_id).status == "FAILED"
+
+
+class _LivePlaceClob(FakeClobClient):
+    """下单成功但未成交(status live / matched 0)→ 走 FAILED 落库分支。"""
+    def create_and_post_order(self, order_args, options=None, order_type=None, post_only=False, defer_exec=False):
+        return {"success": True, "orderID": "mock-live-1", "status": "live",
+                "matchedAmount": "0", "averagePrice": "0"}
+
+
+def test_order_unfilled_marks_failed(tmp_path):
+    cfg = _cfg(tmp_path)
+    tracker = OrderTracker(cfg.db_path)
+    ex = Executor(cfg, client=_LivePlaceClob(book=[("0.99", 500.0)]))
+    a = create_app(cfg, tracker, ex, _StubRedemption())
+    r = TestClient(a).post("/order", json={"condition_id": "c1", "token_id": "t1", "size": 100,
+                                           "price": 0.99, "tif": "FOK", "entry_ts": 1700000000})
+    assert r.status_code == 201
+    rec = tracker.any_for_condition("c1")
+    assert rec.status == "FAILED"  # 零成交 → 不是 FILLED,落 FAILED
+    assert rec.exchange_order_id == "mock-live-1"
+
+
+def test_get_order_roundtrip_and_404(app):
+    c = TestClient(app)
+    r = c.post("/order", json={"condition_id": "c1", "token_id": "t1", "size": 100,
+                               "price": 0.99, "tif": "FOK", "entry_ts": 1700000000})
+    oid = r.json()["order_id"]
+    got = c.get(f"/order/{oid}")
+    assert got.status_code == 200 and got.json()["order_id"] == oid
+    assert c.get("/order/does-not-exist").status_code == 404
+
+
+def test_cancel_missing_404(app):
+    assert TestClient(app).post("/cancel/does-not-exist").status_code == 404
+
+
+class _ExplodingCancelClob(FakeClobClient):
+    def cancel_order(self, payload):
+        raise RuntimeError("cancel failed")
+
+
+def test_cancel_clob_error_502(tmp_path):
+    cfg = _cfg(tmp_path)
+    tracker = OrderTracker(cfg.db_path)
+    ex = Executor(cfg, client=_ExplodingCancelClob(book=[("0.99", 500.0)]))
+    a = create_app(cfg, tracker, ex, _StubRedemption())
+    rec = tracker.submit("c1", "t1", 100.0, 0.99, "FOK", 1700000000)
+    r = TestClient(a).post(f"/cancel/{rec.order_id}")
+    assert r.status_code == 502
+    assert "cancel failed" in r.json()["error"]
+
+
+def test_balance_and_positions_endpoints(app):
+    c = TestClient(app)
+    assert c.get("/balance").json() == {"balance": "10000.0", "allowance": "10000.0"}
+    assert c.get("/positions").json() == {"data": [], "next_cursor": "MA=="}
