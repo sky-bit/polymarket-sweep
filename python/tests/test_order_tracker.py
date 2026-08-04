@@ -34,11 +34,24 @@ def test_status_transition_invalid_raises(tracker):
         tracker.update(rec.order_id, status="FILLED")
         tracker.update(rec.order_id, status="CANCELLED")  # FILLED → CANCELLED 非法
 
-def test_reconcile_startup(tracker):
+def test_reconcile_startup_keys_on_exchange_order_id(tracker):
+    # 对账 fetcher 必须收**真实 CLOB 单号**(exchange_order_id)。合成 id
+    # (condition_id-entry_ts)真实 CLOB 无法解析 → 404 → 误判 FAILED。
     rec = tracker.submit("c1", "t1", 100.0, 0.99, "FOK", 1700000000)
-    n = tracker.reconcile_startup(lambda oid: "OPEN" if oid == rec.order_id else "FAILED")
+    rec = tracker.update(rec.order_id, exchange_order_id="real-ex-123")
+    # lambda 只在收到真实单号时判 OPEN;若实现误把合成 id 传给 fetcher,这里返回 FAILED → 断言失败
+    n = tracker.reconcile_startup(lambda oid: "OPEN" if oid == "real-ex-123" else "FAILED")
     assert n == 1
     assert tracker.get(rec.order_id).status == "OPEN"
+
+def test_reconcile_startup_falls_back_to_synthetic_id(tmp_path):
+    # 老行无 exchange_order_id → 回退合成 id(仍能对账,不致 key 崩溃)
+    t = OrderTracker(tmp_path / "t.db")
+    rec = t.submit("c1", "t1", 100.0, 0.99, "FOK", 1700000000)
+    assert rec.exchange_order_id == ""
+    n = t.reconcile_startup(lambda oid: "OPEN" if oid == rec.order_id else "FAILED")
+    assert n == 1
+    assert t.get(rec.order_id).status == "OPEN"
 
 def test_all_open_and_open_for_condition(tracker):
     a = tracker.submit("c1", "t1", 100.0, 0.99, "FOK", 1700000000)

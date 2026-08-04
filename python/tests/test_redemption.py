@@ -67,12 +67,27 @@ def test_redeem_winner_from_market_fallback(tmp_path):
 
 
 def test_redeem_market_lookup_failure_fallback(tmp_path):
-    # get_market 抛异常 → _winner 返回 None;骨架期 winner=None → eligibility 放行
+    # get_market 抛异常 → _winner 返回 None;fail-closed:赢家未确认 → 不标 REDEEMED
     red, ex, tracker = _setup_market(tmp_path, market=None)
     rec = tracker.submit("c1", "t1", 100.0, 0.99, "FOK", 1700000000)
     tracker.update(rec.order_id, status="FILLED", filled_size=100.0, avg_price=0.99)
     out = red.redeem("c1")
+    assert out["redeemed"] is False
+    assert out["reason"] == "winner unresolved"
+    assert tracker.get(rec.order_id).status == "FILLED"  # 未被标 REDEEMED
+
+
+def test_redeem_recoverable_after_winner_resolved(tmp_path):
+    # 赢家一度查不到(fail-closed 拒绝)后,赢家确认再 redeem → 标 REDEEMED
+    red, ex, tracker = _setup_market(tmp_path, market=None)
+    rec = tracker.submit("c1", "t1", 100.0, 0.99, "FOK", 1700000000)
+    tracker.update(rec.order_id, status="FILLED", filled_size=100.0, avg_price=0.99)
+    first = red.redeem("c1")
+    assert first["redeemed"] is False and first["reason"] == "winner unresolved"
+    assert tracker.get(rec.order_id).status == "FILLED"
+    out = red.redeem("c1", winner="t1")  # 赢家确认 → 成功标 REDEEMED
     assert out["redeemed"] is True
+    assert tracker.get(rec.order_id).status == "REDEEMED"
 
 
 def test_redeem_not_winning_token_rejected(tmp_path):

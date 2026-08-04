@@ -11,7 +11,13 @@ pub struct SidecarBroker {
 
 impl SidecarBroker {
     pub fn new(url: String, tif: String, starting_cash: f64) -> Self {
-        Self { url, tif, client: reqwest::blocking::Client::new(), cash: starting_cash }
+        // 阻塞 POST 加超时:sidecar 失速时本地调用 5s 内返回 Err,绝不无限挂起
+        // (builder 失败几乎不可能 → 回退到默认 Client,保持 new 返回 Self)。
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        Self { url, tif, client, cash: starting_cash }
     }
 
     /// 经本地 sidecar 下单(FOK)。asset = CLOB token_id,condition_id 用于 sidecar 幂等。

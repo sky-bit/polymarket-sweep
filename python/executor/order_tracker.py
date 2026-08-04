@@ -182,12 +182,18 @@ class OrderTracker:
             conn.close()
 
     def reconcile_startup(self, fetcher: Callable[[str], str]) -> int:
-        """把 crash 遗留的 SUBMITTED 对账为 OPEN/FAILED。fetcher(order_id) -> 'OPEN'|'...'"""
+        """把 crash 遗留的 SUBMITTED 对账为 OPEN/FAILED。
+
+        fetcher(exchange_order_id) -> 'OPEN'|'...':收的是**真实 CLOB 单号**
+        (exchange_order_id)。合成 id(condition_id-entry_ts)真实 CLOB 无法解析,
+        会 404 → 把仍在市场上的活单误判 FAILED。老行无真实单号时回退合成 id。
+        """
         n = 0
         for rec in self.all_open():
             if rec.status != "SUBMITTED":
                 continue
-            live = fetcher(rec.order_id)
+            real_id = rec.exchange_order_id or rec.order_id
+            live = fetcher(real_id)
             self.update(rec.order_id, status="OPEN" if live == "OPEN" else "FAILED")
             n += 1
         return n

@@ -15,6 +15,7 @@ def test_quantize_price_rounds_down_to_tick():
     assert quantize_price(0.999, "0.01") == Decimal("0.99")
     assert quantize_price(0.99, "0.01") == Decimal("0.99")
 
-def test_quantize_size_rounds_half_up():
+def test_quantize_size_rounds_down():
+    # ROUND_DOWN:尺寸是风控上限,ROUND_HALF_UP 会把 12.6 进到 13 超上限 → 必须向下取整
     assert quantize_size(12.4) == Decimal("12")
-    assert quantize_size(12.6) == Decimal("13")
+    assert quantize_size(12.6) == Decimal("12")

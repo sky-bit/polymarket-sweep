@@ -34,7 +34,9 @@ class WalletService:
         if self.cfg.signature_type != "auto":
             return int(self.cfg.signature_type)
         code = self._code_probe(self.cfg.funder) if self._code_probe else None
-        if code and any(m in code.lower() for m in _GNOSIS_MARKERS):
+        # 两侧都小写再比对:"isOwner"(大写 O)在原始 code 里出现即命中,不能只查
+        # code.lower() 里的原样标记(旧 bug:"isOwner" 永远匹配不上小写文本)。
+        if code and any(m.lower() in code.lower() for m in _GNOSIS_MARKERS):
             return 2  # POLY_GNOSIS_SAFE
         return 0  # EOA
 

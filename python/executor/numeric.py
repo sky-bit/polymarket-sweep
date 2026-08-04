@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 
 
 class NumericError(ValueError):
@@ -30,4 +30,5 @@ def quantize_price(price: float | str, tick_size: str) -> Decimal:
 
 
 def quantize_size(size: float | str) -> Decimal:
-    return to_decimal(size, "size").quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    # ROUND_DOWN:尺寸是风控上限,四舍五入会把 12.6 进到 13 超出上限 → 一律向下取整。
+    return to_decimal(size, "size").quantize(Decimal("1"), rounding=ROUND_DOWN)

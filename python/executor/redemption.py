@@ -29,9 +29,14 @@ class RedemptionService:
             # 查不到 FILLED 持仓:可能已处理或从未下过单 → no-op。
             return {"condition_id": condition_id, "winner": winner, "redeemed": False,
                     "balance": self.executor.get_balance()}
-        # eligibility:持有的 token 必须是赢家 token(骨架期:rec.token_id == winner 或允许负风险双赢)
-        eligible = (winner is None) or (rec.token_id == winner)
-        if not eligible:
+        # eligibility:fail-closed —— 必须先确认赢家。winner 查不到(None)时绝不标
+        # REDEEMED:一次失败的赢家查询若放行全部持仓,会 over-redeem 非赢家 token。
+        # 仅当赢家已确认且持仓 token 命中赢家(负风险合法双赢在骨架期按 token 命中处理)
+        # 才标 REDEEMED。
+        if winner is None:
+            return {"condition_id": condition_id, "winner": winner, "redeemed": False,
+                    "reason": "winner unresolved", "balance": self.executor.get_balance()}
+        if rec.token_id != winner:
             return {"condition_id": condition_id, "winner": winner, "redeemed": False,
                     "reason": "holding token not winner", "balance": self.executor.get_balance()}
         try:

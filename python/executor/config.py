@@ -4,12 +4,26 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ENV_PATH = REPO_ROOT / ".env.executor"
 PROD_HOSTS = {"https://clob.polymarket.com", "clob.polymarket.com"}
+# 归一化后的生产主机名(联锁判定用):去 scheme/port、小写、去尾点。
+PROD_HOSTNAMES = {"clob.polymarket.com"}
+
+
+def normalize_hostname(raw: str) -> str:
+    """把 CLOB_HOST 归一化为纯主机名:去 scheme/port、小写、去尾点。
+
+    `http://clob.polymarket.com` / `HTTPS://CLOB.POLYMARKET.COM` /
+    `clob.polymarket.com:443` 都归一到 `clob.polymarket.com` —— 精确串比对
+    的变体绕过(大小写/协议/端口/尾斜杠)不再能骗过 ALLOW_REAL 联锁。
+    """
+    cleaned = raw.strip().rstrip("/")
+    return (urlsplit(cleaned if "://" in cleaned else f"//{cleaned}").hostname or "").lower().rstrip(".")
 
 
 @dataclass(frozen=True)
@@ -43,7 +57,7 @@ def load_config(env: dict | None = None) -> ExecutorConfig:
     if missing:
         raise ValueError(f"missing required env: {missing}")
     host = e["CLOB_HOST"].rstrip("/")
-    if host in PROD_HOSTS and e.get("ALLOW_REAL", "").strip() != "1":
+    if normalize_hostname(host) in PROD_HOSTNAMES and e.get("ALLOW_REAL", "").strip() != "1":
         raise ValueError(f"prod host {host} blocked: set ALLOW_REAL=1 to allow")
     return ExecutorConfig(
         host=host,

@@ -1100,6 +1100,11 @@ async fn main() -> Result<()> {
                     // 原子写:pnl + SETTLE 信号 + position 一次提交(失败整体回滚)。
                     // SETTLE 行与 BUY 行共用真实 condition_id(从 ctx 查,可 join);
                     // 找不到 ctx 时现金仍入账,仅跳过 db 侧写(理论上不发生)。
+                    // redeem 触发需在事务外执行:阻塞 POST 若在事务闭包内,sidecar 失速会
+                    // 一直持有 DB 写锁,拖垮整个循环。这里先取出 cond(无 ctx 则 None),
+                    // 事务内只做 DB 写;事务提交成功后才尽力通知 sidecar(失败仅告警,
+                    // sidecar 自身会按结算对账兜底,不阻塞本循环)。
+                    let cond_for_redeem = asset_to_ctx.get(asset_id).map(|(cond, _, _)| cond.clone());
                     let write_res = store.transaction(|conn| {
                         Store::record_pnl_conn(conn, now, pnl, equity)?;
                         // P0-03: 结算后持久化 risk 快照(与 pnl 同事务,保持一致)。
@@ -1112,13 +1117,6 @@ async fn main() -> Result<()> {
                                 Store::upsert_position_conn(conn, cond, asset_id, side, size, price,
                                                             status, opened_ts, now)?;
                                 tracing::info!("settle {cond} status={status} pnl={pnl:.2} cash={equity:.2}");
-                                // P0-01 结算入账成功后,尽力通知 sidecar 触发链上赎回(失败仅告警;
-                                // sidecar 自身会按结算对账兜底,不阻塞本循环)。
-                                if pb.is_live() {
-                                    if let Err(e) = pb.trigger_redeem(cond, &winning_asset_id) {
-                                        tracing::warn!("redeem trigger for {cond} failed (sidecar will reconcile): {e}");
-                                    }
-                                }
                             }
                             None => tracing::warn!(
                                 "settle {asset_id}: no ctx; cash credited={equity:.2}, position not written"
@@ -1126,7 +1124,15 @@ async fn main() -> Result<()> {
                         }
                         Ok(())
                     });
-                    if let Err(e) = write_res {
+                    if write_res.is_ok() {
+                        if let Some(cond) = cond_for_redeem {
+                            if pb.is_live() {
+                                if let Err(e) = pb.trigger_redeem(&cond, &winning_asset_id) {
+                                    tracing::warn!("redeem trigger for {cond} failed (sidecar will reconcile): {e}");
+                                }
+                            }
+                        }
+                    } else if let Err(e) = write_res {
                         tracing::warn!("settle writes failed (rolled back): {e}");
                     }
                 }

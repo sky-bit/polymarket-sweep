@@ -24,6 +24,13 @@ def test_signature_type_auto_gnosis_when_safe_code():
     w = WalletService(_cfg(), code_probe=lambda _: "0x608060405234801561001057600080fd5b50")
     assert w.detect_signature_type() == 2
 
+def test_signature_type_auto_gnosis_when_isowner_verbatim():
+    # "isOwner"(canonical 大小写,大写 O)在可读文本里原样出现 → 必须识别为 Gnosis。
+    # 旧 bug:code.lower() 后查原样 "isOwner" 永远不命中 → 误判 EOA。
+    w = WalletService(_cfg(), code_probe=lambda _:
+                      "contract Safe { function isOwner(address) public view returns (bool); }")
+    assert w.detect_signature_type() == 2
+
 def test_check_allowances_probeable_ok():
     w = WalletService(_cfg(), allowance_probe=lambda _t, _o, _s: 10**30)
     out = w.check_allowances()
