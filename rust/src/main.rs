@@ -17,7 +17,7 @@ mod store;
 mod ws;
 
 use anyhow::Result;
-use broker::{paper::PaperBroker, Broker};
+use broker::{paper::PaperBroker, AnyBroker, Broker};
 use config::{Config, Strategy};
 use market_state::{parse_window, symbol_for, WindowState};
 use rules::{GateResult, RiskState};
@@ -431,7 +431,7 @@ async fn fetch_resolution_winner(condition_id: &str) -> Option<String> {
 fn settle_orphan_commit(
     store: &mut Store,
     risk: &mut RiskState,
-    pb: &mut PaperBroker,
+    pb: &mut AnyBroker,
     cfg: &Strategy,
     now: i64,
     op: &OrphanPosition,
@@ -440,7 +440,7 @@ fn settle_orphan_commit(
     cash_credit: f64,
     realized: f64,
 ) -> Result<()> {
-    let equity = pb.cash + cash_credit;
+    let equity = pb.cash() + cash_credit;
     // record_result 的纯计算镜像:目标快照(day 跨日重置 / daily_pnl 累加 / 亏损冷却)。
     let day = now / 86400;
     let day_reset = day != risk.day;
@@ -457,7 +457,7 @@ fn settle_orphan_commit(
         Ok(())
     })?;
     // 写库已提交 → 现在把内存状态对账(现金 + risk),与持久化快照保持一致。
-    pb.cash = equity;
+    pb.set_cash(equity);
     risk.day = rday;
     risk.daily_pnl = rpnl;
     risk.cooldown_until = rcool;
@@ -475,7 +475,7 @@ fn settle_orphan_commit(
 async fn settle_orphan(
     store: &mut Store,
     risk: &mut RiskState,
-    pb: &mut PaperBroker,
+    pb: &mut AnyBroker,
     cfg: &Strategy,
     now: i64,
     op: &OrphanPosition,
@@ -526,7 +526,7 @@ async fn roll_window(
     cfg: &Config,
     store: &mut Store,
     risk: &mut RiskState,
-    pb: &mut PaperBroker,
+    pb: &mut AnyBroker,
     old_ctx: &mut HashMap<String, (String, WindowState, String)>,
     ref_captured_at: &mut HashMap<String, i64>,
     window_refs: &mut HashMap<(String, i64), (f64, i64)>,
@@ -662,7 +662,7 @@ fn restore_risk_snapshot(store: &Store, risk: &mut RiskState) -> Result<()> {
 async fn recover_session(
     feed: &mut MarketFeed,
     store: &mut Store,
-    pb: &mut PaperBroker,
+    pb: &mut AnyBroker,
     risk: &mut RiskState,
     cfg: &Strategy,
     asset_to_ctx: &mut HashMap<String, (String, WindowState, String)>,
@@ -757,7 +757,7 @@ async fn main() -> Result<()> {
     // 5) 主循环。PaperBroker 以最近一次持久化的 equity 为起始现金,避免每次进程
     //    重置回 $10,000 造成看板 equity 锯齿;无历史记录时回退初始 $10,000。
     let starting_cash = store.last_equity()?.unwrap_or(10_000.0);
-    let mut pb = PaperBroker { cash: starting_cash };
+    let mut pb = AnyBroker::from_mode(&cfg.broker.mode, &cfg.broker.sidecar_url, &cfg.broker.live_tif, starting_cash);
     tracing::info!("paper broker seeded cash={starting_cash:.2}");
     let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new(); // asset -> (size, price, opened_ts)
     // 单侧守卫:已有一笔活跃买入的 condition_id(up/down 两 asset 共享同一 condition_id)。
@@ -1018,7 +1018,7 @@ async fn main() -> Result<()> {
                             GateResult::Allow => {
                                 // 实际成交受盘口最优卖价档深度封顶(book.best_ask_size);
                                 // 空盘口(ask_size <= 0)→ place_buy 返回 Err,不成交。
-                                let f = match pb.place_buy(&asset_id, cfg.strategy.max_size_per_window, ask, book.best_ask_size) {
+                                let f = match pb.place_buy(&asset_id, &cond, cfg.strategy.max_size_per_window, ask, book.best_ask_size) {
                                     Ok(f) => f,
                                     Err(e) => { tracing::warn!("place_buy failed: {e}"); continue; }
                                 };
@@ -1035,7 +1035,7 @@ async fn main() -> Result<()> {
                                     Store::insert_fill_conn(conn, &fill)?;
                                     // P0-02: 记录买入后的现金(equity 曲线在此真实下跌,realized=0)。
                                     // P0-03: 写 OPEN 持仓行(重启恢复的持久化来源,含打开时刻)。
-                                    Store::record_pnl_conn(conn, f.ts, 0.0, pb.cash)?;
+                                    Store::record_pnl_conn(conn, f.ts, 0.0, pb.cash())?;
                                     Store::upsert_position_conn(conn, &cond, &asset_id, &side, f.size, f.price, "OPEN", f.ts, 0)?;
                                     Ok(())
                                 }) {
@@ -1095,8 +1095,8 @@ async fn main() -> Result<()> {
                     // 入账现金:买入已扣 size*price,结算只补赎回价值(胜 +size / 败 +0),
                     // 而非累加 pnl(否则成本被双重扣除,equity 端到端偏低)。
                     // settle_cash 以买入前余额为输入,先加回本次成本。
-                    pb.cash = settle_cash(pb.cash + size * price, size, price, won);
-                    let equity = pb.cash;
+                    pb.set_cash(settle_cash(pb.cash() + size * price, size, price, won));
+                    let equity = pb.cash();
                     // 原子写:pnl + SETTLE 信号 + position 一次提交(失败整体回滚)。
                     // SETTLE 行与 BUY 行共用真实 condition_id(从 ctx 查,可 join);
                     // 找不到 ctx 时现金仍入账,仅跳过 db 侧写(理论上不发生)。
@@ -1112,6 +1112,13 @@ async fn main() -> Result<()> {
                                 Store::upsert_position_conn(conn, cond, asset_id, side, size, price,
                                                             status, opened_ts, now)?;
                                 tracing::info!("settle {cond} status={status} pnl={pnl:.2} cash={equity:.2}");
+                                // P0-01 结算入账成功后,尽力通知 sidecar 触发链上赎回(失败仅告警;
+                                // sidecar 自身会按结算对账兜底,不阻塞本循环)。
+                                if pb.is_live() {
+                                    if let Err(e) = pb.trigger_redeem(cond, &winning_asset_id) {
+                                        tracing::warn!("redeem trigger for {cond} failed (sidecar will reconcile): {e}");
+                                    }
+                                }
                             }
                             None => tracing::warn!(
                                 "settle {asset_id}: no ctx; cash credited={equity:.2}, position not written"
@@ -1555,13 +1562,13 @@ mod tests {
         let mut store = Store::open(":memory:").unwrap();
         store.create_python_tables().unwrap();
         let mut risk = RiskState::new();
-        let mut pb = PaperBroker { cash: 10000.0 };
+        let mut pb = AnyBroker::Paper(PaperBroker { cash: 10000.0 });
         let op = test_orphan();
         // WON:现金 credit = size(赎回价值),realized = size*(1-price) = 10。
         let res = settle_orphan_commit(&mut store, &mut risk, &mut pb, &test_strategy(), 800,
                                        &op, "WON", "orphan-recovered", 100.0, 10.0);
         assert!(res.is_ok());
-        assert!((pb.cash - 10100.0).abs() < 1e-9, "cash credited after successful write");
+        assert!((pb.cash() - 10100.0).abs() < 1e-9, "cash credited after successful write");
         assert!((risk.daily_pnl - 10.0).abs() < 1e-9, "risk daily_pnl applied after write");
         // 位置已关掉(无 OPEN 行)→ 重启恢复不重复入账(无双记)。
         assert!(store.load_open_positions().unwrap().is_empty());
@@ -1574,12 +1581,12 @@ mod tests {
         // Store::open 只自动创建 risk_state;sim_pnl 等四表缺失 → 事务内首写失败回滚。
         let mut store = Store::open(":memory:").unwrap();
         let mut risk = RiskState::new();
-        let mut pb = PaperBroker { cash: 10000.0 };
+        let mut pb = AnyBroker::Paper(PaperBroker { cash: 10000.0 });
         let op = test_orphan();
         let res = settle_orphan_commit(&mut store, &mut risk, &mut pb, &test_strategy(), 800,
                                        &op, "WON", "orphan-recovered", 100.0, 10.0);
         assert!(res.is_err(), "missing tables must fail the tx and roll back");
-        assert_eq!(pb.cash, 10000.0, "cash must NOT be credited on failed write");
+        assert_eq!(pb.cash(), 10000.0, "cash must NOT be credited on failed write");
         assert_eq!(risk.daily_pnl, 0.0, "risk must not be mutated on failed write");
         assert_eq!(risk.cooldown_until, 0);
     }
