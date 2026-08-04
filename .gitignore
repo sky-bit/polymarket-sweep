@@ -9,3 +9,4 @@ target/
 act_full/
 *.log
 python/data/state.json
+/.env.executor
