@@ -135,6 +135,7 @@ body{
 .radar-live.win{color:var(--win)}
 .radar-live.loss{color:var(--loss)}
 .radar-track{
+  --beam-w:96px;
   position:relative; height:22px;
   border:1px solid var(--line); border-radius:4px;
   background:linear-gradient(90deg, rgba(95,212,200,.06), rgba(232,184,75,.10) 55%, rgba(232,184,75,.20));
@@ -144,15 +145,21 @@ body{
   display:flex; justify-content:space-between; align-items:center; padding:0 8px;
   font-size:9px; color:var(--muted); letter-spacing:.06em;
 }
+/* Beam sweeps with transform:translateX only (GPU-composited) — no layout
+   property animation, no box-shadow. --beam-travel is set from JS on init/resize. */
 .radar-beam{
-  position:absolute; top:-4px; bottom:-4px; left:-12%; width:96px; z-index:1; border-radius:3px;
+  position:absolute; top:-4px; bottom:-4px; left:0; width:96px; z-index:1; border-radius:3px;
   background:linear-gradient(90deg, transparent, rgba(232,184,75,.9), rgba(232,184,75,.05));
-  box-shadow:0 0 18px var(--amberGlow);
+  will-change:transform;
+  transform:translateX(calc(-1 * var(--beam-w, 96px)));
   animation:radarSweep 4.6s linear infinite;
 }
-.radar-beam.hit{animation:none; left:94%; background:linear-gradient(90deg, transparent, rgba(232,184,75,1)); box-shadow:0 0 26px rgba(232,184,75,.9)}
-.radar-beam.miss{animation:none; left:18%; background:linear-gradient(90deg, transparent, rgba(255,93,108,.95)); box-shadow:0 0 22px var(--lossGlow)}
-@keyframes radarSweep{from{left:-12%}to{left:100%}}
+.radar-beam.hit{animation:none; background:linear-gradient(90deg, transparent, rgba(232,184,75,1))}
+.radar-beam.miss{animation:none; background:linear-gradient(90deg, transparent, rgba(255,93,108,.95))}
+@keyframes radarSweep{
+  from{transform:translateX(calc(-1 * var(--beam-w, 96px)))}
+  to{transform:translateX(var(--beam-travel, 720px))}
+}
 
 /* ---------- bot area grid ---------- */
 .grid{
@@ -171,6 +178,7 @@ body{
 }
 .panel-head h2{margin:0; font-size:12px; font-weight:700; letter-spacing:.14em; text-transform:uppercase}
 .panel-sub{font-size:10.5px; color:var(--muted); letter-spacing:.04em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.panel-note{margin:0; padding:8px 16px 0; font-size:11px; line-height:1.5; color:var(--muted); letter-spacing:.04em}
 .chart{height:228px; min-height:190px; flex:none}
 .stats-block{display:flex; border-top:1px solid var(--line); margin-top:auto}
 .stat{flex:1; padding:10px 14px; min-width:0}
@@ -319,7 +327,7 @@ body{
 }
 @media (prefers-reduced-motion: reduce){
   .pulse,.bg-grid,.bg-glow,.scanline,.radar-beam,.pos-card,.cd-val.go{animation:none !important}
-  .radar-beam{left:50%}
+  .radar-beam{transform:none}
   *{transition:none !important}
 }
 </style>
@@ -383,10 +391,11 @@ body{
 
   <section class="panel">
     <header class="panel-head">
-      <h2>回测参数扫描</h2>
-      <span class="panel-sub">Top 8 配置 · 按累计盈亏</span>
+      <h2>参数扫描 · 最优组合 Top 8</h2>
+      <span class="panel-sub">回测 144 组 · 按总收益排序</span>
     </header>
-    <div class="chart" id="btChart" role="img" aria-label="回测参数扫描横向柱状图"></div>
+    <p class="panel-note">收益越高越优,但要看回撤控制风险 —— 柱高 = 累计总收益,悬停柱子查看完整参数与胜率/回撤</p>
+    <div class="chart" id="btChart" role="img" aria-label="回测参数扫描横向柱状图,按总收益排序,收益越高越优但需结合回撤判断"></div>
   </section>
 
   <section class="panel">
@@ -427,9 +436,9 @@ body{
     <section class="panel tpanel">
       <header class="panel-head">
         <h2>目标用户画像</h2>
-        <span class="panel-sub">净盈亏构成 · 单位 USDC</span>
+        <span class="panel-sub" id="userChartSub">每笔平均盈亏 · 小赢大亏结构</span>
       </header>
-      <div class="chart" id="userChart" role="img" aria-label="目标用户净盈亏与平均赢输柱状图"></div>
+      <div class="chart" id="userChart" role="img" aria-label="目标用户每笔平均盈亏:平均赢绿色正柱 vs 平均输红色负柱,量级差异即小赢大亏结构"></div>
       <div class="stats-block">
         <div class="stat"><span class="stat-label">累计投入</span><span class="stat-val num kpi-val" id="sSpent">—</span></div>
         <div class="stat"><span class="stat-label">累计赎回</span><span class="stat-val num kpi-val" id="sRedeemed">—</span></div>
@@ -474,17 +483,47 @@ var fmtClock = function(d){
   var p = function(n){ return String(n).padStart(2, '0'); };
   return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 };
-var shortLabel = function(s){
-  try {
-    var o = JSON.parse(s);
-    var w = o.entry_window_s != null ? o.entry_window_s + 's' : '?';
-    var p = o.price_min != null ? num(o.price_min).toFixed(2) : '?';
-    var m = o.max_size_per_window != null ? '$' + o.max_size_per_window : '?';
-    return 'w' + w + ' · p' + p + ' · ' + m;
-  } catch (e) {
-    return (String(s) || '').slice(0, 24);
-  }
+/* Backtest param labelers. params is a JSON string like
+   {"entry_window_s":3,"price_min":0.99,"max_size_per_window":250,
+    "daily_stop":100.0,"cooldown_after_loss":0,"only_5m":true,"crypto_only":true}.
+   Compact label for axis, long label for tooltip. Fields at benign defaults
+   (cooldown=0, only_5m=true, crypto_only=true, daily_stop=0) are omitted. */
+var trimNum = function(v){
+  var n = num(v);
+  if (n === 0) return '0';
+  if (Math.abs(n) >= 1000) return n.toLocaleString('en-US');
+  return String(parseFloat(n.toFixed(3)));
 };
+var PARAM_FIELDS = [
+  { key:'entry_window_s', short:function(v){ return '入场' + trimNum(v) + 's'; }, long:function(v){ return '入场窗口 ' + trimNum(v) + 's'; } },
+  { key:'price_min', short:function(v){ return '价' + trimNum(v); }, long:function(v){ return '价格下限 $' + trimNum(v); } },
+  { key:'max_size_per_window', short:function(v){ return trimNum(v) + '股'; }, long:function(v){ return '每窗买入 ' + trimNum(v) + ' 股'; } },
+  { key:'daily_stop', short:function(v){ return '日停$' + trimNum(v); }, long:function(v){ return '日停损 $' + trimNum(v); } },
+  { key:'cooldown_after_loss', short:function(v){ return '冷却' + trimNum(v) + '窗'; }, long:function(v){ return '输后冷却 ' + trimNum(v) + ' 窗'; } }
+];
+var PARAM_SKIP = {
+  crypto_only: function(){ return true; },                    /* always True in the sweep grid */
+  only_5m: function(v){ return v === true; },
+  cooldown_after_loss: function(v){ return num(v) === 0; },
+  daily_stop: function(v){ return num(v) === 0; }
+};
+function paramLabel(s, long){
+  var o;
+  try { o = JSON.parse(s); } catch (e) { o = null; }
+  if (!o || typeof o !== 'object') return (String(s) || '').slice(0, long ? 40 : 24);
+  var segs = [];
+  PARAM_FIELDS.forEach(function(f){
+    if (o[f.key] == null) return;
+    if (PARAM_SKIP[f.key] && PARAM_SKIP[f.key](o[f.key])) return;
+    segs.push(long ? f.long(o[f.key]) : f.short(o[f.key]));
+  });
+  if (!segs.length) {
+    return Object.keys(o).map(function(k){ return k + '=' + trimNum(o[k]); }).join(long ? ', ' : ' ');
+  }
+  return segs.join(long ? ' · ' : '·');
+}
+var paramShort = function(s){ return paramLabel(s, false); };
+var paramLong = function(s){ return paramLabel(s, true); };
 var humanErr = function(url, err){
   var tag = url.replace('/api/', '');
   if (err instanceof TypeError) return tag + ' 网络请求失败 · 确认 FastAPI 服务在 :8000 运行中';
@@ -601,41 +640,38 @@ function renderUser(u){
   else { $('sRatio').textContent = '—'; $('sRatio').className = 'stat-val num kpi-val amber'; }
 
   var avgWin = num(u.avg_win), avgLoss = num(u.avg_loss);
-  var axisLbl = { color:C.muted, fontSize:11 };
+  var sub = $('userChartSub');
+  sub.textContent = '胜率 ' + fmtPct(num(u.win_rate)) + ' · 平均赢 ' + signedUSDP(avgWin) +
+    ' vs 平均输 ' + signedUSDP(avgLoss) + ' —— 小赢大亏结构';
+  sub.title = sub.textContent; /* panel-sub truncates on narrow widths; full text on hover */
+
+  /* Two bars on ONE axis: 平均赢 vs 平均输, same USDC scale, so the win-small /
+     lose-big asymmetry is immediately visible (net_pnl is a different magnitude
+     and is already shown as a headline KPI above). */
   uc.setOption({
     animation:true, animationDuration:800, animationEasing:'cubicOut',
-    grid: [
-      { left:10, right:16, top:8, height:'34%' },
-      { left:10, right:16, top:'54%', bottom:6 }
-    ],
-    xAxis: [
-      { type:'category', data:['净盈亏'], gridIndex:0, axisTick:{show:false}, axisLine:{lineStyle:{color:C.line}}, axisLabel:axisLbl },
-      { type:'category', data:['平均赢','平均输'], gridIndex:1, axisTick:{show:false}, axisLine:{lineStyle:{color:C.line}}, axisLabel:axisLbl }
-    ],
-    yAxis: [
-      { type:'value', gridIndex:0, axisLabel:{ color:C.muted, fontSize:10, formatter:function(v){ return fmtUSD(v); } }, splitLine:{ lineStyle:{color:C.line} } },
-      { type:'value', gridIndex:1, axisLabel:{ color:C.muted, fontSize:10, formatter:function(v){ return fmtUSD(v); } }, splitLine:{ lineStyle:{color:C.line} } }
-    ],
-    tooltip: Object.assign({}, TOOLTIP, { formatter:function(p){
-      var it = Array.isArray(p) ? p[0] : p;
-      return it.marker + ' ' + it.name + '<br/><span class="num">' + fmtUSD(it.value) + '</span>';
+    grid: { left:10, right:16, top:34, bottom:6, containLabel:true },
+    tooltip: Object.assign({}, TOOLTIP, { trigger:'axis', formatter:function(p){
+      var arr = Array.isArray(p) ? p : [p];
+      return arr.map(function(it){
+        return it.marker + ' ' + it.name + ' <span class="num">' + signedUSDP(it.value) + '</span>';
+      }).join('<br/>');
     }}),
-    series: [
-      { type:'bar', xAxisIndex:0, yAxisIndex:0, barWidth:30,
-        data: [{ value:net, itemStyle:{ color:net >= 0 ? C.win : C.loss, borderRadius:[4,4,0,0],
-          shadowBlur:12, shadowColor: net >= 0 ? 'rgba(61,220,132,.4)' : 'rgba(255,93,108,.4)' } }],
-        label:{ show:true, position:'top', color:C.muted, fontSize:11, fontFamily:MONO, formatter:function(p){ return fmtUSD(p.value); } } },
-      { type:'bar', xAxisIndex:1, yAxisIndex:1, barWidth:30, animationDelay:function(idx){ return idx * 120; },
-        data: [
-          { value:avgWin,  itemStyle:{ color:C.teal, borderRadius:[4,4,0,0], shadowBlur:10, shadowColor:'rgba(95,212,200,.35)' } },
-          { value:avgLoss, itemStyle:{ color:C.loss, borderRadius:[4,4,0,0], shadowBlur:10, shadowColor:'rgba(255,93,108,.35)' } }
-        ],
-        label:{ show:true, position:'top', color:C.muted, fontSize:11, fontFamily:MONO, formatter:function(p){ return fmtUSD(p.value); } } }
-    ]
+    xAxis: { type:'category', data:['平均赢','平均输'], axisTick:{show:false}, axisLine:{lineStyle:{color:C.line}}, axisLabel:{ color:C.muted, fontSize:11 } },
+    yAxis: { type:'value', axisLabel:{ color:C.muted, fontSize:10, formatter:function(v){ return fmtUSD(v); } }, splitLine:{ lineStyle:{color:C.line} } },
+    series: [{
+      type:'bar', barWidth:52, animationDelay:function(idx){ return idx * 120; },
+      data: [
+        { value:avgWin,  itemStyle:{ color:C.win,  borderRadius:[4,4,0,0] } },
+        { value:avgLoss, itemStyle:{ color:C.loss, borderRadius:[4,4,0,0] } }
+      ],
+      label:{ show:true, position:'top', color:C.muted, fontSize:12, fontFamily:MONO, formatter:function(p){ return signedUSDP(p.value); } }
+    }]
   }, true);
 }
 
 /* ----- backtest param scan ----- */
+var BT_TEAL = ['#59C9BE', '#4CB6AC', '#40A39A', '#359188', '#2C8078', '#247068', '#1E615A'];
 function renderBacktest(rows){
   if (!rows || !rows.length) { showEmpty(bc, '等待参数扫描写入…'); return; }
   var top = rows.slice(0, 8);
@@ -644,18 +680,26 @@ function renderBacktest(rows){
     grid: { left:8, right:36, top:8, bottom:4, containLabel:true },
     tooltip: Object.assign({}, TOOLTIP, { formatter:function(p){
       var it = Array.isArray(p) ? p[0] : p;
-      return it.marker + ' ' + it.name + '<br/><span class="num">' + fmtUSD(it.value) + '</span>';
+      var r = (it.data && it.data.raw) || {};
+      return it.marker + ' ' + it.name +
+        '<br/><span class="num">' + paramLong(r.params) + '</span>' +
+        '<br/>总收益 <span class="num">' + fmtUSD(it.value) + '</span>' +
+        ' · 胜率 <span class="num">' + fmtPct(r.win_rate) + '</span>' +
+        '<br/>最大回撤 <span class="num">' + fmtUSD(r.max_drawdown) + '</span>' +
+        ' · 市场数 <span class="num">' + fmtInt(r.n_markets) + '</span>';
     }}),
     xAxis: { type:'value', axisLabel:{ color:C.muted, fontSize:10, formatter:function(v){ return fmtUSD(v); } }, splitLine:{ lineStyle:{color:C.line} } },
     yAxis: {
-      type:'category', inverse:true, data:top.map(function(r){ return shortLabel(r.params); }),
+      type:'category', inverse:true, data:top.map(function(r){ return paramShort(r.params); }),
       axisLine:{ lineStyle:{color:C.line} }, axisTick:{show:false},
-      axisLabel:{ color:C.ink, fontSize:10, fontFamily:MONO, width:120, overflow:'truncate' }
+      axisLabel:{ color:C.ink, fontSize:10, fontFamily:MONO, width:170, overflow:'truncate' }
     },
     series: [{
       type:'bar', barWidth:10, animationDelay:function(idx){ return idx * 60; },
-      data: top.map(function(r){
-        return { value:num(r.total_pnl), itemStyle:{ color:C.amber, borderRadius:[0,3,3,0], shadowBlur:8, shadowColor:'rgba(232,184,75,.3)' } };
+      data: top.map(function(r, idx){
+        /* amber reserved for the single best config; teal gradient by rank below it */
+        return { value:num(r.total_pnl), raw:r,
+          itemStyle:{ color:idx === 0 ? C.amber : BT_TEAL[(idx - 1) % BT_TEAL.length], borderRadius:[0,3,3,0] } };
       }),
       label:{ show:true, position:'right', color:C.muted, fontSize:10, fontFamily:MONO, formatter:function(p){ return fmtUSD(p.value); } }
     }]
@@ -663,12 +707,45 @@ function renderBacktest(rows){
 }
 
 /* ----- paper equity curve (animated + glow + live marker) ----- */
+var pnlReady = false;
+function pnlSeriesUpdate(lineData, last){
+  return {
+    data: lineData,
+    markPoint:{ symbol:'circle', symbolSize:7, silent:true,
+      data: [{ coord:[last.d.getTime(), last.equity],
+        itemStyle:{ color:C.amber },
+        label:{ show:true, position:'top', formatter:fmtUSDP(last.equity), color:C.amber,
+          fontFamily:MONO, fontSize:10, backgroundColor:'rgba(11,14,20,.75)', padding:[2,5], borderRadius:3 } }] }
+  };
+}
+function pnlBaseOption(lineData, last){
+  var s = pnlSeriesUpdate(lineData, last);
+  s.type = 'line';
+  s.showSymbol = false;
+  s.smooth = true;
+  s.lineStyle = { color:C.teal, width:2 };
+  s.areaStyle = { color:new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+    { offset:0, color:'rgba(232,184,75,.20)' },
+    { offset:.55, color:'rgba(95,212,200,.10)' },
+    { offset:1, color:'rgba(95,212,200,0)' }
+  ]) };
+  return {
+    animation:true, animationDuration:900, animationEasing:'cubicOut',
+    animationDurationUpdate:600, animationEasingUpdate:'cubicOut',
+    grid: { left:10, right:16, top:26, bottom:6, containLabel:true },
+    tooltip: Object.assign({}, TOOLTIP, { trigger:'axis', valueFormatter:function(v){ return fmtUSDP(v); } }),
+    xAxis: { type:'time', axisLabel:{ color:C.muted, fontSize:10, formatter:function(val){ return fmtClock(new Date(val)); } }, axisLine:{ lineStyle:{color:C.line} }, splitLine:{show:false} },
+    yAxis: { type:'value', scale:true, axisLabel:{ color:C.muted, fontSize:10, formatter:function(v){ return fmtUSD(v); } }, splitLine:{ lineStyle:{color:C.line} } },
+    series: [s]
+  };
+}
 function renderPnl(p){
   var pts = Array.isArray(p) && p.length
     ? p.map(function(x){ var d = parseTs(x.ts); return d ? { d:d, equity:num(x.equity), realized:num(x.realized) } : null; }).filter(Boolean)
     : [];
   if (!pts.length) {
     showEmpty(pc, '等待模拟盘首个结算…');
+    pnlReady = false;
     $('pnlSub').textContent = '暂无数据 · 模拟盘写入后自动显示';
     $('kEquity').textContent = '—'; $('kEquity').className = 'stat-val num kpi-val dim';
     $('kRealized').textContent = '—'; $('kRealized').className = 'stat-val num kpi-val dim';
@@ -681,28 +758,16 @@ function renderPnl(p){
   animateNum($('kRealized'), totalReal, fmtUSDP, KV(totalReal >= 0 ? 'pos' : 'neg'));
   $('pnlSub').textContent = fmtClock(last.d) + ' · 共 ' + pts.length + ' 点';
 
-  pc.setOption({
-    animation:true, animationDuration:900, animationEasing:'cubicOut',
-    animationDurationUpdate:600, animationEasingUpdate:'cubicOut',
-    grid: { left:10, right:16, top:26, bottom:6, containLabel:true },
-    tooltip: Object.assign({}, TOOLTIP, { trigger:'axis', valueFormatter:function(v){ return fmtUSDP(v); } }),
-    xAxis: { type:'time', axisLabel:{ color:C.muted, fontSize:10, formatter:function(val){ return fmtClock(new Date(val)); } }, axisLine:{ lineStyle:{color:C.line} }, splitLine:{show:false} },
-    yAxis: { type:'value', scale:true, axisLabel:{ color:C.muted, fontSize:10, formatter:function(v){ return fmtUSD(v); } }, splitLine:{ lineStyle:{color:C.line} } },
-    series: [{
-      type:'line', data:pts.map(function(x){ return [x.d.getTime(), x.equity]; }), showSymbol:false, smooth:true,
-      lineStyle:{ color:C.teal, width:2, shadowBlur:12, shadowColor:'rgba(95,212,200,.55)' },
-      areaStyle:{ color:new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-        { offset:0, color:'rgba(232,184,75,.20)' },
-        { offset:.55, color:'rgba(95,212,200,.10)' },
-        { offset:1, color:'rgba(95,212,200,0)' }
-      ]) },
-      markPoint:{ symbol:'circle', symbolSize:7, silent:true,
-        data: [{ coord:[last.d.getTime(), last.equity],
-          itemStyle:{ color:C.amber, shadowBlur:10, shadowColor:'rgba(232,184,75,.8)' },
-          label:{ show:true, position:'top', formatter:fmtUSDP(last.equity), color:C.amber,
-            fontFamily:MONO, fontSize:10, backgroundColor:'rgba(11,14,20,.75)', padding:[2,5], borderRadius:3 } }] }
-    }]
-  }, true);
+  var lineData = pts.map(function(x){ return [x.d.getTime(), x.equity]; });
+  if (!pnlReady) {
+    /* first render: full option (notMerge) */
+    pc.setOption(pnlBaseOption(lineData, last), true);
+    pnlReady = true;
+  } else {
+    /* subsequent polls: merge only the series — no full redraw, so the draw
+       animation doesn't restart on every 10s poll (uses animationDurationUpdate). */
+    pc.setOption({ series: [pnlSeriesUpdate(lineData, last)] }, false);
+  }
 }
 
 /* ----- sweep ledger (signature: 0.990 -> 1.000 in amber) ----- */
@@ -767,13 +832,28 @@ function renderStrip(p){
   rs.textContent = 'T0 ' + (d ? fmtClock(d) : '--:--:--') + ' · ' + signedUSDP(num(last.realized));
   rs.className = 'radar-live num ' + (num(last.realized) >= 0 ? 'win' : 'loss');
 
-  /* radar beam feedback from the real settle outcome */
-  var beam = $('radarBeam');
+  /* radar beam feedback from the real settle outcome (transform-only, GPU-friendly) */
+  var beam = $('radarBeam'), track = $('radarTrack');
+  var hit = num(last.realized) >= 0;
   beam.classList.remove('hit', 'miss');
-  void beam.offsetWidth;
-  beam.classList.add(num(last.realized) >= 0 ? 'hit' : 'miss');
+  beam.style.animation = 'none';
+  void beam.offsetWidth; /* restart the feedback */
+  beam.classList.add(hit ? 'hit' : 'miss');
+  beam.style.transform = 'translateX(' + ((hit ? 0.94 : 0.18) * track.clientWidth) + 'px)';
   clearTimeout(radarTimer);
-  radarTimer = setTimeout(function(){ beam.classList.remove('hit', 'miss'); }, 1600);
+  radarTimer = setTimeout(function(){
+    beam.classList.remove('hit', 'miss');
+    beam.style.animation = '';
+    beam.style.transform = '';
+  }, 1600);
+}
+
+/* Beam travel = track width + beam width, so the beam sweeps fully off the right
+   edge. Set from JS with ONE layout read on init/resize only — never per frame. */
+function setBeamTravel(){
+  var track = $('radarTrack');
+  if (!track) return;
+  track.style.setProperty('--beam-travel', (track.clientWidth + 96) + 'px');
 }
 
 /* ----- target user live positions (bottom section) ----- */
@@ -872,6 +952,7 @@ window.addEventListener('DOMContentLoaded', function(){
   uc = echarts.init($('userChart'));
   bc = echarts.init($('btChart'));
   pc = echarts.init($('pnlChart'));
+  setBeamTravel();
   tickCountdown();
   setInterval(tickCountdown, 1000);
   renderLedger(null); /* signature element is never blank */
@@ -880,7 +961,10 @@ window.addEventListener('DOMContentLoaded', function(){
   var rt;
   window.addEventListener('resize', function(){
     clearTimeout(rt);
-    rt = setTimeout(function(){ uc && uc.resize(); bc && bc.resize(); pc && pc.resize(); }, 150);
+    rt = setTimeout(function(){
+      setBeamTravel();
+      uc && uc.resize(); bc && bc.resize(); pc && pc.resize();
+    }, 150);
   });
 });
 })();
