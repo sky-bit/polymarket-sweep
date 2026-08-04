@@ -381,6 +381,7 @@ body{
 <section class="target" aria-label="未成交窗口详情">
   <div class="target-rule">
     <span class="target-label num">MISSED WINDOWS // 未成交窗口详情</span>
+    <span class="panel-sub" id="missedSub">-</span>
     <span class="pulse" aria-hidden="true"></span>
   </div>
   <div class="act-body num missed-body" id="missed" aria-live="polite" aria-label="未成交窗口详情,含峰值卖价与方向"></div>
@@ -738,6 +739,7 @@ function missedRowHTML(m){
 }
 function renderMissed(rows){
   var box = $('missed'), sub = $('missedSub');
+  if (!box) return; /* 面板不存在时静默退出,不让整个 load() 中断 */
   var list = Array.isArray(rows) ? rows : null;
   if (list && list.length) {
     sub.textContent = list.length + ' 窗';
