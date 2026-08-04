@@ -191,8 +191,17 @@ class Executor:
         order_id = (resp or {}).get("orderID") or (resp or {}).get("order_id") or (resp or {}).get("id")
         if not order_id:
             raise OrderRejected(f"no order id in response: {resp!r}")
-        filled = float((resp or {}).get("matchedAmount") or (resp or {}).get("matched") or (resp or {}).get("filled") or 0.0)
-        avg = float((resp or {}).get("averagePrice") or (resp or {}).get("average_price") or 0.0)
+        # 限价单响应带 matchedAmount/averagePrice;市价单 create_and_post_market_order 返回
+        # 订单对象形状(size_matched / price / status)。两者都要读,否则成交被误判 FAILED
+        # (= 看不见的仓位)。size_matched 是成交股数,price 是成交均价。
+        filled = float(
+            (resp or {}).get("matchedAmount") or (resp or {}).get("matched")
+            or (resp or {}).get("filled") or (resp or {}).get("size_matched") or 0.0
+        )
+        avg = float(
+            (resp or {}).get("averagePrice") or (resp or {}).get("average_price")
+            or (resp or {}).get("price") or 0.0
+        )
         status = (resp or {}).get("status", "FILLED" if filled > 0 else "LIVE")
         status = status.upper()
         if status == "MATCHED":

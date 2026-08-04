@@ -114,3 +114,14 @@ def test_place_buy_market_rejects_nonpositive():
     ex = Executor(_cfg(), client=fake)
     with pytest.raises(OrderRejected):
         ex.place_buy_market("token-1", 0.0)
+
+
+def test_contract_market_order_response_shape():
+    # 市价单 create_and_post_market_order 返回订单对象形状(size_matched/price/id/status),
+    # 必须识别为 FILLED——否则成交被误判 FAILED = 看不见的仓位(实盘暴露的 bug)。
+    ex = Executor(_cfg(), client=FakeClobClient())
+    r = ex._normalize({"success": True, "id": "mkt-1", "status": "matched",
+                       "size_matched": "2.0", "price": "0.51"})
+    assert r["status"] == "FILLED"
+    assert r["filled_size"] == 2.0
+    assert r["avg_price"] == 0.51

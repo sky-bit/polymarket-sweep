@@ -196,15 +196,15 @@ class OrderTracker:
             conn.close()
 
     def needs_reconcile(self) -> list[OrderRecord]:
-        """需对账的行:活动态(SUBMITTED/OPEN/PARTIAL)+ 无真实单号的 FAILED。
-        FAILED + 空 exchange_order_id = 下单结果丢失(可能实际已成交),是"不可见仓位"。
-        有真实单号的 FAILED(明确的零成交/拒绝)不需要对账。
+        """需对账的行:活动态 + **所有 FAILED**。
+        FAILED 一律复核(不只空单号):下单响应可能误判 FAILED 但实际已成交(如市价单
+        size_matched 未解析 → filled=0),带真实单号的 FAILED 也必须用 get_order 复核。
+        复核后:确认零成交(refunded/expired)→ 保持 FAILED;实际成交(MATCHED)→ 采纳 FILLED。
         """
         conn = self._conn()
         try:
             rows = conn.execute(
-                "SELECT * FROM live_orders WHERE status IN ('SUBMITTED','OPEN','PARTIAL')"
-                " OR (status='FAILED' AND exchange_order_id='')"
+                "SELECT * FROM live_orders WHERE status IN ('SUBMITTED','OPEN','PARTIAL','FAILED')"
             ).fetchall()
             return [_row_to_record(r) for r in rows]
         finally:

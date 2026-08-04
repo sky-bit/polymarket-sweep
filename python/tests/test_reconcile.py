@@ -51,7 +51,7 @@ def test_executor_get_order_missing_raises():
 
 # ---- OrderTracker.needs_reconcile / update(force) ----
 
-def test_needs_reconcile_covers_active_and_ambiguous_failed(tracker):
+def test_needs_reconcile_covers_active_and_all_failed(tracker):
     a = tracker.submit("c1", "t1", 100.0, 0.99, "FOK", 1)        # SUBMITTED
     tracker.update(a.order_id, status="OPEN")
     b = tracker.submit("c2", "t2", 100.0, 0.99, "FOK", 2)        # SUBMITTED
@@ -59,13 +59,12 @@ def test_needs_reconcile_covers_active_and_ambiguous_failed(tracker):
     tracker.update(c.order_id, status="FAILED")                  # FAILED 空 id → 歧义
     d = tracker.submit("c4", "t4", 100.0, 0.99, "FOK", 4)
     tracker.update(d.order_id, status="FILLED", exchange_order_id="ex4",
-                   filled_size=100.0, avg_price=0.99)            # FILLED 有 id → 不需
+                   filled_size=100.0, avg_price=0.99)            # FILLED → 不需对账
     e = tracker.submit("c5", "t5", 100.0, 0.99, "FOK", 5)
-    tracker.update(e.order_id, status="FAILED", exchange_order_id="ex5")  # FAILED 有 id → 不需
+    tracker.update(e.order_id, status="FAILED", exchange_order_id="ex5")  # FAILED 带单号 → 也须对账(可能实际成交)
     ids = {r.order_id for r in tracker.needs_reconcile()}
-    assert {a.order_id, b.order_id, c.order_id} <= ids
+    assert {a.order_id, b.order_id, c.order_id, e.order_id} <= ids
     assert d.order_id not in ids
-    assert e.order_id not in ids
 
 
 def test_update_force_bypasses_transition(tracker):
