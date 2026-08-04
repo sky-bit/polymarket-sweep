@@ -31,6 +31,8 @@ class FakeClobClient:
         self.fill_policy = fill_policy
         self.placed = []
         self.host = "http://fake.local"
+        self.open_orders = []  # get_open_orders 返回的订单列表(CLOB 形状)
+        self.orders = {}       # get_order(order_id) -> 订单 dict
 
     def create_or_derive_api_key(self, nonce=None):
         return object()
@@ -81,6 +83,23 @@ class FakeClobClient:
 
     def cancel_order(self, payload):
         return {"success": True, "status": "cancelled"}
+
+    def get_open_orders(self, params=None, only_first_page=False, next_cursor=None):
+        """真实 SDK 同构:OpenOrderParams 过滤 + 返回订单列表。"""
+        rows = list(self.open_orders)
+        if params is not None:
+            if getattr(params, "asset_id", None):
+                rows = [o for o in rows if o.get("asset_id") == params.asset_id]
+            if getattr(params, "id", None):
+                rows = [o for o in rows if o.get("id") == params.id]
+            if getattr(params, "market", None):
+                rows = [o for o in rows if o.get("market") == params.market]
+        return rows
+
+    def get_order(self, order_id):
+        if order_id not in self.orders:
+            raise RuntimeError(f"order {order_id} not found (mock)")
+        return self.orders[order_id]
 
 
 class Executor:
@@ -186,3 +205,15 @@ class Executor:
             headers=client._l2_headers("GET", "/data/positions"),
             params={"next_cursor": "MA=="},
         )
+
+    def get_open_orders(self, market: str | None = None, asset_id: str | None = None,
+                        order_id: str | None = None) -> list[dict]:
+        """查询账户 open orders(对账用)。可按 token / order id 过滤。"""
+        from py_clob_client_v2 import OpenOrderParams
+        return self.client.get_open_orders(
+            OpenOrderParams(market=market, asset_id=asset_id, id=order_id)
+        )
+
+    def get_order(self, order_id: str) -> dict:
+        """按真实 CLOB 单号查单。不存在时异常(对账据此判幽灵单)。"""
+        return self.client.get_order(order_id)

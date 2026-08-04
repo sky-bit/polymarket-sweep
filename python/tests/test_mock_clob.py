@@ -93,7 +93,8 @@ def test_data_order_and_orders(st):
     c.post("/order", json={"token": "t1", "price": 0.99, "size": 100, "order_type": "FOK"})
     oid = list(st["orders"])[0]
     assert c.get(f"/data/order/{oid}").json()["status"] == "matched"
-    assert len(c.get("/data/orders").json()["orders"]) == 1
+    assert len(c.get("/data/orders").json()["data"]) == 1  # SDK 形状 {"data","next_cursor"}
+    assert c.get("/data/orders").json()["next_cursor"] == "MA=="
 
 
 def test_market_404(st):

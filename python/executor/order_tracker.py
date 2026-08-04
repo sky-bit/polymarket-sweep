@@ -117,7 +117,10 @@ class OrderTracker:
             finally:
                 conn.close()
 
-    def update(self, order_id: str, **fields) -> OrderRecord:
+    def update(self, order_id: str, force: bool = False, **fields) -> OrderRecord:
+        """更新订单字段。`force=True` 时跳过状态迁移校验——对账要把记录对齐到
+        交易所真实状态(如 FAILED→FILLED 采纳实际成交、FAILED→REFUNDED 释放条件),这些
+        不是正常生命周期路径,但必须能写。"""
         with self._lock:  # read-modify-write 原子化
             conn = self._conn()
             try:
@@ -127,7 +130,7 @@ class OrderTracker:
                 cur = _row_to_record(row)
                 if "status" in fields:
                     nxt = fields["status"].upper()
-                    if nxt not in _TRANSITIONS[cur.status]:
+                    if not force and nxt not in _TRANSITIONS[cur.status]:
                         raise ValueError(f"invalid transition {cur.status} -> {nxt}")
                     fields = {**fields, "status": nxt}  # 落库前归一化,保证 DB 内 status 全大写
                 sets = ", ".join(f"{k}=?" for k in fields) + ", updated_ts=?"
@@ -177,6 +180,21 @@ class OrderTracker:
         conn = self._conn()
         try:
             rows = conn.execute("SELECT * FROM live_orders WHERE status IN ('SUBMITTED','OPEN','PARTIAL')").fetchall()
+            return [_row_to_record(r) for r in rows]
+        finally:
+            conn.close()
+
+    def needs_reconcile(self) -> list[OrderRecord]:
+        """需对账的行:活动态(SUBMITTED/OPEN/PARTIAL)+ 无真实单号的 FAILED。
+        FAILED + 空 exchange_order_id = 下单结果丢失(可能实际已成交),是"不可见仓位"。
+        有真实单号的 FAILED(明确的零成交/拒绝)不需要对账。
+        """
+        conn = self._conn()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM live_orders WHERE status IN ('SUBMITTED','OPEN','PARTIAL')"
+                " OR (status='FAILED' AND exchange_order_id='')"
+            ).fetchall()
             return [_row_to_record(r) for r in rows]
         finally:
             conn.close()

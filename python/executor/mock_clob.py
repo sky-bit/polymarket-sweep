@@ -99,8 +99,15 @@ def create_mock_clob(state: dict[str, Any] | None = None) -> FastAPI:
         if tif == "FOK" and remaining > 0:
             return {"orderID": _next_id(), "status": "refunded", "matched": 0.0, "msg": "fok zero-fill"}
         oid = _next_id()
-        st["orders"][oid] = {"id": oid, "status": "matched" if fills > 0 else "refunded",
-                             "filled": fills, "price": price, "token": token, "side": "BUY"}
+        st["orders"][oid] = {
+            "id": oid,
+            "asset_id": token,
+            "status": "matched" if fills > 0 else "refunded",
+            "price": str(price),
+            "original_size": str(size),
+            "size_matched": str(fills),
+            "side": "BUY",
+        }
         st["balances"]["USDC"] -= fills * price
         st["positions"][token] = st["positions"].get(token, 0.0) + fills
         return {"orderID": oid, "status": "matched" if fills > 0 else "refunded",
@@ -113,8 +120,14 @@ def create_mock_clob(state: dict[str, Any] | None = None) -> FastAPI:
         return st["orders"][oid]
 
     @app.get("/data/orders")
-    def orders():
-        return {"orders": list(st["orders"].values())}
+    def orders(asset_id: str | None = None, id: str | None = None):
+        # SDK 形状:{"data": [...], "next_cursor": ...}(get_open_orders 翻页读取)。
+        rows = list(st["orders"].values())
+        if asset_id:
+            rows = [o for o in rows if o.get("asset_id") == asset_id]
+        if id:
+            rows = [o for o in rows if o.get("id") == id]
+        return {"data": rows, "next_cursor": "MA=="}
 
     @app.get("/data/balance")
     def balance():
