@@ -91,8 +91,9 @@ def test_contract_sdk_polyexception_translated_to_orderrejected():
 
 def test_contract_balance_and_positions_shapes():
     # 真实路径:余额 = get_balance_allowance(COLLATERAL) → {balance, allowance};
-    # 仓位 = 底层 /data/positions → {data, next_cursor}
+    # 仓位 = data-api /positions?user={funder} → {"data": [...]}(CLOB 无 positions 端点)
     fake = FakeClobClient()
-    ex = Executor(_cfg(), client=fake)
+    ex = Executor(_cfg(), client=fake,
+                  positions_fetcher=lambda: {"data": [{"title": "x"}]})
     assert ex.get_balance() == {"balance": "10000.0", "allowance": "10000.0"}
-    assert ex.get_positions() == {"data": [], "next_cursor": "MA=="}
+    assert ex.get_positions() == {"data": [{"title": "x"}]}

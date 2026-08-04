@@ -33,7 +33,7 @@ def app(tmp_path):
     cfg = _cfg(tmp_path)
     tracker = OrderTracker(cfg.db_path)
     fake = FakeClobClient(book=[("0.99", 500.0)], tick_size="0.01", fill_policy="full")
-    ex = Executor(cfg, client=fake)
+    ex = Executor(cfg, client=fake, positions_fetcher=lambda: {"data": []})
     red = _StubRedemption()
     return create_app(cfg, tracker, ex, red)
 
@@ -282,4 +282,4 @@ def test_cancel_clob_error_502(tmp_path):
 def test_balance_and_positions_endpoints(app):
     c = TestClient(app)
     assert c.get("/balance").json() == {"balance": "10000.0", "allowance": "10000.0"}
-    assert c.get("/positions").json() == {"data": [], "next_cursor": "MA=="}
+    assert c.get("/positions").json() == {"data": []}

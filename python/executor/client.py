@@ -103,9 +103,10 @@ class FakeClobClient:
 
 
 class Executor:
-    def __init__(self, cfg: ExecutorConfig, client=None):
+    def __init__(self, cfg: ExecutorConfig, client=None, positions_fetcher=None):
         self.cfg = cfg
         self._client = client
+        self._positions_fetcher = positions_fetcher  # 可注入(测试);None → data-api 默认
         self._tick_cache: dict[str, str] = {}
         self._neg_cache: dict[str, bool] = {}
 
@@ -197,14 +198,21 @@ class Executor:
         )
 
     def get_positions(self) -> dict:
-        # SDK v1.1.0 无公开 positions 方法;走其底层 HTTP 打 /data/positions(与
-        # get_trades/get_open_orders 同族的 L2 data 端点)。返回 {"data": [...], "next_cursor": ...}。
-        client = self.client
-        return client._get(
-            f"{client.host}/data/positions",
-            headers=client._l2_headers("GET", "/data/positions"),
-            params={"next_cursor": "MA=="},
+        """真实持仓。CLOB 无 positions 端点(实测 /data/positions → 404),真实源是
+        data-api.polymarket.com/positions?user={funder}(公开,按地址查)。返回 {"data": [...]}。
+        测试可注入 `positions_fetcher` 免网络。
+        """
+        if self._positions_fetcher is not None:
+            return self._positions_fetcher()
+        import requests
+
+        resp = requests.get(
+            "https://data-api.polymarket.com/positions",
+            params={"user": self.cfg.funder, "limit": 100},
+            timeout=10,
         )
+        resp.raise_for_status()
+        return {"data": resp.json()}
 
     def get_open_orders(self, market: str | None = None, asset_id: str | None = None,
                         order_id: str | None = None) -> list[dict]:
