@@ -31,10 +31,10 @@ impl AnyBroker {
         }
     }
 
-    pub fn place_buy(&mut self, asset: &str, condition_id: &str, size: f64, price: f64, available: f64) -> Result<Fill> {
+    pub async fn place_buy(&mut self, asset: &str, condition_id: &str, size: f64, price: f64, available: f64) -> Result<Fill> {
         match self {
             AnyBroker::Paper(p) => p.place_buy(asset, size, price, available),
-            AnyBroker::Sidecar(s) => s.place_buy(asset, condition_id, size, price),
+            AnyBroker::Sidecar(s) => s.place_buy(asset, condition_id, size, price).await,
         }
     }
 
@@ -56,17 +56,17 @@ impl AnyBroker {
         matches!(self, AnyBroker::Sidecar(_))
     }
 
-    pub fn trigger_redeem(&mut self, condition_id: &str, winner: &str) -> Result<()> {
+    pub async fn trigger_redeem(&mut self, condition_id: &str, winner: &str) -> Result<()> {
         match self {
-            AnyBroker::Sidecar(s) => s.trigger_redeem(condition_id, winner),
+            AnyBroker::Sidecar(s) => s.trigger_redeem(condition_id, winner).await,
             AnyBroker::Paper(_) => Ok(()),  // paper 无链上赎回
         }
     }
 
     /// 启动对账:返回无法确认的仓位数(unresolved)。Paper 无对账(本地模拟,无不可见仓位)。
-    pub fn reconcile(&self) -> Result<u32> {
+    pub async fn reconcile(&self) -> Result<u32> {
         match self {
-            AnyBroker::Sidecar(s) => s.reconcile(),
+            AnyBroker::Sidecar(s) => s.reconcile().await,
             AnyBroker::Paper(_) => Ok(0),
         }
     }

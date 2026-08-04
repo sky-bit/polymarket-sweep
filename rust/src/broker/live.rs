@@ -5,18 +5,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct SidecarBroker {
     url: String,
     tif: String,
-    client: reqwest::blocking::Client,
+    client: reqwest::Client,
     cash: f64,
 }
 
 impl SidecarBroker {
     pub fn new(url: String, tif: String, starting_cash: f64) -> Self {
-        // 阻塞 POST 加超时:sidecar 失速时本地调用 5s 内返回 Err,绝不无限挂起
-        // (builder 失败几乎不可能 → 回退到默认 Client,保持 new 返回 Self)。
-        let client = reqwest::blocking::Client::builder()
+        // async client + 超时:sidecar 失速时本地调用 5s 内返回 Err,绝不无限挂起。
+        // 必须用 async reqwest:reqwest::blocking 在 tokio::main 异步上下文里
+        // 创建/丢弃会 panic("Cannot drop a runtime in a context where blocking is not allowed")。
+        let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
             .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self { url, tif, client, cash: starting_cash }
     }
 
@@ -24,7 +25,7 @@ impl SidecarBroker {
     /// `size` 是 **USDC 名义额**(不是股数!)——Polymarket BUY amount 语义即 USDC。
     /// market=true → sidecar 走市价单路径(无限价,按 size USDC 成交)。
     /// sidecar 不可达 / 盘口不符 / 零成交 → Err(上层 fail-closed 不建仓)。
-    pub fn place_buy(&mut self, asset: &str, condition_id: &str, size: f64, price: f64) -> Result<Fill> {
+    pub async fn place_buy(&mut self, asset: &str, condition_id: &str, size: f64, price: f64) -> Result<Fill> {
         let body = serde_json::json!({
             "condition_id": condition_id,
             "token_id": asset,
@@ -34,12 +35,12 @@ impl SidecarBroker {
             "market": true,
             "entry_ts": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64,
         });
-        let resp = self.client.post(format!("{}/order", self.url)).json(&body).send()
+        let resp = self.client.post(format!("{}/order", self.url)).json(&body).send().await
             .map_err(|e| anyhow!("sidecar unreachable: {e}"))?;
         if !resp.status().is_success() {
             return Err(anyhow!("sidecar rejected order: HTTP {}", resp.status()));
         }
-        let v: serde_json::Value = resp.json().map_err(|e| anyhow!("bad sidecar json: {e}"))?;
+        let v: serde_json::Value = resp.json().await.map_err(|e| anyhow!("bad sidecar json: {e}"))?;
         let status = v["status"].as_str().unwrap_or("").to_string();
         let filled = v["filled_size"].as_f64().unwrap_or(0.0);
         if status != "FILLED" || filled <= 0.0 {
@@ -59,22 +60,22 @@ impl SidecarBroker {
 
     /// 启动对账:POST /reconcile。返回 CLOB 无法确认的仓位数(unresolved)。
     /// unresolved > 0 或请求失败 → 上层 fail-closed 停开仓(不可见仓位未澄清前绝不新开)。
-    pub fn reconcile(&self) -> Result<u32> {
-        let resp = self.client.post(format!("{}/reconcile", self.url)).send()
+    pub async fn reconcile(&self) -> Result<u32> {
+        let resp = self.client.post(format!("{}/reconcile", self.url)).send().await
             .map_err(|e| anyhow!("reconcile request failed: {e}"))?;
         if !resp.status().is_success() {
             return Err(anyhow!("reconcile HTTP {}", resp.status()));
         }
-        let v: serde_json::Value = resp.json().map_err(|e| anyhow!("bad reconcile json: {e}"))?;
+        let v: serde_json::Value = resp.json().await.map_err(|e| anyhow!("bad reconcile json: {e}"))?;
         // 响应缺 unresolved 字段视为未知(保守:按 unresolved 处理)。
         let unresolved = v["unresolved"].as_u64().unwrap_or(1);
         Ok(unresolved as u32)
     }
 
     /// 结算后通知 sidecar 执行赎回链(尽力而为,失败仅告警)。
-    pub fn trigger_redeem(&self, condition_id: &str, winner: &str) -> Result<()> {
+    pub async fn trigger_redeem(&self, condition_id: &str, winner: &str) -> Result<()> {
         let body = serde_json::json!({ "winner": winner });
-        let resp = self.client.post(format!("{}/redeem/{}", self.url, condition_id)).json(&body).send()
+        let resp = self.client.post(format!("{}/redeem/{}", self.url, condition_id)).json(&body).send().await
             .map_err(|e| anyhow!("redeem trigger failed: {e}"))?;
         if !resp.status().is_success() {
             return Err(anyhow!("redeem trigger HTTP {}", resp.status()));
@@ -128,6 +129,11 @@ mod tests {
         buf
     }
 
+    /// SidecarBroker 方法已 async;测试用 block_on 跑。
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Runtime::new().unwrap().block_on(f)
+    }
+
     /// Spawn a one-shot HTTP server on an ephemeral port that reads the request,
     /// then answers `200 OK` with the given JSON body (Content-Length computed at
     /// runtime so it can never be miscounted).
@@ -154,7 +160,7 @@ mod tests {
             r#"{"order_id":"o1","status":"FILLED","filled_size":42.0,"avg_price":0.99}"#,
         );
         let mut b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
-        let f = b.place_buy("t1", "c1", 100.0, 0.99).unwrap();
+        let f = block_on(b.place_buy("t1", "c1", 100.0, 0.99)).unwrap();
         assert_eq!(f.size, 42.0);
         assert!((b.cash() - (1000.0 - 42.0 * 0.99)).abs() < 1e-9);
     }
@@ -163,27 +169,27 @@ mod tests {
     fn place_buy_fails_when_sidecar_unreachable() {
         // 无监听端口的地址 → connect 失败 → Err(fail-closed)。
         let mut b = SidecarBroker::new("http://127.0.0.1:1".into(), "FOK".into(), 1000.0);
-        assert!(b.place_buy("t1", "c1", 100.0, 0.99).is_err());
+        assert!(block_on(b.place_buy("t1", "c1", 100.0, 0.99)).is_err());
     }
 
     #[test]
     fn reconcile_posts_and_parses_unresolved() {
         let addr = mini_server(r#"{"checked":3,"adopted":2,"resolved_refunded":1,"unresolved":0}"#);
         let b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
-        assert_eq!(b.reconcile().unwrap(), 0);
+        assert_eq!(block_on(b.reconcile()).unwrap(), 0);
     }
 
     #[test]
     fn reconcile_unresolved_positive() {
         let addr = mini_server(r#"{"checked":1,"adopted":0,"resolved_refunded":0,"unresolved":1}"#);
         let b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
-        assert_eq!(b.reconcile().unwrap(), 1);
+        assert_eq!(block_on(b.reconcile()).unwrap(), 1);
     }
 
     #[test]
     fn reconcile_fails_when_sidecar_unreachable() {
         let b = SidecarBroker::new("http://127.0.0.1:1".into(), "FOK".into(), 1000.0);
-        assert!(b.reconcile().is_err());
+        assert!(block_on(b.reconcile()).is_err());
     }
 
     #[test]
@@ -192,6 +198,6 @@ mod tests {
             r#"{"order_id":"o1","status":"FAILED","filled_size":0.0,"avg_price":0.0}"#,
         );
         let mut b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
-        assert!(b.place_buy("t1", "c1", 100.0, 0.99).is_err());
+        assert!(block_on(b.place_buy("t1", "c1", 100.0, 0.99)).is_err());
     }
 }

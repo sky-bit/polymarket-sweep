@@ -796,7 +796,7 @@ async fn main() -> Result<()> {
     // P1B-05/06 fail-closed:sidecar 模式启动对账。存在无法确认的仓位(unresolved>0)
     // 或对账请求失败 → 不开新仓(不可见仓位未澄清前绝不叠加风险,直到人工处理)。
     if pb.is_live() {
-        match pb.reconcile() {
+        match pb.reconcile().await {
             Ok(0) => tracing::info!("startup reconcile: clean (no unresolved positions)"),
             Ok(n) => {
                 trading_enabled = false;
@@ -1074,7 +1074,7 @@ async fn main() -> Result<()> {
                                 }
                                 // 实际成交受盘口最优卖价档深度封顶(book.best_ask_size);
                                 // 空盘口(ask_size <= 0)→ place_buy 返回 Err,不成交。
-                                let f = match pb.place_buy(&asset_id, &cond, cfg.strategy.max_size_per_window, ask, book.best_ask_size) {
+                                let f = match pb.place_buy(&asset_id, &cond, cfg.strategy.max_size_per_window, ask, book.best_ask_size).await {
                                     Ok(f) => f,
                                     Err(e) => { tracing::warn!("place_buy failed: {e}"); continue; }
                                 };
@@ -1183,7 +1183,7 @@ async fn main() -> Result<()> {
                     if write_res.is_ok() {
                         if let Some(cond) = cond_for_redeem {
                             if pb.is_live() {
-                                if let Err(e) = pb.trigger_redeem(&cond, &winning_asset_id) {
+                                if let Err(e) = pb.trigger_redeem(&cond, &winning_asset_id).await {
                                     tracing::warn!("redeem trigger for {cond} failed (sidecar will reconcile): {e}");
                                 }
                             }
