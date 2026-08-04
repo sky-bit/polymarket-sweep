@@ -39,7 +39,7 @@ def test_overview_aggregate_fields():
 def test_paper_pnl():
     """sim_pnl may be empty; endpoint must still return a JSON list."""
     client = TestClient(app)
-    r = client.get("/api/paper/pnl")
+    r = client.get("/api/live/pnl")
     assert r.status_code == 200
     assert isinstance(r.json(), list)
 
@@ -181,7 +181,7 @@ def test_paper_ledger_shape(monkeypatch):
     conn = _mem_conn()
     _seed_ledger(conn)
     monkeypatch.setattr(db, "connect", lambda: conn)
-    r = TestClient(app).get("/api/paper/ledger")
+    r = TestClient(app).get("/api/live/ledger")
     assert r.status_code == 200
     data = r.json()
     assert len(data) == 3
@@ -224,7 +224,7 @@ def test_paper_ledger_missing_underlying_fallback(monkeypatch):
     )
     conn.commit()
     monkeypatch.setattr(db, "connect", lambda: conn)
-    rows = TestClient(app).get("/api/paper/ledger").json()
+    rows = TestClient(app).get("/api/live/ledger").json()
     assert rows[0]["product"] == "—"
     assert rows[0]["pnl"] == 1.0
     assert rows[0]["price"] == 0.99  # falls back to book_price when no fill row
@@ -232,7 +232,7 @@ def test_paper_ledger_missing_underlying_fallback(monkeypatch):
 
 def test_paper_ledger_empty(monkeypatch):
     monkeypatch.setattr(db, "connect", lambda: _mem_conn())
-    r = TestClient(app).get("/api/paper/ledger")
+    r = TestClient(app).get("/api/live/ledger")
     assert r.status_code == 200
     assert r.json() == []
 
@@ -250,7 +250,7 @@ def test_paper_missed(monkeypatch):
     )
     conn.commit()
     monkeypatch.setattr(db, "connect", lambda: conn)
-    r = TestClient(app).get("/api/paper/missed")
+    r = TestClient(app).get("/api/live/missed")
     assert r.status_code == 200
     data = r.json()
     assert len(data) == 2
@@ -262,6 +262,6 @@ def test_paper_missed(monkeypatch):
 
 def test_paper_missed_empty(monkeypatch):
     monkeypatch.setattr(db, "connect", lambda: _mem_conn())
-    r = TestClient(app).get("/api/paper/missed")
+    r = TestClient(app).get("/api/live/missed")
     assert r.status_code == 200
     assert r.json() == []

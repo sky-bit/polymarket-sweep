@@ -637,7 +637,7 @@ function renderPnl(p){
   }
 }
 
-/* ----- sweep ledger (real rows from /api/paper/ledger; product in teal,
+/* ----- sweep ledger (real rows from /api/live/ledger; product in teal,
    sweep edge 0.990→1.000 kept in amber) ----- */
 function fmtSize(n){
   var v = num(n);
@@ -782,17 +782,17 @@ async function load(){
   var all = await Promise.allSettled([
     getJSON('/api/user/overview'),
     getJSON('/api/backtest/results'),
-    getJSON('/api/paper/pnl'),
+    getJSON('/api/live/pnl'),
     getJSON('/api/user/activity'),
-    getJSON('/api/paper/ledger')
+    getJSON('/api/live/ledger')
   ]);
   var errs = [];
   if (all[0].status === 'fulfilled') renderUser(all[0].value); else errs.push(humanErr('/api/user/overview', all[0].reason));
   if (all[1].status === 'fulfilled') renderBacktest(all[1].value); else errs.push(humanErr('/api/backtest/results', all[1].reason));
   if (all[2].status === 'fulfilled') { renderPnl(all[2].value); renderStrip(all[2].value); }
-  else errs.push(humanErr('/api/paper/pnl', all[2].reason));
+  else errs.push(humanErr('/api/live/pnl', all[2].reason));
   if (all[3].status === 'fulfilled') renderActivity(all[3].value); else errs.push(humanErr('/api/user/activity', all[3].reason));
-  if (all[4].status === 'fulfilled') renderLedger(all[4].value); else errs.push(humanErr('/api/paper/ledger', all[4].reason));
+  if (all[4].status === 'fulfilled') renderLedger(all[4].value); else errs.push(humanErr('/api/live/ledger', all[4].reason));
 
   var log = $('log');
   var now = fmtClock(t0);

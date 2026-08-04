@@ -94,7 +94,7 @@ def backtest_results():
     return [{"params": r[0], "total_pnl": r[1], "win_rate": r[2], "max_drawdown": r[3], "n_markets": r[4]} for r in rows]
 
 
-@app.get("/api/paper/pnl")
+@app.get("/api/live/pnl")
 def paper_pnl():
     with db.connect() as conn:
         rows = conn.execute("SELECT ts, realized, equity FROM sim_pnl ORDER BY ts").fetchall()
@@ -113,7 +113,7 @@ def _product_label(underlying: object, minutes: object) -> str:
     return str(underlying)
 
 
-@app.get("/api/paper/ledger")
+@app.get("/api/live/ledger")
 def paper_ledger():
     """Sweep Ledger: recent BUY + settle rows from `signals`, newest first (~20).
 
@@ -158,7 +158,7 @@ def paper_ledger():
     return out
 
 
-@app.get("/api/paper/missed")
+@app.get("/api/live/missed")
 def paper_missed():
     """Unfilled 5-min windows (missed_windows), newest first (~20)."""
     with db.connect() as conn:
