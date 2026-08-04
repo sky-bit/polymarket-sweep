@@ -31,6 +31,15 @@ def get_activity(user, start, end, limit=500, offset=0):
     })
 
 
+def get_positions(user, limit=50):
+    out = get(f"{BASE_DATA}/positions", params={"user": user, "limit": limit})
+    if not isinstance(out, list):
+        raise RuntimeError(
+            f"GET {BASE_DATA}/positions returned unexpected type: {type(out).__name__}"
+        )
+    return out
+
+
 def get_market_by_slug(slug):
     return get(f"{BASE_GAMMA}/markets/slug/{slug}")
 

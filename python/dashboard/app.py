@@ -1,10 +1,13 @@
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-import sys, pathlib
+import sys, pathlib, time, logging
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from data import db
+from data import db, polymarket_api
+from data.monitor import TARGET
 from backtest import metrics
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Polymarket Sweep")
 HERE = pathlib.Path(__file__).resolve().parent
@@ -30,6 +33,33 @@ def user_overview():
             "n_markets": len(pnls), "max_drawdown": stats["max_drawdown"],
             "avg_win": stats["avg_win"], "avg_loss": stats["avg_loss"],
             "total_spent": total_spent, "total_redeemed": total_redeemed}
+
+
+@app.get("/api/user/positions")
+def user_positions():
+    fetched_at = int(time.time())
+    try:
+        raw = polymarket_api.get_positions(TARGET)
+    except Exception as exc:
+        logger.error("get_positions failed for %s: %s", TARGET, exc)
+        return {"positions": [], "error": str(exc), "fetched_at": fetched_at}
+    positions = [
+        {
+            "title": p.get("title"),
+            "outcome": p.get("outcome"),
+            "size": p.get("size"),
+            "avg_price": p.get("avgPrice"),
+            "current_value": p.get("currentValue"),
+            "cash_pnl": p.get("cashPnl"),
+            "percent_pnl": p.get("percentPnl"),
+            "cur_price": p.get("curPrice"),
+            "redeemable": p.get("redeemable"),
+            "end_date": p.get("endDate"),
+            "condition_id": p.get("conditionId"),
+        }
+        for p in raw
+    ]
+    return {"positions": positions, "fetched_at": fetched_at, "count": len(positions)}
 
 
 @app.get("/api/backtest/results")
