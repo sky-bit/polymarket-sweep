@@ -18,8 +18,10 @@ mode = "sidecar"
 [twap]
 # TWAP 翻转预警门:book 到价但 30s/60s TWAP 趋势朝 favorite 反方向漂移(翻转前置)时跳过。
 # enabled=true 前必须先启动:PYTHONPATH=python python -m executor.twap (fail-closed,服务不可达即跳过买入)。
-# trend_eps 为相对阈值(0.0005 = twap60 的 0.05%);use_ref_cross 是否检查 TWAP 穿回开盘参考价。
+# trend_eps 为相对阈值(0.0005 = twap60 的 0.05%)。
+# use_ref_cross=false:实盘发现贴开盘价(价格平盘)时 ref-cross 误杀 0.99+ favorite 买单,
+# 只保留趋势检查(30s vs 60s 发散 = 主动漂移,才是翻转前置信号)。
 enabled = true
 url = "http://127.0.0.1:8901"
 trend_eps = 0.0005
-use_ref_cross = true
+use_ref_cross = false
