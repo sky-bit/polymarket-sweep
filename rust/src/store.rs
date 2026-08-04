@@ -36,6 +36,9 @@ pub struct Fill {
     pub price: f64,
     pub outcome: String,
     pub window_end_ts: i64,
+    /// 产品维度:underlying + 窗口时长(看板按产品归集 fill)。
+    pub underlying: String,
+    pub minutes: i64,
 }
 
 pub struct Store {
@@ -62,27 +65,89 @@ impl Store {
                cooldown_until INTEGER
              );",
         )?;
+        // 多产品 ledger:为共享表追加 underlying/minutes 列(仅当表已存在——共享表由 Python 侧建;
+        // :memory: 测试库无这些表时跳过,由 create_python_tables 建全列)。PRAGMA 判列后幂等 ALTER。
+        Self::migrate_legacy_columns(&conn)?;
+        // 看板 missed_windows(未成交窗口):bot-owned 表,与 risk_state 同模式建表。
+        Self::create_missed_windows(&conn)?;
         Ok(Self { conn })
+    }
+
+    /// 表是否存在(sqlite_master 判定;供迁移 / 测试复用)。
+    fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            [name], |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 为既有共享表追加产品维度列:sim_fills/signals 加 `underlying TEXT, minutes INTEGER`。
+    /// SQLite **不支持** `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`(实测 bundled 3.45.0 报
+    /// `near "EXISTS": syntax error`),故用 PRAGMA table_info 判列、仅缺失时 ALTER —— 幂等。
+    /// 表不存在(测试 :memory: / 全新库,由 Python 建表)时跳过。
+    fn migrate_legacy_columns(conn: &Connection) -> Result<()> {
+        for table in ["sim_fills", "signals"] {
+            if !Self::table_exists(conn, table)? {
+                continue;
+            }
+            let cols = Self::column_names(conn, table)?;
+            if !cols.iter().any(|c| c == "underlying") {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN underlying TEXT;"))?;
+            }
+            if !cols.iter().any(|c| c == "minutes") {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN minutes INTEGER;"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 表的列名(PRAGMA table_info),迁移 / 测试复用。
+    fn column_names(conn: &Connection, table: &str) -> Result<Vec<String>> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 看板 missed_windows 表(bot-owned,幂等创建):每次滚动退役未成交窗口时记一行。
+    fn create_missed_windows(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS missed_windows (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               window_start_ts INTEGER,
+               underlying TEXT,
+               minutes INTEGER,
+               reason TEXT,
+               ts INTEGER
+             );",
+        )?;
+        Ok(())
     }
 
     // --- &Connection 级写入(供事务内复用;单写方法委托到它们,SQL 单一来源) ---
 
     pub fn insert_fill_conn(conn: &Connection, f: &Fill) -> Result<()> {
         conn.execute(
-            "INSERT INTO sim_fills (ts, condition_id, asset, side, size, price, outcome, window_end_ts)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            rusqlite::params![f.ts, f.condition_id, f.asset, f.side, f.size, f.price, f.outcome, f.window_end_ts],
+            "INSERT INTO sim_fills (ts, condition_id, asset, side, size, price, outcome, window_end_ts, underlying, minutes)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            rusqlite::params![f.ts, f.condition_id, f.asset, f.side, f.size, f.price, f.outcome,
+                              f.window_end_ts, f.underlying, f.minutes],
         )?;
         Ok(())
     }
 
     pub fn record_signal_conn(conn: &Connection, ts: i64, condition_id: &str, asset: &str, side: &str,
                               book_price: f64, chainlink_price: f64, reference_price: f64,
-                              decision: &str, reason: &str) -> Result<()> {
+                              decision: &str, reason: &str, underlying: &str, minutes: i64) -> Result<()> {
         conn.execute(
-            "INSERT INTO signals (ts, condition_id, asset, side, book_price, chainlink_price, reference_price, decision, reason)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            rusqlite::params![ts, condition_id, asset, side, book_price, chainlink_price, reference_price, decision, reason],
+            "INSERT INTO signals (ts, condition_id, asset, side, book_price, chainlink_price, reference_price, decision, reason, underlying, minutes)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            rusqlite::params![ts, condition_id, asset, side, book_price, chainlink_price, reference_price,
+                              decision, reason, underlying, minutes],
         )?;
         Ok(())
     }
@@ -120,14 +185,41 @@ impl Store {
     #[allow(dead_code)]
     pub fn record_signal(&self, ts: i64, condition_id: &str, asset: &str, side: &str,
                          book_price: f64, chainlink_price: f64, reference_price: f64,
-                         decision: &str, reason: &str) -> Result<()> {
+                         decision: &str, reason: &str, underlying: &str, minutes: i64) -> Result<()> {
         Self::record_signal_conn(&self.conn, ts, condition_id, asset, side,
-                                 book_price, chainlink_price, reference_price, decision, reason)
+                                 book_price, chainlink_price, reference_price, decision, reason, underlying, minutes)
     }
 
     #[allow(dead_code)]
     pub fn record_pnl(&self, ts: i64, realized: f64, equity: f64) -> Result<()> {
         Self::record_pnl_conn(&self.conn, ts, realized, equity)
+    }
+
+    /// 记录一个未成交窗口(看板统计漏单)。调用方负责去重(每 window_start_ts+underlying 一行)。
+    /// `ts` 为记录时刻(当前墙钟);`window_start_ts` 是窗口起始桶。
+    pub fn record_missed_window(&self, window_start_ts: i64, underlying: &str, minutes: i64,
+                                reason: &str, ts: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO missed_windows (window_start_ts, underlying, minutes, reason, ts)
+             VALUES (?1,?2,?3,?4,?5)",
+            rusqlite::params![window_start_ts, underlying, minutes, reason, ts],
+        )?;
+        Ok(())
+    }
+
+    /// 读取全部未成交窗口记录(看板/测试用),按插入顺序返回 (window_start_ts, underlying, minutes, reason, ts)。
+    pub fn missed_windows(&self) -> Result<Vec<(i64, String, i64, String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT window_start_ts, underlying, minutes, reason, ts FROM missed_windows ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     #[allow(dead_code)]
@@ -165,7 +257,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS signals (
                ts INTEGER, condition_id TEXT, asset TEXT, side TEXT,
                book_price REAL, chainlink_price REAL, reference_price REAL,
-               decision TEXT, reason TEXT
+               decision TEXT, reason TEXT, underlying TEXT, minutes INTEGER
              );
              CREATE TABLE IF NOT EXISTS sim_positions (
                condition_id TEXT PRIMARY KEY, asset TEXT, side TEXT, size REAL,
@@ -174,7 +266,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS sim_fills (
                id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
                condition_id TEXT, asset TEXT, side TEXT, size REAL, price REAL,
-               outcome TEXT, window_end_ts INTEGER
+               outcome TEXT, window_end_ts INTEGER, underlying TEXT, minutes INTEGER
              );",
         )?;
         Ok(())
@@ -270,18 +362,40 @@ mod tests {
       size REAL,
       price REAL,
       outcome TEXT,
-      window_end_ts INTEGER
+      window_end_ts INTEGER,
+      underlying TEXT,
+      minutes INTEGER
     );";
+
+    fn fill() -> Fill {
+        Fill { ts: 1, condition_id: "c".into(), asset: "a".into(), side: "BUY".into(),
+               size: 10.0, price: 0.99, outcome: "Up".into(), window_end_ts: 300,
+               underlying: "btc".into(), minutes: 5 }
+    }
 
     #[test]
     fn roundtrip_fill() {
         let store = Store::open(":memory:").unwrap();
         store.conn.execute_batch(TEST_SCHEMA).unwrap();
-        let f = Fill { ts: 1, condition_id: "c".into(), asset: "a".into(), side: "BUY".into(),
-                       size: 10.0, price: 0.99, outcome: "Up".into(), window_end_ts: 300 };
+        let f = fill();
         store.insert_fill(&f).unwrap();
         let n: i64 = store.conn.query_row("SELECT COUNT(*) FROM sim_fills", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn roundtrip_fill_writes_underlying_minutes() {
+        let store = Store::open(":memory:").unwrap();
+        store.conn.execute_batch(TEST_SCHEMA).unwrap();
+        let f = Fill { ts: 2, condition_id: "c2".into(), asset: "doge_tok".into(), side: "BUY".into(),
+                       size: 100.0, price: 0.999, outcome: "Up".into(), window_end_ts: 600,
+                       underlying: "doge".into(), minutes: 5 };
+        store.insert_fill(&f).unwrap();
+        let (u, m): (String, i64) = store.conn.query_row(
+            "SELECT underlying, minutes FROM sim_fills", [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(u, "doge");
+        assert_eq!(m, 5);
     }
 
     // sim_pnl is the dashboard's equity curve (ts PK). Mirror the Python schema exactly.
@@ -313,8 +427,7 @@ mod tests {
         let mut store = Store::open(":memory:").unwrap();
         store.conn.execute_batch(TEST_SCHEMA).unwrap();
         store.conn.execute_batch(PNL_SCHEMA).unwrap();
-        let f = Fill { ts: 7, condition_id: "c".into(), asset: "a".into(), side: "BUY".into(),
-                       size: 10.0, price: 0.99, outcome: "Up".into(), window_end_ts: 300 };
+        let f = fill();
         store.transaction(|conn| {
             Store::insert_fill_conn(conn, &f)?;
             Store::record_pnl_conn(conn, 1000, 5.0, 10005.0)?;
@@ -331,8 +444,7 @@ mod tests {
     fn transaction_rolls_back_on_error() {
         let mut store = Store::open(":memory:").unwrap();
         store.conn.execute_batch(TEST_SCHEMA).unwrap();
-        let f = Fill { ts: 7, condition_id: "c".into(), asset: "a".into(), side: "BUY".into(),
-                       size: 10.0, price: 0.99, outcome: "Up".into(), window_end_ts: 300 };
+        let f = fill();
         // 先插入一条成功,再报错 → 整个事务回滚,不留半写状态。
         let res = store.transaction(|conn| {
             Store::insert_fill_conn(conn, &f)?;
@@ -391,9 +503,11 @@ mod tests {
         store.upsert_position("c_open_new", "tokB", "down", 50.0, 0.90, "OPEN", 200, 0).unwrap();
         store.upsert_position("c_won", "tokC", "up", 10.0, 0.99, "WON", 300, 400).unwrap();
         store.insert_fill(&Fill { ts: 100, condition_id: "c_open_old".into(), asset: "tokA".into(),
-            side: "BUY".into(), size: 100.0, price: 0.99, outcome: "up".into(), window_end_ts: 400 }).unwrap();
+            side: "BUY".into(), size: 100.0, price: 0.99, outcome: "up".into(), window_end_ts: 400,
+            underlying: "btc".into(), minutes: 5 }).unwrap();
         store.insert_fill(&Fill { ts: 200, condition_id: "c_open_new".into(), asset: "tokB".into(),
-            side: "BUY".into(), size: 50.0, price: 0.90, outcome: "down".into(), window_end_ts: 500 }).unwrap();
+            side: "BUY".into(), size: 50.0, price: 0.90, outcome: "down".into(), window_end_ts: 500,
+            underlying: "eth".into(), minutes: 5 }).unwrap();
 
         let open = store.load_open_positions().unwrap();
         assert_eq!(open.len(), 2);
@@ -404,5 +518,68 @@ mod tests {
         assert_eq!(by_asset["tokA"].window_end_ts, 400);
         assert_eq!(by_asset["tokB"].window_end_ts, 500);
         assert_eq!(by_asset["tokA"].opened_ts, 100);
+    }
+
+    // --- 多产品 ledger:迁移 + 新列 + missed_windows ---
+
+    #[test]
+    fn open_migration_adds_columns_idempotently() {
+        // 建一个无新列的旧库(模拟迁移前的 sweep.db):Store::open 应追加 underlying/minutes,
+        // 并建 missed_windows 表;再次 open 幂等不报错、列不重复。
+        let dir = std::env::temp_dir();
+        let db_path = dir.join(format!("sweep-migrate-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sim_fills (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+                   condition_id TEXT, asset TEXT, side TEXT, size REAL, price REAL,
+                   outcome TEXT, window_end_ts INTEGER);
+                 CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER,
+                   condition_id TEXT, asset TEXT, side TEXT, book_price REAL,
+                   chainlink_price REAL, reference_price REAL, decision TEXT, reason TEXT);",
+            ).unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let fills_cols = Store::column_names(&store.conn, "sim_fills").unwrap();
+        assert!(fills_cols.iter().any(|c| c == "underlying"));
+        assert!(fills_cols.iter().any(|c| c == "minutes"));
+        let signals_cols = Store::column_names(&store.conn, "signals").unwrap();
+        assert!(signals_cols.iter().any(|c| c == "underlying"));
+        assert!(signals_cols.iter().any(|c| c == "minutes"));
+        assert!(Store::table_exists(&store.conn, "missed_windows").unwrap());
+        // 幂等:再次 open(重新跑迁移)不报错、列不重复。
+        drop(store);
+        let store2 = Store::open(&db_path).unwrap();
+        let fills_cols2 = Store::column_names(&store2.conn, "sim_fills").unwrap();
+        assert_eq!(fills_cols2.iter().filter(|c| c.as_str() == "underlying").count(), 1);
+        drop(store2);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn record_signal_writes_underlying_minutes() {
+        let store = Store::open(":memory:").unwrap();
+        store.create_python_tables().unwrap();
+        store.record_signal(100, "c1", "tokA", "up", 0.99, 64000.0, 64010.0, "BUY", "dual-confirm", "bnb", 5).unwrap();
+        let (u, m): (String, i64) = store.conn.query_row(
+            "SELECT underlying, minutes FROM signals", [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(u, "bnb");
+        assert_eq!(m, 5);
+    }
+
+    #[test]
+    fn record_missed_window_inserts() {
+        let store = Store::open(":memory:").unwrap();
+        store.record_missed_window(1000, "doge", 5, "no trade this window", 1200).unwrap();
+        let (ws, u, m, r): (i64, String, i64, String) = store.conn.query_row(
+            "SELECT window_start_ts, underlying, minutes, reason FROM missed_windows", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!(ws, 1000);
+        assert_eq!(u, "doge");
+        assert_eq!(m, 5);
+        assert_eq!(r, "no trade this window");
     }
 }

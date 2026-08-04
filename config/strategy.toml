@@ -1,5 +1,5 @@
 [market]
-underlyings = ["btc", "eth", "xrp", "sol"]
+underlyings = ["btc", "eth", "xrp", "sol", "doge", "bnb", "hype"]
 windows = ["5m"]
 
 [strategy]

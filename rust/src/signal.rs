@@ -64,6 +64,23 @@ pub fn compute_signal(best_ask_favorite: f64, chainlink_now: f64, reference: f64
     }
 }
 
+/// 计算信号入参(纯函数):给定是否在结算滞后窗(post-end)与 Chainlink 可用性,返回
+/// `compute_signal` 所需的 `(chainlink_now, reference)`:
+///   - pre-end:双信号确认必须同时有 reference 与实时 Chainlink 价;任一缺失 → None
+///     (调用方跳过买入并记 "no chainlink feed for {underlying}")。
+///   - post-end:book-trust 路径不需要 Chainlink(盘口 0.99 favorite 即结果信号);缺失时用
+///     占位符(chainlink_now=0.0, reference=1.0)。reference 仅用于 `reference <= 0` 的早退
+///     判定,取正占位即可放行;chainlink_now 在 post-end 分支完全不被读取。
+/// 这是 DOGE/BNB/HYPE 在 RTDS `crypto_prices_chainlink` 未覆盖时仍可交易的关键:pre-end 照常
+/// 需要 feed,post-end 则无需 feed 即可买入盘口 favorite。
+pub fn buy_signal_inputs(post_end: bool, reference: Option<f64>, chainlink_now: Option<f64>) -> Option<(f64, f64)> {
+    if post_end {
+        Some((chainlink_now.unwrap_or(0.0), reference.unwrap_or(1.0)))
+    } else {
+        Some((chainlink_now?, reference?))
+    }
+}
+
 pub fn window_favorite(window: &WindowState, book: &crate::ws::market::OrderBook) -> Option<String> {
     // 用外部传入的 up/down 两个 asset 的 best_ask 判定(up/down asset id 由上游解析提供)
     let _ = window;
@@ -140,6 +157,37 @@ mod tests {
             compute_signal(0.99, 64000.0, 0.0, 0.99, "down", 100, 200),
             SignalDecision::Skip { .. }
         ));
+    }
+
+    // --- buy_signal_inputs: pre/post-end 对缺失 Chainlink feed 的容错 ---
+
+    #[test]
+    fn buy_signal_inputs_pre_end_requires_chainlink() {
+        // pre-end:reference / chainlink 任一缺失 → None(调用方跳过买入)。
+        assert_eq!(buy_signal_inputs(false, Some(64010.0), None), None);
+        assert_eq!(buy_signal_inputs(false, None, Some(64000.0)), None);
+        assert_eq!(buy_signal_inputs(false, None, None), None);
+        // 双全 → 原样透传 (cl, ref)。
+        assert_eq!(buy_signal_inputs(false, Some(64010.0), Some(64000.0)), Some((64000.0, 64010.0)));
+    }
+
+    #[test]
+    fn buy_signal_inputs_post_end_uses_placeholders_when_chainlink_missing() {
+        // post-end 且无任何 Chainlink(DOGE/BNB/HYPE 无 feed)→ 占位(cl=0.0, ref=1.0)。
+        assert_eq!(buy_signal_inputs(true, None, None), Some((0.0, 1.0)));
+        // post-end 仅缺 chainlink_now → cl 占位 0.0,ref 透传。
+        assert_eq!(buy_signal_inputs(true, Some(64010.0), None), Some((0.0, 64010.0)));
+        // post-end 有 Chainlink → 原样透传。
+        assert_eq!(buy_signal_inputs(true, Some(64010.0), Some(64000.0)), Some((64000.0, 64010.0)));
+    }
+
+    #[test]
+    fn post_end_buys_book_favorite_with_zero_chainlink_sentinel() {
+        // 占位 cl=0.0 进入 compute_signal 的 post-end 分支:now > end_ts 直接信盘口 → Buy。
+        let d = compute_signal(0.99, 0.0, 1.0, 0.99, "up", 250, 200);
+        assert!(matches!(d, SignalDecision::Buy { side } if side == "up"));
+        let d = compute_signal(0.99, 0.0, 1.0, 0.99, "down", 250, 200);
+        assert!(matches!(d, SignalDecision::Buy { side } if side == "down"));
     }
 
     #[test]

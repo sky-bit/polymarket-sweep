@@ -21,7 +21,7 @@ use broker::{paper::PaperBroker, Broker};
 use config::{Config, Strategy};
 use market_state::{parse_window, symbol_for, WindowState};
 use rules::{GateResult, RiskState};
-use signal::{compute_signal, entry_gate, SignalDecision};
+use signal::{buy_signal_inputs, compute_signal, entry_gate, SignalDecision};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -232,6 +232,7 @@ fn stop_requested(stop_path: &str) -> bool {
 
 /// 孤儿持仓:结算窗已过仍未收到 market_resolved 的持仓。P0-01 起不再盲目退款,
 /// 而是尝试经 CLOB 解析真实结果(赢 +size / 输 +0),失败才回退退款(size*price)。
+/// `underlying`/`minutes` 供 SETTLE 信号行落产品维度(看板归集)。
 #[derive(Debug, Clone)]
 struct OrphanPosition {
     asset: String,
@@ -241,6 +242,8 @@ struct OrphanPosition {
     price: f64,
     opened_ts: i64,
     end_ts: i64,
+    underlying: String,
+    minutes: i64,
 }
 
 /// 滚动时 stale 旧窗口资产的分类结果。
@@ -255,6 +258,9 @@ struct RollStaleClass {
     /// 孤儿持仓的退款总额 = Σ size*price(纯逻辑层的**回退**口径,供测试断言;调用方
     /// 不再直接 `cash += refund`,改走 orphans 的按结果入账,失败才用回退值)。
     refund: f64,
+    /// 从未买入且已退役(结算窗已过)的窗口,按 (window_start_ts, underlying, minutes) 去重。
+    /// 看板据此统计漏单(missed_windows 表)。
+    missed: Vec<(i64, String, i64)>,
 }
 
 /// 对 stale 资产按结算窗分类(纯逻辑,便于单测):
@@ -273,6 +279,7 @@ fn classify_stale(
     let mut retained = Vec::new();
     let mut orphans = Vec::new();
     let mut refund = 0.0;
+    let mut missed: Vec<(i64, String, i64)> = Vec::new();
     for a in stale_assets {
         let end_ts = old_ctx.get(a).map(|(_, w, _)| w.end_ts).unwrap_or(0);
         if should_retain(now, end_ts, settle_lag_s) {
@@ -304,6 +311,8 @@ fn classify_stale(
                         price,
                         opened_ts,
                         end_ts: w.end_ts,
+                        underlying: w.underlying.clone(),
+                        minutes: w.minutes,
                     });
                 }
                 tracing::warn!(
@@ -312,11 +321,22 @@ fn classify_stale(
             }
             None => {
                 to_unsub.push(a.clone());
+                // 未成交窗口记录(看板漏单统计):`w.bought` 为 false 说明该资产从未买入(已结算
+                // 资产 w.bought 仍为 true,不会被误记)。up/down 两 asset 共享同一窗口,按
+                // (start_ts, underlying) 去重,一窗一行。
+                if let Some((_, w, _)) = old_ctx.get(a) {
+                    if !w.bought {
+                        let key = (w.start_ts, w.underlying.clone(), w.minutes);
+                        if !missed.contains(&key) {
+                            missed.push(key);
+                        }
+                    }
+                }
                 tracing::debug!("roll: removing stale subscription {a} (settle-window expired, no position)");
             }
         }
     }
-    RollStaleClass { to_unsub, retained, orphans, refund }
+    RollStaleClass { to_unsub, retained, orphans, refund, missed }
 }
 
 /// 经 CLOB `/markets/{condition_id}` 解析指定 condition 的获胜 token id(带 5s 超时)。
@@ -364,7 +384,7 @@ fn settle_orphan_commit(
         Store::record_pnl_conn(conn, now, realized, equity)?;
         Store::save_risk_conn(conn, rday, rpnl, rcool)?;
         Store::record_signal_conn(conn, now, &op.condition_id, &op.asset, "SETTLE",
-                                  op.price, 0.0, 0.0, status, reason)?;
+                                  op.price, 0.0, 0.0, status, reason, &op.underlying, op.minutes)?;
         Store::upsert_position_conn(conn, &op.condition_id, &op.asset, &op.side,
                                     op.size, op.price, status, op.opened_ts, now)?;
         Ok(())
@@ -417,6 +437,16 @@ async fn settle_orphan(
     }
 }
 
+/// 把未成交窗口写入 missed_windows(看板漏单统计)。`missed` 已按 (start_ts, underlying)
+/// 去重(classify_stale 保证),这里逐条落库;失败仅告警,不阻塞滚动。
+fn record_missed(store: &mut Store, missed: &[(i64, String, i64)], reason: &str, now: i64) {
+    for (start_ts, underlying, minutes) in missed {
+        if let Err(e) = store.record_missed_window(*start_ts, underlying, *minutes, reason, now) {
+            tracing::warn!("record_missed_window failed for {underlying}@{start_ts}: {e}");
+        }
+    }
+}
+
 /// 滚动到下一个 5-min bucket:重发现新窗口市场 → 增量订阅新资产、退订旧资产 → 替换 ctx。
 /// 新窗口尚无市场(gamma 尚未创建)时返回 Ok(false),调用方延迟重试,不动旧订阅。
 /// 旧窗口 stale 资产按结算窗分类(见 `classify_stale`):结算窗内的**全部保留**(不退订、留在 ctx,
@@ -453,6 +483,8 @@ async fn roll_window(
     }
 
     let cls = classify_stale(&stale_assets, old_ctx, bought, now, SETTLE_LAG_S);
+    // 未成交窗口:退役时记录(看板漏单统计)。独立于孤儿入账,失败仅告警不阻塞滚动。
+    record_missed(store, &cls.missed, "no trade this window", now);
     // P0-01: 孤儿持仓先结算入账(现金安全),再退订 —— 退订是文档化的不稳定 WSS 操作,
     // 若在退订之后结算,`?` 提前返回会让孤儿永远不入账(现金丢失 / OPEN 行泄漏)。
     for op in &cls.orphans {
@@ -602,6 +634,8 @@ async fn recover_session(
                 price: op.avg_price,
                 opened_ts: op.opened_ts,
                 end_ts: op.window_end_ts,
+                underlying: "recovered".into(),
+                minutes: 5,
             })
             .await;
         }
@@ -830,7 +864,6 @@ async fn main() -> Result<()> {
                         ps.last_updated,
                     )
                 };
-                let (Some(ref_price), Some(cl_now)) = (ref_price, cl_now) else { continue };
 
                 // 入场窗:最后一小段结束前 + 结算滞后的结束后一小段(含"已过名义结束"的买入)。
                 if !entry_ok { continue; }
@@ -842,11 +875,23 @@ async fn main() -> Result<()> {
                 if condition_already_bought(&bought_conditions, &cond) { continue; }
                 if w.bought { continue; }
 
+                let post_end = now > w.end_ts;
+                // 双信号入参(pre/post-end 对缺失 Chainlink feed 的容错,见 signal::buy_signal_inputs):
+                //   - pre-end:双信号确认必须同时有 Chainlink 实时价与基准价;任一缺失(RTDS
+                //     crypto_prices_chainlink 未覆盖该 underlying)→ 跳过买入并记日志。
+                //   - post-end:book-trust 路径不需要 Chainlink(盘口 0.99 favorite 即结果信号);
+                //     缺失时用占位符(cl=0.0 / ref=1.0)交给 compute_signal 的 post-end 分支照买。
+                // 这使 DOGE/BNB/HYPE 即使无 Chainlink feed 也能在结算滞后窗交易。
+                let Some((cl_now, ref_price)) = buy_signal_inputs(post_end, ref_price, cl_now) else {
+                    tracing::info!("no chainlink feed for {}; skipping pre-end buy", w.underlying);
+                    continue;
+                };
+
                 // 行情新鲜度门控(RTDS 侧,audit P1 "data freshness 门控"):Chainlink 价格
                 // 超过 STALE_PRICE_TIMEOUT 未更新时,pre-end 双信号确认依赖 stale 行情(方向
                 // 可能已反)→ 整窗跳过 pre-end 买入;post-end(now > end_ts)盘口信任买不依赖
                 // Chainlink,照常放行。行情恢复新鲜后自动重新启用。
-                if now <= w.end_ts && prices_stale(now, prices_last_updated, STALE_PRICE_TIMEOUT) {
+                if !post_end && prices_stale(now, prices_last_updated, STALE_PRICE_TIMEOUT) {
                     tracing::warn!(
                         "stale chainlink prices (last updated {}s ago); skipping pre-end buys",
                         now.saturating_sub(prices_last_updated),
@@ -856,9 +901,21 @@ async fn main() -> Result<()> {
 
                 // 只买盘口 favorite(~price_min 的高价边,唯一可被此区间命中的一侧);低价边(败者,~0.01)
                 // 即使 chainlink 误判也绝不买。同时要求基准价足够早捕获(见 signal::entry_gate)。
-                let Some(ref_captured) = ref_captured_at.get(&asset_id).copied() else { continue };
-                if !entry_gate(ask, cfg.strategy.price_min, ref_captured, w.start_ts, w.end_ts) {
-                    continue;
+                // 参考价从未捕获(无 Chainlink feed)且 post-end → book-trust,无基准可校验,放行;
+                // pre-end 无参考价由 buy_signal_inputs 拦截,此处防御保留。
+                match ref_captured_at.get(&asset_id).copied() {
+                    Some(rc) => {
+                        if !entry_gate(ask, cfg.strategy.price_min, rc, w.start_ts, w.end_ts) {
+                            continue;
+                        }
+                    }
+                    None if post_end => {
+                        tracing::info!("post-end buy without chainlink feed for {} (book-trust)", w.underlying);
+                    }
+                    None => {
+                        tracing::info!("no chainlink feed for {}; skipping pre-end buy", w.underlying);
+                        continue;
+                    }
                 }
 
                 match compute_signal(ask, cl_now, ref_price, cfg.strategy.price_min, &side, now, w.end_ts) {
@@ -880,9 +937,11 @@ async fn main() -> Result<()> {
                                     ts: f.ts, condition_id: cond.clone(), asset: asset_id.clone(),
                                     side: "BUY".into(), size: f.size, price: f.price,
                                     outcome: side.clone(), window_end_ts: w.end_ts,
+                                    underlying: w.underlying.clone(), minutes: w.minutes,
                                 };
                                 if let Err(e) = store.transaction(|conn| {
-                                    Store::record_signal_conn(conn, now, &cond, &asset_id, &side, ask, cl_now, ref_price, "BUY", "dual-confirm")?;
+                                    Store::record_signal_conn(conn, now, &cond, &asset_id, &side, ask, cl_now, ref_price,
+                                                              "BUY", "dual-confirm", &w.underlying, w.minutes)?;
                                     Store::insert_fill_conn(conn, &fill)?;
                                     // P0-02: 记录买入后的现金(equity 曲线在此真实下跌,realized=0)。
                                     // P0-03: 写 OPEN 持仓行(重启恢复的持久化来源,含打开时刻)。
@@ -940,10 +999,10 @@ async fn main() -> Result<()> {
                         // P0-03: 结算后持久化 risk 快照(与 pnl 同事务,保持一致)。
                         Store::save_risk_conn(conn, risk.day, risk.daily_pnl, risk.cooldown_until)?;
                         match asset_to_ctx.get(asset_id) {
-                            Some((cond, _, side)) => {
+                            Some((cond, w, side)) => {
                                 let status = if pnl >= 0.0 { "WON" } else { "LOST" };
                                 Store::record_signal_conn(conn, now, cond, asset_id, "SETTLE", price, 0.0, 0.0,
-                                                          status, &format!("pnl={pnl:.2}"))?;
+                                                          status, &format!("pnl={pnl:.2}"), &w.underlying, w.minutes)?;
                                 Store::upsert_position_conn(conn, cond, asset_id, side, size, price,
                                                             status, opened_ts, now)?;
                                 tracing::info!("settle {cond} status={status} pnl={pnl:.2} cash={equity:.2}");
@@ -1357,7 +1416,8 @@ mod tests {
 
     fn test_orphan() -> OrphanPosition {
         OrphanPosition { asset: "tokA".into(), condition_id: "condA".into(), side: "up".into(),
-                         size: 100.0, price: 0.90, opened_ts: 400, end_ts: 700 }
+                         size: 100.0, price: 0.90, opened_ts: 400, end_ts: 700,
+                         underlying: "btc".into(), minutes: 5 }
     }
 
     // P0-04 (Minor 2): 无 OPEN 持仓时也要恢复 risk 快照。recover_session 现无条件调用
@@ -1433,5 +1493,48 @@ mod tests {
             {"token_id":"B","winner":false}
         ]}"#;
         assert_eq!(resolution_winner(json2, &["Up".into(), "Down".into()]), None);
+    }
+
+    // --- 多产品 ledger:未成交窗口(missed_windows) ---
+
+    #[test]
+    fn classify_stale_marks_never_traded_windows_as_missed() {
+        // "never":未买入且 w.bought=false → missed;"settled":w.bought=true(曾成交,已结算)
+        // 但无在持 bought 条目 → 退役但不记 missed。两者均过结算窗(end_ts=300, now=500, lag=60)。
+        let old = HashMap::from([
+            ("never".into(), ("c1".to_string(), ws(100, Some(0.5), false), "up".to_string())),
+            ("settled".into(), ("c2".to_string(), ws(100, Some(0.5), true), "down".to_string())),
+        ]);
+        let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new();
+        let stale: Vec<String> = vec!["never".into(), "settled".into()];
+        let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
+        assert_eq!(cls.to_unsub.len(), 2);
+        assert_eq!(cls.missed, vec![(100, "btc".to_string(), 5)]);
+    }
+
+    #[test]
+    fn classify_stale_dedups_missed_by_window_underlying() {
+        // up/down 两 asset 共享同一窗口且都未买入 → missed 只记一行(一窗+underlying 一条)。
+        let old = HashMap::from([
+            ("up".into(), ("c1".to_string(), ws(100, Some(0.5), false), "up".to_string())),
+            ("down".into(), ("c2".to_string(), ws(100, Some(0.5), false), "down".to_string())),
+        ]);
+        let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new();
+        let stale: Vec<String> = vec!["up".into(), "down".into()];
+        let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
+        assert_eq!(cls.missed.len(), 1);
+        assert_eq!(cls.missed[0], (100, "btc".to_string(), 5));
+    }
+
+    #[test]
+    fn record_missed_writes_missed_rows() {
+        // record_missed(roll_window 的落库接线)把 classify_stale 产出的 missed 逐条写入。
+        let mut store = Store::open(":memory:").unwrap();
+        let missed = vec![(1000, "doge".to_string(), 5), (1100, "hype".to_string(), 5)];
+        record_missed(&mut store, &missed, "no trade this window", 1200);
+        let rows = store.missed_windows().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], (1000, "doge".to_string(), 5, "no trade this window".to_string(), 1200));
+        assert_eq!(rows[1], (1100, "hype".to_string(), 5, "no trade this window".to_string(), 1200));
     }
 }

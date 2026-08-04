@@ -55,7 +55,9 @@ CREATE TABLE IF NOT EXISTS sim_fills (
   size REAL,
   price REAL,
   outcome TEXT,
-  window_end_ts INTEGER
+  window_end_ts INTEGER,
+  underlying TEXT,
+  minutes INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS sim_positions (
@@ -85,7 +87,18 @@ CREATE TABLE IF NOT EXISTS signals (
   chainlink_price REAL,
   reference_price REAL,
   decision TEXT,
-  reason TEXT
+  reason TEXT,
+  underlying TEXT,
+  minutes INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS missed_windows (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  window_start_ts INTEGER,
+  underlying TEXT,
+  minutes INTEGER,
+  reason TEXT,
+  ts INTEGER
 );
 """
 
