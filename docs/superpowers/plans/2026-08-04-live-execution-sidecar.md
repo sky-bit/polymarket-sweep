@@ -66,6 +66,14 @@ def test_prod_host_blocked_without_allow_real():
 def test_prod_host_allowed_with_allow_real():
     cfg = load_config({"CLOB_HOST": "https://clob.polymarket.com", "CLOB_SIGNER_KEY": "0x" + "1" * 64, "ALLOW_REAL": "1"})
     assert cfg.allow_real is True
+
+def test_resolved_signature_type():
+    cfg = load_config({"CLOB_HOST": "http://127.0.0.1:18080", "CLOB_SIGNER_KEY": "0x" + "1" * 64,
+                       "CLOB_SIGNATURE_TYPE": "3"})
+    assert cfg.resolved_signature_type == 3
+    auto = load_config({"CLOB_HOST": "http://127.0.0.1:18080", "CLOB_SIGNER_KEY": "0x" + "1" * 64})
+    with pytest.raises(ValueError, match="unresolved"):
+        auto.resolved_signature_type
 ```
 
 - [ ] **Step 3: 跑测试确认失败**
@@ -105,6 +113,13 @@ class ExecutorConfig:
     db_path: Path
     sidecar_host: str
     sidecar_port: int
+
+    @property
+    def resolved_signature_type(self) -> int:
+        """签名类型取整;'auto' 需先经 WalletService.detect_signature_type 解析。"""
+        if self.signature_type == "auto":
+            raise ValueError("signature_type unresolved; run WalletService.detect_signature_type first")
+        return int(self.signature_type)
 
 
 def load_config(env: dict | None = None) -> ExecutorConfig:
