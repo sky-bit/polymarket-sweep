@@ -46,13 +46,15 @@ impl SidecarBroker {
         if status != "FILLED" || filled <= 0.0 {
             return Err(anyhow!("order not filled: status={status}"));
         }
-        let cost = filled * price;
+        // 用成交均价记账(市价单走书,实际均价 ≠ 信号时 ask),不用快照 ask。
+        let avg = v["avg_price"].as_f64().unwrap_or(price);
+        let cost = filled * avg;
         if cost > self.cash + 1e-9 {
             return Err(anyhow!("insufficient local cash: need {cost:.2} have {:.2}", self.cash));
         }
         self.cash -= cost;
         let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-        Ok(Fill { asset: asset.into(), size: filled, price, ts })
+        Ok(Fill { asset: asset.into(), size: filled, price: avg, ts })
     }
 
     pub fn cash(&self) -> f64 { self.cash }

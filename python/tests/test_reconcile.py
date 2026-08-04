@@ -239,3 +239,15 @@ def test_startup_positions_query_failure_is_unresolved(tmp_path):
     rep = svc.reconcile_startup()
     assert rep["unresolved"] == 1
     assert tr.get(a.order_id).status == "FAILED"
+
+
+def test_startup_refunded_order_with_id_becomes_refunded(tmp_path):
+    # M4:带单号的确认零成交(refunded)→ REFUNDED(可重试),不再锁死 FAILED
+    svc, ex, fake, tr = _svc(tmp_path)
+    a = tr.submit("c1", "t1", 100.0, 0.99, "FOK", 1)
+    tr.update(a.order_id, exchange_order_id="ex1")
+    fake.orders = {"ex1": {"id": "ex1", "asset_id": "t1", "status": "refunded",
+                           "size_matched": "0", "price": "0.99"}}
+    rep = svc.reconcile_startup()
+    assert rep["adopted"] == 1
+    assert tr.get(a.order_id).status == "REFUNDED"

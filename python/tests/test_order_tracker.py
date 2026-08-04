@@ -128,3 +128,9 @@ def test_filled_to_redeemed(tracker):
     rec = tracker.submit("c1", "t1", 100.0, 0.99, "FOK", 1700000000)
     tracker.update(rec.order_id, status="FILLED", filled_size=100.0, avg_price=0.99)
     assert tracker.update(rec.order_id, status="REDEEMED").status == "REDEEMED"
+
+
+def test_update_rejects_unknown_field(tracker):
+    a = tracker.submit("c1", "t1", 100.0, 0.99, "FOK", 1)
+    with pytest.raises(ValueError):
+        tracker.update(a.order_id, malicious="x; DROP TABLE live_orders")

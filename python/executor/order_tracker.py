@@ -41,6 +41,8 @@ _TRANSITIONS = {
     "REFUNDED": set(),
 }
 _ACTIVE = {"SUBMITTED", "OPEN", "PARTIAL"}
+# update() 允许更新的列(防字段名注入:列名是拼接的,必须白名单)。
+_UPDATE_FIELDS = {"status", "filled_size", "avg_price", "tif", "exchange_order_id", "size", "price"}
 
 
 class DuplicateOrder(Exception):
@@ -128,6 +130,9 @@ class OrderTracker:
                 if row is None:
                     raise KeyError(f"no order {order_id}")
                 cur = _row_to_record(row)
+                unknown = [k for k in fields if k not in _UPDATE_FIELDS]
+                if unknown:
+                    raise ValueError(f"unknown update fields: {unknown}")
                 if "status" in fields:
                     nxt = fields["status"].upper()
                     if not force and nxt not in _TRANSITIONS[cur.status]:
@@ -173,6 +178,15 @@ class OrderTracker:
                 (condition_id,),
             ).fetchone()
             return _row_to_record(row) if row else None
+        finally:
+            conn.close()
+
+    def needs_redeem(self) -> list[OrderRecord]:
+        """FILLED 且未 REDEEMED 的行(对账采纳的 FILLED 也在此,周期自动赎回用)。"""
+        conn = self._conn()
+        try:
+            rows = conn.execute("SELECT * FROM live_orders WHERE status='FILLED'").fetchall()
+            return [_row_to_record(r) for r in rows]
         finally:
             conn.close()
 

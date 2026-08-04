@@ -4,6 +4,32 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
+import time
+
+
+def _start_periodic_maintenance(reconciliation, redemption, tracker, interval_s: float = 60.0) -> None:
+    """后台守护线程:周期对账(捞会话中途的不可见成交)+ 对 FILLED 行自动尝试赎回
+    (对账采纳的 FILLED 若市场已解析 → 标 REDEEMED,否则永远锁死)。"""
+
+    def _loop() -> None:
+        while True:
+            time.sleep(interval_s)
+            try:
+                report = reconciliation.reconcile_startup()
+                if report.get("unresolved"):
+                    print(f"periodic reconcile: {report}", file=sys.stderr)
+                for rec in tracker.needs_redeem():
+                    try:
+                        out = redemption.redeem(rec.condition_id)
+                        if out.get("redeemed"):
+                            print(f"auto-redeemed {rec.condition_id} ({out.get('winner', '')})", file=sys.stderr)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"auto-redeem {rec.condition_id} failed: {e}", file=sys.stderr)
+            except Exception as e:  # noqa: BLE001
+                print(f"periodic reconcile error: {e}", file=sys.stderr)
+
+    threading.Thread(target=_loop, daemon=True).start()
 
 
 def main() -> int:
@@ -42,6 +68,7 @@ def main() -> int:
         print(f"startup reconcile: {report}", file=sys.stderr)
     except Exception as e:  # noqa: BLE001
         print(f"startup reconcile FAILED: {e}", file=sys.stderr)
+    _start_periodic_maintenance(reconciliation, red, tracker)
     app = app_mod.create_app(cfg, tracker, ex, red, reconciliation=reconciliation)
     uvicorn.run(app, host=args.host or cfg.sidecar_host, port=args.port or cfg.sidecar_port,
                 log_level="info")

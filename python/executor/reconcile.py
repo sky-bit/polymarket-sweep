@@ -22,7 +22,11 @@ def _map_status(s: str | None) -> str:
         return "OPEN"
     if s == "cancelled":
         return "CANCELLED"
-    return "FAILED"  # expired / refunded / delayed / 未知
+    if s in ("refunded", "expired"):
+        # 确认零成交 → REFUNDED(终态"无仓位",条件可重试)。与无单号路径一致,
+        # 避免"同是零成交,带单号锁死、无单号可重试"的不一致。
+        return "REFUNDED"
+    return "FAILED"  # delayed / 未知
 
 
 class ReconciliationService:
