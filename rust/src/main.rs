@@ -79,6 +79,14 @@ fn settle_cash(cash: f64, size: f64, price: f64, won: bool) -> f64 {
     }
 }
 
+/// 单侧守卫判定(纯函数):同一 condition_id(up/down 两个 asset 共享同一 condition_id)是否
+/// 已有一笔活跃买入。策略要求一窗只买单侧 favorite,`bought_conditions` 记录已成交的
+/// condition;另一侧 asset 即使盘口/信号命中也会被此守卫跳过,避免两侧同时买(赢侧 + 输侧
+/// = 必然亏损)。已结算/已退订的 condition 不再清出(窗口唯一,不会再次交易)。
+fn condition_already_bought(bought_conditions: &HashSet<String>, cond: &str) -> bool {
+    bought_conditions.contains(cond)
+}
+
 /// 时钟式发现给定 bucket 的所有 underlying 市场,构建 asset -> (condition_id, WindowState, side)。
 /// 启动与窗口滚动共用:同一 engine 发现函数、同一 WindowState 装配。
 async fn discover_ctx(cfg: &Config, bucket: i64) -> Result<HashMap<String, (String, WindowState, String)>> {
@@ -324,6 +332,10 @@ async fn main() -> Result<()> {
     let mut pb = PaperBroker { cash: starting_cash };
     tracing::info!("paper broker seeded cash={starting_cash:.2}");
     let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new(); // asset -> (size, price, opened_ts)
+    // 单侧守卫:已有一笔活跃买入的 condition_id(up/down 两 asset 共享同一 condition_id)。
+    // 策略要求一窗只买单侧 favorite;settle/退款从 `bought` 移除持仓时**不**清出该 condition
+    // (窗口唯一,结算后不会再次交易),故仅在成功买入时 insert。
+    let mut bought_conditions: HashSet<String> = HashSet::new();
     let mut ref_captured_at: HashMap<String, i64> = HashMap::new(); // asset -> 基准价捕获时刻
     // (underlying, start_ts) -> (ref_price, captured_at):同一窗口 up/down 两 asset 共享同一
     // 基准价与捕获时刻(否则各自在略有不同的时刻 capture,方向基线不一致)。见 Book 分支。
@@ -458,6 +470,12 @@ async fn main() -> Result<()> {
 
                 // 入场窗:最后一小段结束前 + 结算滞后的结束后一小段(含"已过名义结束"的买入)。
                 if !entry_ok { continue; }
+                // 单侧守卫(per-condition):up/down 两个 asset 共享同一 condition_id,各自的
+                // WindowState.bought 互相独立 —— 必须在此按 condition 拦住已买侧的另一侧
+                // (历史实盘事故:pre-end 买 down 后 post-end 又买 up,双侧持仓必亏)。
+                // 此守卫在 `w.bought` 之前,覆盖 pre-end 与 post-end(post-end 走同一
+                // compute_signal match)两条买路径。
+                if condition_already_bought(&bought_conditions, &cond) { continue; }
                 if w.bought { continue; }
 
                 // 行情新鲜度门控(RTDS 侧,audit P1 "data freshness 门控"):Chainlink 价格
@@ -503,6 +521,7 @@ async fn main() -> Result<()> {
                                     tracing::warn!("buy writes failed (rolled back): {e}");
                                 }
                                 bought.insert(asset_id.clone(), (f.size, f.price, f.ts));
+                                bought_conditions.insert(cond.clone());
                                 w.bought = true;
                                 w.buy_side = Some(side.clone());
                                 asset_to_ctx.insert(asset_id.clone(), (cond.clone(), w.clone(), side.clone()));
@@ -773,6 +792,33 @@ mod tests {
         assert!((cash_after_win - (10000.0 + pnl_win)).abs() < 1e-6); // 10001.0
         // 结算阶段只入账赎回价值:现金增量 = size(而非 pnl=1)。
         assert!((cash_after_win - b.cash()).abs() - f.size < 1e-6); // 10001 - 9901 = 100
+    }
+
+    // --- 单侧守卫(per-condition):一窗只买一侧 favorite,禁止两侧同时买 ---
+
+    #[test]
+    fn condition_guard_allows_first_buy_of_a_window() {
+        // 全新 condition(bought_conditions 为空)→ 放行(首次买入允许)。
+        let bc: HashSet<String> = HashSet::new();
+        assert!(!condition_already_bought(&bc, "cond_win_123"));
+    }
+
+    #[test]
+    fn condition_guard_blocks_opposite_side_of_bought_condition() {
+        // 已买入 up 后,down 侧 asset 共享同一 condition_id → 必须拦截。
+        // 这正是历史实盘事故的路径:pre-end 买 down 后,post-end 盘口 favorite 翻到 up,
+        // 旧逻辑(w.bought 按 asset 独立)放行了第二侧,双侧持仓必亏。
+        let mut bc: HashSet<String> = HashSet::new();
+        bc.insert("cond_123".into());
+        assert!(condition_already_bought(&bc, "cond_123"));
+    }
+
+    #[test]
+    fn condition_guard_allows_different_condition() {
+        // 同一 underlying 相邻窗口是不同 condition_id → 互不阻塞,均可各自买入。
+        let mut bc: HashSet<String> = HashSet::new();
+        bc.insert("cond_123".into());
+        assert!(!condition_already_bought(&bc, "cond_456"));
     }
 
     // --- 数据新鲜度看门狗(audit P1 "data freshness 门控")判定层 ---
