@@ -40,6 +40,7 @@ class ExecutorConfig:
     db_path: Path
     sidecar_host: str
     sidecar_port: int
+    max_order_usdc: float = 25.0  # 服务端订单名义额硬上限(安全,不依赖 config/strategy.toml)
 
     @property
     def resolved_signature_type(self) -> int:
@@ -72,4 +73,5 @@ def load_config(env: dict | None = None) -> ExecutorConfig:
         db_path=Path(e.get("CLOB_DB_PATH", str(REPO_ROOT / "sweep.db"))),
         sidecar_host=e.get("SIDECAR_HOST", "127.0.0.1"),
         sidecar_port=int(e.get("SIDECAR_PORT", "8899")),
+        max_order_usdc=float(e.get("CLOB_MAX_ORDER_USDC", "25")),
     )

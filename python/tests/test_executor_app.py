@@ -25,7 +25,8 @@ def _cfg(tmp_path):
     return ExecutorConfig(host="http://127.0.0.1:18080", chain_id=137, api_key="k", api_secret="s",
                           api_passphrase="p", signer_key="0x" + "1" * 64, funder="0xfunder",
                           signature_type="0", allow_real=False, db_path=tmp_path / "t.db",
-                          sidecar_host="127.0.0.1", sidecar_port=8899)
+                          sidecar_host="127.0.0.1", sidecar_port=8899,
+                          max_order_usdc=1000.0)  # 测试允许大名义额;上限逻辑单独测
 
 
 @pytest.fixture()
@@ -293,3 +294,28 @@ def test_order_market_flow(app):
     body = r.json()
     assert body["status"] == "FILLED"
     assert body["filled_size"] > 0
+
+
+def test_order_over_cap_rejected(tmp_path):
+    # H2:服务端金额硬上限(不依赖 config)——任何进程连上 /order 都只能下小单。
+    import dataclasses
+    cfg = dataclasses.replace(_cfg(tmp_path), max_order_usdc=5.0)  # 低上限
+    tracker = OrderTracker(cfg.db_path)
+    fake = FakeClobClient(book=[("0.99", 500.0)], fill_policy="full")
+    ex = Executor(cfg, client=fake, positions_fetcher=lambda: {"data": []})
+    a = create_app(cfg, tracker, ex, _StubRedemption())
+    r = TestClient(a).post("/order", json={"condition_id": "c1", "token_id": "t1", "size": 100,
+                                           "price": 0.99, "tif": "FOK", "entry_ts": 1})  # 名义 99 > 5
+    assert r.status_code == 400
+    assert "cap" in r.json()["error"]
+
+
+def test_order_market_insufficient_depth_rejected(tmp_path):
+    # M3:市价单深度 < size/best_ask → 拒(防止恰好 1.0 却装不下 $1@0.99 → FOK 零成交)。
+    fake = FakeClobClient(book=[("0.99", 1.0)], fill_policy="full")  # 深度 1,需 1.01
+    ex = Executor(_cfg(tmp_path), client=fake, positions_fetcher=lambda: {"data": []})
+    a = create_app(_cfg(tmp_path), OrderTracker(_cfg(tmp_path).db_path), ex, _StubRedemption())
+    r = TestClient(a).post("/order", json={"condition_id": "c1", "token_id": "t1", "size": 1.0,
+                                           "price": 0.99, "tif": "FOK", "market": True, "entry_ts": 1})
+    assert r.status_code == 400
+    assert "depth" in r.json()["error"]

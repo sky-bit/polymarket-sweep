@@ -46,6 +46,14 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
         market = bool(body.get("market", False))
         if not condition_id or not token_id:
             _reject("condition_id/token_id required", 422)
+        # 2️⃣b 服务端金额硬上限(安全:任何进程连上 /order 都只能下小单,不依赖 config)。
+        #    市价单 size=USDC;限价单名义 = size*price。
+        try:
+            notional = float(size) if market else float(size) * float(price)
+        except Exception:
+            _reject("size/price must be numeric", 422)
+        if notional > cfg.max_order_usdc:
+            _reject(f"order notional ${notional:.2f} exceeds cap ${cfg.max_order_usdc:.0f}", 400)
         try:  # 2️⃣ entry_ts 非数字(null/字母)→ 422,绝不在下单前炸 500
             entry_ts = int(body.get("entry_ts", 0))
         except (TypeError, ValueError):
@@ -63,10 +71,11 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
             _reject(f"book check failed: {e}", 503)
         best_ask = float(asks[0][0]) if asks else float("inf")
         if market:
-            # 市价单无限价:只要求盘口有足够流动性(≥1 股)即可,不比对价格。
+            # 市价单无限价:要求盘口深度 ≥ size/best_ask(按最优卖价能买到 size USDC 的股数)。
+            # 只查 ≥1 股会放行"恰好 1.0"却装不下 $1@0.99(需 ~1.01 股)→ FOK 零成交。
             depth = sum(float(s) for _, s in asks)
-            if depth < 1.0:
-                _reject(f"book depth {depth} too thin for market order", 400)
+            if best_ask == float("inf") or depth < float(size) / best_ask:
+                _reject(f"book depth {depth} < need {float(size)/best_ask:.2f} for market order", 400)
         else:
             depth = sum(float(s) for p, s in asks if float(p) <= float(price))
             if best_ask > float(price):

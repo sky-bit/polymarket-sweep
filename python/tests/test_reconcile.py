@@ -92,7 +92,8 @@ from executor.reconcile import ReconciliationService
 def _svc(tmp_path, **fake_kw):
     cfg = _cfg(tmp_path)
     fake = FakeClobClient(**fake_kw)
-    ex = Executor(cfg, client=fake)
+    # 注入 positions_fetcher:get_positions 走 data-api(网络),测试必须确定性返回空。
+    ex = Executor(cfg, client=fake, positions_fetcher=lambda: {"data": []})
     tr = OrderTracker(cfg.db_path)
     return ReconciliationService(ex, tr), ex, fake, tr
 
@@ -188,7 +189,7 @@ def test_app_reconcile_endpoint(tmp_path):
     from fastapi.testclient import TestClient
     cfg = _cfg(tmp_path)
     fake = FakeClobClient()
-    ex = Executor(cfg, client=fake)
+    ex = Executor(cfg, client=fake, positions_fetcher=lambda: {"data": []})
     tr = OrderTracker(cfg.db_path)
     svc = ReconciliationService(ex, tr)
     a = tr.submit("c1", "t1", 100.0, 0.99, "FOK", 1)
@@ -197,3 +198,43 @@ def test_app_reconcile_endpoint(tmp_path):
     r = TestClient(app).post("/reconcile")
     assert r.status_code == 200
     assert r.json()["resolved_refunded"] == 1
+
+
+def test_startup_adopts_filled_from_positions(tmp_path):
+    # H1:市价单成交后不挂单(open orders 看不到),但持仓(data-api)能看到 → 必须采纳 FILLED,
+    # 不能误判 REFUNDED 弃仓。
+    from executor.client import Executor
+    from executor.config import ExecutorConfig
+    from executor.order_tracker import OrderTracker
+    from executor.reconcile import ReconciliationService
+    from pathlib import Path
+    cfg = _cfg(tmp_path)
+    fake = FakeClobClient()
+    ex = Executor(cfg, client=fake, positions_fetcher=lambda: {"data": [{"asset": "t1", "size": "2.0", "avgPrice": "0.51"}]})
+    tr = OrderTracker(cfg.db_path)
+    svc = ReconciliationService(ex, tr)
+    a = tr.submit("c1", "t1", 1.0, 0.99, "FOK", 1)
+    tr.update(a.order_id, status="FAILED")  # 空单号 → 歧义
+    rep = svc.reconcile_startup()
+    assert rep["adopted"] == 1
+    assert tr.get(a.order_id).status == "FILLED"
+    assert tr.get(a.order_id).filled_size == 2.0
+
+
+def test_startup_positions_query_failure_is_unresolved(tmp_path):
+    # positions 查询失败 → 未知,保留原状态(fail-closed),不能误判 REFUNDED
+    from executor.client import Executor
+    from executor.order_tracker import OrderTracker
+    from executor.reconcile import ReconciliationService
+    def boom():
+        raise RuntimeError("data-api down")
+    cfg = _cfg(tmp_path)
+    fake = FakeClobClient()
+    ex = Executor(cfg, client=fake, positions_fetcher=boom)
+    tr = OrderTracker(cfg.db_path)
+    svc = ReconciliationService(ex, tr)
+    a = tr.submit("c1", "t1", 1.0, 0.99, "FOK", 1)
+    tr.update(a.order_id, status="FAILED")
+    rep = svc.reconcile_startup()
+    assert rep["unresolved"] == 1
+    assert tr.get(a.order_id).status == "FAILED"
