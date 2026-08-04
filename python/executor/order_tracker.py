@@ -33,8 +33,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_live_orders_active_cond
 _TRANSITIONS = {
     "SUBMITTED": {"OPEN", "FILLED", "PARTIAL", "CANCELLED", "FAILED", "REFUNDED"},
     "OPEN": {"FILLED", "PARTIAL", "CANCELLED", "FAILED"},
-    "PARTIAL": {"FILLED", "CANCELLED", "FAILED"},
-    "FILLED": set(),
+    "PARTIAL": {"FILLED", "REDEEMED", "CANCELLED", "FAILED"},
+    "FILLED": {"REDEEMED"},
+    "REDEEMED": set(),
     "CANCELLED": set(),
     "FAILED": set(),
     "REFUNDED": set(),

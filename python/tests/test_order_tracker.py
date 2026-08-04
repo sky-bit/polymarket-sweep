@@ -57,9 +57,13 @@ def test_update_normalizes_status_to_uppercase(tracker):
     # 归一化后的值可继续做合法迁移(旧 bug: 存小写 → 下次 _TRANSITIONS[cur.status] 抛 KeyError)
     rec = tracker.update(rec.order_id, status="filled", filled_size=100.0, avg_price=0.99)
     assert rec.status == "FILLED"
-    # FILLED 为终态: REDEEMED 式迁移应为干净的 ValueError,绝不是 KeyError
+    # Task 6 起 FILLED → REDEEMED 是合法终态,小写输入照样归一化落库
+    rec = tracker.update(rec.order_id, status="redeemed")
+    assert rec.status == "REDEEMED"
+    assert tracker.get(rec.order_id).status == "REDEEMED"
+    # REDEEMED 下仍非法的迁移(CANCELLED)应为干净的 ValueError,绝不是 KeyError
     with pytest.raises(ValueError):
-        tracker.update(rec.order_id, status="redeemed")
+        tracker.update(rec.order_id, status="cancelled")
 
 def test_submit_concurrent_same_condition_single_active(tracker):
     N = 8
@@ -106,3 +110,8 @@ def test_exchange_order_id_default_and_update(tracker):
                          filled_size=100.0, avg_price=0.99)
     assert rec.exchange_order_id == "mock-t1"
     assert tracker.get(rec.order_id).exchange_order_id == "mock-t1"
+
+def test_filled_to_redeemed(tracker):
+    rec = tracker.submit("c1", "t1", 100.0, 0.99, "FOK", 1700000000)
+    tracker.update(rec.order_id, status="FILLED", filled_size=100.0, avg_price=0.99)
+    assert tracker.update(rec.order_id, status="REDEEMED").status == "REDEEMED"
