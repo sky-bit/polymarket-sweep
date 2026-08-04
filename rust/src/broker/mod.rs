@@ -45,6 +45,14 @@ impl AnyBroker {
         }
     }
 
+    /// 真实余额(sidecar 从 /balance 取;paper 返回本地 cash)。
+    pub async fn balance(&self) -> Result<f64> {
+        match self {
+            AnyBroker::Sidecar(s) => s.balance().await,
+            AnyBroker::Paper(_) => Ok(self.cash()),
+        }
+    }
+
     pub fn set_cash(&mut self, c: f64) {
         match self {
             AnyBroker::Paper(p) => p.cash = c,

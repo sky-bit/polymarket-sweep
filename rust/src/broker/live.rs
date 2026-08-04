@@ -60,6 +60,20 @@ impl SidecarBroker {
     pub fn cash(&self) -> f64 { self.cash }
     pub fn set_cash(&mut self, c: f64) { self.cash = c; }
 
+    /// 从 sidecar 取真实 USDC 余额(6 位小数 → 美元)。实盘现金 seed 用,替代纸面权益。
+    pub async fn balance(&self) -> Result<f64> {
+        let resp = self.client.get(format!("{}/balance", self.url)).send().await
+            .map_err(|e| anyhow!("balance request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("balance HTTP {}", resp.status()));
+        }
+        let v: serde_json::Value = resp.json().await.map_err(|e| anyhow!("bad balance json: {e}"))?;
+        let units = v["balance"].as_str().and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| v["balance"].as_f64())
+            .ok_or_else(|| anyhow!("no balance in response"))?;
+        Ok(units / 1e6)
+    }
+
     /// 启动对账:POST /reconcile。返回 CLOB 无法确认的仓位数(unresolved)。
     /// unresolved > 0 或请求失败 → 上层 fail-closed 停开仓(不可见仓位未澄清前绝不新开)。
     pub async fn reconcile(&self) -> Result<u32> {
@@ -201,5 +215,12 @@ mod tests {
         );
         let mut b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
         assert!(block_on(b.place_buy("t1", "c1", 100.0, 0.99)).is_err());
+    }
+
+    #[test]
+    fn balance_parses_from_sidecar() {
+        let addr = mini_server(r#"{"balance":"18314426","allowances":{}}"#);
+        let b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
+        assert!((block_on(b.balance()).unwrap() - 18.314426).abs() < 1e-6);
     }
 }

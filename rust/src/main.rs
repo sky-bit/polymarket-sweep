@@ -767,7 +767,19 @@ async fn main() -> Result<()> {
     //    重置回 $10,000 造成看板 equity 锯齿;无历史记录时回退初始 $10,000。
     let starting_cash = store.last_equity()?.unwrap_or(10_000.0);
     let mut pb = AnyBroker::from_mode(&cfg.broker.mode, &cfg.broker.sidecar_url, &cfg.broker.live_tif, starting_cash);
-    tracing::info!("paper broker seeded cash={starting_cash:.2}");
+    // M2: 实盘现金用 sidecar 真实 USDC 余额 seed(替代纸面权益),否则看板 equity 是假象、
+    // 本地 cash 压力门失效。取不到时保留纸面 seed(仅影响本地记账,真实资金以链上为准)。
+    if pb.is_live() {
+        match pb.balance().await {
+            Ok(b) => {
+                pb.set_cash(b);
+                tracing::info!("live cash seeded from sidecar balance=${b:.2}");
+            }
+            Err(e) => tracing::error!("live balance fetch failed ({e}); keeping paper seed ${starting_cash:.2}"),
+        }
+    } else {
+        tracing::info!("paper broker seeded cash={starting_cash:.2}");
+    }
     let twap_client = TwapClient::new(cfg.twap.url.clone());
     if cfg.twap.enabled {
         tracing::info!(
