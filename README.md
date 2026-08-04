@@ -109,10 +109,35 @@ SIDECAR_PORT=8899
 ALLOW_REAL=0
 ```
 
+## TWAP 翻转预警门(`python/executor/twap.py` + `rust/src/twap.rs`)
+
+扫尾最大的实证风险是"极端翻转":book 在收盘后把 favorite 定价到 0.99+,但 Chainlink 结算
+反向修正(1/58 翻盘吞掉 ~40 个赢单)。用户实测翻转前 **Chainlink 价/30s/60s TWAP 会先朝反方向
+漂移几十秒**,盘口的 99 是滞后才崩——因此 TWAP 是领先指标。
+
+### 架构
+
+```
+python/executor/twap.py(独立服务 :8901)         rust/src/twap.rs(买入门)
+AsyncPublicClient.subscribe(30s+60s TWAP×7)      TwapClient.get(underlying) → (twap30, twap60)
+→ TwapHub 内存最新值                              gate_allow(side, twap30, twap60, ref, ε)
+FastAPI: GET /twap/{underlying} /health          → 与 favorite 同向才放行,否则跳过
+```
+
+- **门逻辑**:favorite=Down 时 `twap30 > twap60 + ε`(最近 30s 平均高于 60s = 价格回升 = 翻盘预警)
+  或 TWAP 穿回开盘参考价 → 跳过;Up 对称。ε 为相对阈值(默认 0.05%)。
+- **fail-closed**:TWAP 服务不可达 / 无数据 → 跳过买入(原因 `TWAP服务不可用` / `TWAP翻盘预警`,
+  看板 `missed_windows` 可见)。
+- **运行**(先于 bot 启动,需 ~30s 预热连接):
+  ```bash
+  PYTHONPATH=python python -m executor.twap --port 8901
+  ```
+- **启用**:`config/strategy.toml` `[twap] enabled = true`(默认 false;服务必须已运行)。
+
 ### 运行
 
 ```bash
-# 依赖(锁定 py-clob-client-v2==1.1.0,升版前先跑 wire probe,见 requirements.txt)
+# 依赖(锁定 py-clob-client-v2==1.1.0 + polymarket-client==0.3.0,升版前先跑 wire probe,见 requirements.txt)
 pip install -r requirements.txt
 
 # 端到端验证(自启 mock CLOB + sidecar,模拟 Rust 调用,打印 E2E PASS)

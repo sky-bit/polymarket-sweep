@@ -115,6 +115,13 @@ Phase 3(集成测试依赖 Phase 1 全部) → Phase 4(运营,依赖账号/资�
 - **P1A(结算赎回)** 依赖 P1E-02(EIP-712 签名)+ P1C(钱包 approval)。
 - **P1D(数值安全)** 可在执行层落地时渐进做,不必前置阻塞。
 
+## 策略增强:TWAP 翻转预警门(2026-08-05 已建,🔶 待实盘调参)
+
+扫尾"极端翻转"(1/58 翻盘)的领先指标门:`python/executor/twap.py`(polymarket-client
+`prices.crypto.chainlink.twap` 30s/60s 实时流)+ `rust/src/twap.rs`(`gate_allow` 纯函数,
+favorite=Down 时 `twap30>twap60+ε` 或穿回开盘 → 跳过)。fail-closed。启用:
+`[twap] enabled=true` 且先起 `PYTHONPATH=python python -m executor.twap`。**待实盘调 ε**(默认 0.05%)。
+
 ## 预估总工作量
 
 **约 10-14 个开发者-日**(Phase 0 约 2.5d + Phase 1 约 8-9d + Phase 3 约 1.5-3d + Phase 4 约 2d,Phase 2 部分与 Phase 0 重叠)。
