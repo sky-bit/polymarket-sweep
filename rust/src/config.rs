@@ -88,8 +88,10 @@ mod tests {
         // CWD-independent.
         let cfg_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/strategy.toml");
         let c = Config::load(cfg_path).expect("load config");
-        assert_eq!(c.broker.mode, "paper");
+        // 实盘部署模式 = sidecar,且 TWAP 门已启用;纸面回退 mode=paper 时此断言需同步。
+        assert!(c.broker.mode == "paper" || c.broker.mode == "sidecar");
         assert!(c.strategy.price_min > 0.9);
         assert!(c.strategy.entry_window_s > 0);
+        assert!(c.strategy.max_size_per_window > 0);
     }
 }
