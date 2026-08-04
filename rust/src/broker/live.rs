@@ -1,62 +1,154 @@
-use super::{Broker, Fill};
+use super::Fill;
 use anyhow::{anyhow, Result};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
-use base64::Engine;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-pub struct LiveBroker {
-    api_key: String,
-    api_secret: String,
-    passphrase: String,
-    signer: String,
-    proxy: String,
+pub struct SidecarBroker {
+    url: String,
+    tif: String,
+    client: reqwest::blocking::Client,
+    cash: f64,
 }
 
-type HmacSha256 = Hmac<Sha256>;
-
-impl LiveBroker {
-    pub fn new(api_key: String, api_secret: String, passphrase: String,
-               signer: String, proxy: String) -> Self {
-        Self { api_key, api_secret, passphrase, signer, proxy }
+impl SidecarBroker {
+    pub fn new(url: String, tif: String, starting_cash: f64) -> Self {
+        Self { url, tif, client: reqwest::blocking::Client::new(), cash: starting_cash }
     }
 
-    /// L2 认证签名:urlsafe_base64(HMAC-SHA256(base64_decode(secret), ts+METHOD+path+body))
-    /// `api_secret` 不是合法 base64 时返回 Err(不再静默吞掉解码错误导致空签名密钥)。
-    /// 注意:编码器仍用 STANDARD 解码 / URL_SAFE 编码的组合,是否应统一 URL_SAFE
-    /// 属于实盘启用前的对照验证项(见 final-review-report 的 deferred 列表)。
-    pub fn l2_signature(&self, ts: u64, method: &str, path: &str, body: &str) -> Result<String> {
-        let secret = base64::engine::general_purpose::STANDARD
-            .decode(&self.api_secret)
-            .map_err(|e| anyhow!("api_secret is not valid base64: {e}"))?;
-        let mut mac = HmacSha256::new_from_slice(&secret).expect("hmac init");
-        mac.update(format!("{}{}{}{}", ts, method, path, body).as_bytes());
-        let out = mac.finalize().into_bytes();
-        Ok(base64::engine::general_purpose::URL_SAFE.encode(out))
+    /// 经本地 sidecar 下单(FOK)。asset = CLOB token_id,condition_id 用于 sidecar 幂等。
+    /// sidecar 不可达 / 盘口不符 / 零成交 → Err(上层 fail-closed 不建仓)。
+    pub fn place_buy(&mut self, asset: &str, condition_id: &str, size: f64, price: f64) -> Result<Fill> {
+        let body = serde_json::json!({
+            "condition_id": condition_id,
+            "token_id": asset,
+            "size": size,
+            "price": price,
+            "tif": self.tif,
+            "entry_ts": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64,
+        });
+        let resp = self.client.post(format!("{}/order", self.url)).json(&body).send()
+            .map_err(|e| anyhow!("sidecar unreachable: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("sidecar rejected order: HTTP {}", resp.status()));
+        }
+        let v: serde_json::Value = resp.json().map_err(|e| anyhow!("bad sidecar json: {e}"))?;
+        let status = v["status"].as_str().unwrap_or("").to_string();
+        let filled = v["filled_size"].as_f64().unwrap_or(0.0);
+        if status != "FILLED" || filled <= 0.0 {
+            return Err(anyhow!("order not filled: status={status}"));
+        }
+        let cost = filled * price;
+        if cost > self.cash + 1e-9 {
+            return Err(anyhow!("insufficient local cash: need {cost:.2} have {:.2}", self.cash));
+        }
+        self.cash -= cost;
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        Ok(Fill { asset: asset.into(), size: filled, price, ts })
     }
-}
 
-impl Broker for LiveBroker {
-    fn place_buy(&mut self, _asset: &str, _size: f64, _price: f64, _available_size: f64) -> Result<Fill> {
-        // 本期实现签名与请求构造逻辑,但不真正发送;mode=paper 时由上层不调用
-        Err(anyhow!("live broker disabled (mode=paper)"))
+    pub fn cash(&self) -> f64 { self.cash }
+    pub fn set_cash(&mut self, c: f64) { self.cash = c; }
+
+    /// 结算后通知 sidecar 执行赎回链(尽力而为,失败仅告警)。
+    pub fn trigger_redeem(&self, condition_id: &str, winner: &str) -> Result<()> {
+        let body = serde_json::json!({ "winner": winner });
+        let resp = self.client.post(format!("{}/redeem/{}", self.url, condition_id)).json(&body).send()
+            .map_err(|e| anyhow!("redeem trigger failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("redeem trigger HTTP {}", resp.status()));
+        }
+        Ok(())
     }
-    fn cash(&self) -> f64 { 0.0 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn l2_sig_format() {
-        let b = LiveBroker::new("k".into(), "c2VjcmV0".into(), "p".into(), "0x1".into(), "0x2".into());
-        let sig = b.l2_signature(1700000000, "POST", "/order", "{}").unwrap();
-        assert!(!sig.is_empty() && !sig.contains('+') && !sig.contains('/'));
+    use std::io::{Read, Write};
+
+    /// Read the full request (headers + Content-Length body) so the mini server can
+    /// respond without waiting for the client to close the connection.
+    ///
+    /// NB (deadlock fix vs the brief): the brief's original used
+    /// `stream.read_to_end(&mut buf)` BEFORE writing the response. With
+    /// `reqwest::blocking`, the client keeps the connection open waiting for the
+    /// response, so `read_to_end` never returns → the test hangs forever. This
+    /// helper reads only the request head + the Content-Length body, then returns
+    /// so the response can be written.
+    fn read_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        // read until we have the headers' \r\n\r\n
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).map_err(|_| ()).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        // parse Content-Length and read the body
+        let head = String::from_utf8_lossy(&buf);
+        let content_length = head.lines().find_map(|l| {
+            let low = l.to_ascii_lowercase();
+            low.strip_prefix("content-length:").map(|s| s.trim().to_string())
+        });
+        if let Some(cl) = content_length {
+            let total: usize = cl.parse().unwrap_or(0);
+            let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            while buf.len() - header_end < total {
+                let m = stream.read(&mut chunk).unwrap();
+                if m == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..m]);
+            }
+        }
+        buf
+    }
+
+    /// Spawn a one-shot HTTP server on an ephemeral port that reads the request,
+    /// then answers `200 OK` with the given JSON body (Content-Length computed at
+    /// runtime so it can never be miscounted).
+    fn mini_server(body: &'static str) -> std::net::SocketAddr {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = server.accept() {
+                let _ = read_request(&mut stream);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        addr
     }
 
     #[test]
-    fn l2_sig_rejects_invalid_base64_secret() {
-        // secret 非合法 base64(`!` 不在 STANDARD 字符集):签名必须报错,而非静默空密钥。
-        let b = LiveBroker::new("k".into(), "not base64!".into(), "p".into(), "0x1".into(), "0x2".into());
-        assert!(b.l2_signature(1700000000, "POST", "/order", "{}").is_err());
+    fn place_buy_posts_to_sidecar_and_returns_fill() {
+        let addr = mini_server(
+            r#"{"order_id":"o1","status":"FILLED","filled_size":42.0,"avg_price":0.99}"#,
+        );
+        let mut b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
+        let f = b.place_buy("t1", "c1", 100.0, 0.99).unwrap();
+        assert_eq!(f.size, 42.0);
+        assert!((b.cash() - (1000.0 - 42.0 * 0.99)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn place_buy_fails_when_sidecar_unreachable() {
+        // 无监听端口的地址 → connect 失败 → Err(fail-closed)。
+        let mut b = SidecarBroker::new("http://127.0.0.1:1".into(), "FOK".into(), 1000.0);
+        assert!(b.place_buy("t1", "c1", 100.0, 0.99).is_err());
+    }
+
+    #[test]
+    fn place_buy_fails_on_zero_fill() {
+        let addr = mini_server(
+            r#"{"order_id":"o1","status":"FAILED","filled_size":0.0,"avg_price":0.0}"#,
+        );
+        let mut b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
+        assert!(b.place_buy("t1", "c1", 100.0, 0.99).is_err());
     }
 }

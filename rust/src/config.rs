@@ -28,7 +28,14 @@ pub struct Strategy {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Broker {
     pub mode: String,
+    #[serde(default = "default_sidecar_url")]
+    pub sidecar_url: String,
+    #[serde(default = "default_live_tif")]
+    pub live_tif: String,
 }
+
+fn default_sidecar_url() -> String { "http://127.0.0.1:8899".into() }
+fn default_live_tif() -> String { "FOK".into() }
 
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {

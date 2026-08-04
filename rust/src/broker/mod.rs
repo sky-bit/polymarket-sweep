@@ -2,6 +2,7 @@ pub mod live;
 pub mod paper;
 
 use anyhow::Result;
+use crate::broker::{live::SidecarBroker, paper::PaperBroker};
 
 pub struct Fill {
     pub asset: String,
@@ -15,4 +16,50 @@ pub trait Broker {
     /// 实际成交 ≤ min(size, available_size);`available_size <= 0`(空盘口/无流动性)不成交。
     fn place_buy(&mut self, asset: &str, size: f64, price: f64, available_size: f64) -> Result<Fill>;
     fn cash(&self) -> f64;
+}
+
+pub enum AnyBroker {
+    Paper(PaperBroker),
+    Sidecar(SidecarBroker),
+}
+
+impl AnyBroker {
+    pub fn from_mode(mode: &str, url: &str, tif: &str, starting_cash: f64) -> Self {
+        match mode {
+            "sidecar" => AnyBroker::Sidecar(SidecarBroker::new(url.into(), tif.into(), starting_cash)),
+            _ => AnyBroker::Paper(PaperBroker { cash: starting_cash }),
+        }
+    }
+
+    pub fn place_buy(&mut self, asset: &str, condition_id: &str, size: f64, price: f64, available: f64) -> Result<Fill> {
+        match self {
+            AnyBroker::Paper(p) => p.place_buy(asset, size, price, available),
+            AnyBroker::Sidecar(s) => s.place_buy(asset, condition_id, size, price),
+        }
+    }
+
+    pub fn cash(&self) -> f64 {
+        match self {
+            AnyBroker::Paper(p) => p.cash,
+            AnyBroker::Sidecar(s) => s.cash(),
+        }
+    }
+
+    pub fn set_cash(&mut self, c: f64) {
+        match self {
+            AnyBroker::Paper(p) => p.cash = c,
+            AnyBroker::Sidecar(s) => s.set_cash(c),
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        matches!(self, AnyBroker::Sidecar(_))
+    }
+
+    pub fn trigger_redeem(&mut self, condition_id: &str, winner: &str) -> Result<()> {
+        match self {
+            AnyBroker::Sidecar(s) => s.trigger_redeem(condition_id, winner),
+            AnyBroker::Paper(_) => Ok(()),  // paper 无链上赎回
+        }
+    }
 }
