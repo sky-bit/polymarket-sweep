@@ -76,3 +76,49 @@ def test_user_positions_error_path(monkeypatch):
     data = r.json()
     assert data["positions"] == []
     assert data["error"] == "data-api down"
+
+FAKE_ACTIVITY = [
+    {
+        "timestamp": 1785832533, "type": "REDEEM", "side": "",
+        "size": "1500", "price": "0", "usdcSize": "1500",
+        "outcome": "Down", "title": "BTC Aug 4 4:30AM", "slug": "btc-updown-5m-1785832200",
+    },
+    {
+        "timestamp": 1785832469, "type": "TRADE", "side": "BUY",
+        "size": "1500", "price": "0.99", "usdcSize": "1486.0395",
+        "outcome": "Down", "title": "BTC Aug 4 4:30AM", "slug": "btc-updown-5m-1785832200",
+    },
+]
+
+def test_user_activity_shape(monkeypatch):
+    """Activity endpoint maps data-api rows to the compact dashboard shape, newest-first."""
+    calls = {}
+    def fake(user, limit=20):
+        calls["user"] = user; calls["limit"] = limit
+        return FAKE_ACTIVITY
+    monkeypatch.setattr(polymarket_api, "get_activity_live", fake)
+    r = TestClient(app).get("/api/user/activity")
+    assert r.status_code == 200
+    data = r.json()
+    assert calls["limit"] == 20
+    assert data["count"] == 2
+    assert isinstance(data["fetched_at"], int)
+    keys = ("ts", "type", "side", "size", "price", "usdc_size", "outcome", "title", "slug")
+    for row in data["activity"]:
+        for key in keys:
+            assert key in row, key
+    assert data["activity"][0]["type"] == "REDEEM"
+    assert data["activity"][1]["side"] == "BUY"
+    assert data["activity"][1]["price"] == "0.99"
+    assert data["activity"][1]["usdc_size"] == "1486.0395"
+
+def test_user_activity_error_path(monkeypatch):
+    """On fetch failure the endpoint must not crash: empty activity + error field."""
+    def boom(user, limit=20):
+        raise RuntimeError("data-api down")
+    monkeypatch.setattr(polymarket_api, "get_activity_live", boom)
+    r = TestClient(app).get("/api/user/activity")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["activity"] == []
+    assert data["error"] == "data-api down"

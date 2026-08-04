@@ -62,6 +62,31 @@ def user_positions():
     return {"positions": positions, "fetched_at": fetched_at, "count": len(positions)}
 
 
+@app.get("/api/user/activity")
+def user_activity():
+    fetched_at = int(time.time())
+    try:
+        raw = polymarket_api.get_activity_live(TARGET, limit=20)
+    except Exception as exc:
+        logger.error("get_activity_live failed for %s: %s", TARGET, exc)
+        return {"activity": [], "error": str(exc), "fetched_at": fetched_at}
+    activity = [
+        {
+            "ts": a.get("timestamp"),
+            "type": a.get("type"),
+            "side": a.get("side"),
+            "size": a.get("size"),
+            "price": a.get("price"),
+            "usdc_size": a.get("usdcSize"),
+            "outcome": a.get("outcome"),
+            "title": a.get("title"),
+            "slug": a.get("slug"),
+        }
+        for a in raw
+    ]
+    return {"activity": activity, "fetched_at": fetched_at, "count": len(activity)}
+
+
 @app.get("/api/backtest/results")
 def backtest_results():
     with db.connect() as conn:

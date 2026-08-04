@@ -23,6 +23,11 @@ def get(url, params=None, retries=3, base_wait=1.0):
     raise RuntimeError(f"GET {url} failed: {last_err}")
 
 
+def get_activity_live(user, limit=20):
+    """Live (recent-first) activity rows for a user; newest-first for the dashboard feed."""
+    return get(f"{BASE_DATA}/activity", params={"user": user, "limit": limit})
+
+
 def get_activity(user, start, end, limit=500, offset=0):
     return get(f"{BASE_DATA}/activity", params={
         "user": user, "start": start, "end": end,
