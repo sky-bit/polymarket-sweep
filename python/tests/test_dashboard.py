@@ -3,6 +3,20 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient
 from dashboard.app import app
 from data import polymarket_api, db
+from data.product import parse_updown_slug
+
+
+def test_parse_updown_slug():
+    """'btc-updown-5m-1785832200' -> ('btc', 5); malformed/non-updown -> None."""
+    assert parse_updown_slug("btc-updown-5m-1785832200") == ("btc", 5)
+    assert parse_updown_slug("eth-updown-5m-1785777300") == ("eth", 5)
+    assert parse_updown_slug("xrp-updown-5m-1785832200") == ("xrp", 5)
+    assert parse_updown_slug(None) is None
+    assert parse_updown_slug("") is None
+    assert parse_updown_slug("btc-updown-5m") is None        # missing ts
+    assert parse_updown_slug("btc-5m-1785832200") is None    # not updown
+    assert parse_updown_slug("btc-updown-5m-abc") is None    # ts not numeric
+    assert parse_updown_slug("btc-updown-10m-1785832200") == ("btc", 10)
 
 def test_user_overview():
     client = TestClient(app)

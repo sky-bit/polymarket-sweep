@@ -834,6 +834,14 @@ function renderLedger(rows){
 }
 
 /* ----- missed windows (unfilled 5-min windows from /api/paper/missed) ----- */
+/* Keep the missed-window list the same height as the countdown panel so the
+   two read as one length; overflow:auto scrolls when there are more rows. */
+function syncMissedHeight(){
+  var cd = document.querySelector('.cdpanel');
+  var missed = $('missed');
+  if (!cd || !missed) return;
+  missed.style.height = Math.round(cd.getBoundingClientRect().height) + 'px';
+}
 function missedRowHTML(m){
   var d = parseTs(m.window_start_ts);
   var time = d ? fmtClock(d).slice(0, 5) : '--:--';
@@ -985,6 +993,7 @@ window.addEventListener('DOMContentLoaded', function(){
   setInterval(tickCountdown, 1000);
   renderLedger(null); /* signature element is never blank */
   renderMissed(null);
+  syncMissedHeight(); /* missed list height == countdown panel height */
   load();
   setInterval(load, 10000);
   var rt;
@@ -992,6 +1001,7 @@ window.addEventListener('DOMContentLoaded', function(){
     clearTimeout(rt);
     rt = setTimeout(function(){
       bc && bc.resize(); pc && pc.resize();
+      syncMissedHeight(); /* re-sync if the countdown panel re-wraps */
     }, 150);
   });
 });
