@@ -114,6 +114,7 @@ impl Store {
     }
 
     /// 看板 missed_windows 表(bot-owned,幂等创建):每次滚动退役未成交窗口时记一行。
+    /// 详情列:max_ask(favorite 峰值卖价)/ side(favorite 方向)/ post_end(是否结算滞后窗)。
     fn create_missed_windows(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS missed_windows (
@@ -122,9 +123,23 @@ impl Store {
                underlying TEXT,
                minutes INTEGER,
                reason TEXT,
-               ts INTEGER
+               ts INTEGER,
+               max_ask REAL DEFAULT 0,
+               side TEXT DEFAULT '',
+               post_end INTEGER DEFAULT 0
              );",
         )?;
+        // 老库幂等迁移:旧表无详情列 → ALTER 补上(新表已含,跳过)。
+        let cols: Vec<String> = conn.prepare("PRAGMA table_info(missed_windows)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        if !cols.iter().any(|c| c == "max_ask") {
+            conn.execute_batch(
+                "ALTER TABLE missed_windows ADD COLUMN max_ask REAL DEFAULT 0;
+                 ALTER TABLE missed_windows ADD COLUMN side TEXT DEFAULT '';
+                 ALTER TABLE missed_windows ADD COLUMN post_end INTEGER DEFAULT 0;",
+            )?;
+        }
         Ok(())
     }
 
@@ -198,11 +213,13 @@ impl Store {
     /// 记录一个未成交窗口(看板统计漏单)。调用方负责去重(每 window_start_ts+underlying 一行)。
     /// `ts` 为记录时刻(当前墙钟);`window_start_ts` 是窗口起始桶。
     pub fn record_missed_window(&self, window_start_ts: i64, underlying: &str, minutes: i64,
-                                reason: &str, ts: i64) -> Result<()> {
+                                reason: &str, max_ask: f64, side: &str, post_end: bool,
+                                ts: i64) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO missed_windows (window_start_ts, underlying, minutes, reason, ts)
-             VALUES (?1,?2,?3,?4,?5)",
-            rusqlite::params![window_start_ts, underlying, minutes, reason, ts],
+            "INSERT INTO missed_windows (window_start_ts, underlying, minutes, reason, ts, max_ask, side, post_end)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            rusqlite::params![window_start_ts, underlying, minutes, reason, ts, max_ask, side,
+                              post_end as i64],
         )?;
         Ok(())
     }
@@ -572,14 +589,17 @@ mod tests {
     #[test]
     fn record_missed_window_inserts() {
         let store = Store::open(":memory:").unwrap();
-        store.record_missed_window(1000, "doge", 5, "no trade this window", 1200).unwrap();
-        let (ws, u, m, r): (i64, String, i64, String) = store.conn.query_row(
-            "SELECT window_start_ts, underlying, minutes, reason FROM missed_windows", [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        store.record_missed_window(1000, "doge", 5, "no trade this window", 0.95, "down", true, 1200).unwrap();
+        let (ws, u, m, r, ma, sd, pe): (i64, String, i64, String, f64, String, i64) = store.conn.query_row(
+            "SELECT window_start_ts, underlying, minutes, reason, max_ask, side, post_end FROM missed_windows", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         ).unwrap();
         assert_eq!(ws, 1000);
         assert_eq!(u, "doge");
         assert_eq!(m, 5);
         assert_eq!(r, "no trade this window");
+        assert_eq!(ma, 0.95);
+        assert_eq!(sd, "down");
+        assert_eq!(pe, 1);
     }
 }

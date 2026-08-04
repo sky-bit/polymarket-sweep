@@ -159,15 +159,16 @@ def paper_ledger():
 
 
 @app.get("/api/live/missed")
-def paper_missed():
-    """Unfilled 5-min windows (missed_windows), newest first (~20)."""
+def live_missed():
+    """未成交窗口(详情:峰值卖价/方向/是否结算滞后窗),newest first (~30)。"""
     with db.connect() as conn:
         rows = conn.execute(
-            "SELECT window_start_ts, underlying, minutes, reason, ts "
-            "FROM missed_windows ORDER BY ts DESC, id DESC LIMIT 20"
+            "SELECT window_start_ts, underlying, minutes, reason, ts, max_ask, side, post_end "
+            "FROM missed_windows ORDER BY ts DESC, id DESC LIMIT 30"
         ).fetchall()
     return [
-        {"window_start_ts": r[0], "underlying": r[1], "minutes": r[2], "reason": r[3], "ts": r[4]}
+        {"window_start_ts": r[0], "underlying": r[1], "minutes": r[2], "reason": r[3], "ts": r[4],
+         "max_ask": r[5] or 0.0, "side": r[6] or "", "post_end": bool(r[7])}
         for r in rows
     ]
 

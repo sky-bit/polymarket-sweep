@@ -98,7 +98,10 @@ CREATE TABLE IF NOT EXISTS missed_windows (
   underlying TEXT,
   minutes INTEGER,
   reason TEXT,
-  ts INTEGER
+  ts INTEGER,
+  max_ask REAL DEFAULT 0,
+  side TEXT DEFAULT '',
+  post_end INTEGER DEFAULT 0
 );
 """
 

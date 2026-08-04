@@ -327,9 +327,10 @@ struct RollStaleClass {
     /// 不再直接 `cash += refund`,改走 orphans 的按结果入账,失败才用回退值)。
     refund: f64,
     /// 从未买入且已退役(结算窗已过)的窗口,按 (window_start_ts, underlying, minutes) 去重。
-    /// 第 4 元素是该窗口累计的具体漏单原因(买路径各拦截点写入;从未收到盘口 → 默认
-    /// "无盘口数据(可能断连)")。看板据此统计漏单(missed_windows 表)。
-    missed: Vec<(i64, String, i64, String)>,
+    /// 元组:(start_ts, underlying, minutes, reason, max_ask, fav_side, post_end)。
+    /// reason 是窗口累计的具体漏单原因;max_ask 是 favorite 峰值卖价(离 0.99 多近);
+    /// fav_side 是 favorite 方向;post_end 是否结算滞后窗(名义收盘后)。看板据此统计漏单。
+    missed: Vec<(i64, String, i64, String, f64, String, bool)>,
 }
 
 /// 对 stale 资产按结算窗分类(纯逻辑,便于单测):
@@ -348,7 +349,7 @@ fn classify_stale(
     let mut retained = Vec::new();
     let mut orphans = Vec::new();
     let mut refund = 0.0;
-    let mut missed: Vec<(i64, String, i64, String)> = Vec::new();
+    let mut missed: Vec<(i64, String, i64, String, f64, String, bool)> = Vec::new();
     for a in stale_assets {
         let end_ts = old_ctx.get(a).map(|(_, w, _)| w.end_ts).unwrap_or(0);
         if should_retain(now, end_ts, settle_lag_s) {
@@ -398,13 +399,20 @@ fn classify_stale(
                         let key = (w.start_ts, w.underlying.clone(), w.minutes);
                         // 漏单原因:买路径累计的具体原因;从未收到盘口(未写入任何原因)→ 默认断连。
                         let reason = w.miss_reason.clone().unwrap_or_else(|| MR_NO_BOOK.to_string());
-                        match missed.iter_mut().find(|(s, u, m, _)| *s == key.0 && *u == key.1 && *m == key.2) {
+                        // 未成交详情:峰值卖价 / favorite 方向 / 是否结算滞后窗(post-end)。
+                        let max_ask = w.peak_ask;
+                        let side = w.fav_side.clone().unwrap_or_default();
+                        let post_end = now > w.end_ts;
+                        match missed.iter_mut().find(|(s, u, m, _, _, _, _)| *s == key.0 && *u == key.1 && *m == key.2) {
                             Some(existing) => {
                                 if let Some(new) = pick_miss_reason(Some(&existing.3), &reason) {
                                     existing.3 = new;
                                 }
+                                if max_ask > existing.4 { existing.4 = max_ask; }
+                                if existing.5.is_empty() { existing.5 = side.clone(); }
                             }
-                            None => missed.push((w.start_ts, w.underlying.clone(), w.minutes, reason)),
+                            None => missed.push((w.start_ts, w.underlying.clone(), w.minutes, reason,
+                                                max_ask, side, post_end)),
                         }
                     }
                 }
@@ -516,9 +524,10 @@ async fn settle_orphan(
 /// 把未成交窗口写入 missed_windows(看板漏单统计)。`missed` 已按 (start_ts, underlying)
 /// 去重(classify_stale 保证)并携带每窗具体原因(第 4 元),这里逐条落库;失败仅告警,
 /// 不阻塞滚动。
-fn record_missed(store: &mut Store, missed: &[(i64, String, i64, String)], now: i64) {
-    for (start_ts, underlying, minutes, reason) in missed {
-        if let Err(e) = store.record_missed_window(*start_ts, underlying, *minutes, reason, now) {
+fn record_missed(store: &mut Store, missed: &[(i64, String, i64, String, f64, String, bool)], now: i64) {
+    for (start_ts, underlying, minutes, reason, max_ask, side, post_end) in missed {
+        if let Err(e) = store.record_missed_window(*start_ts, underlying, *minutes, reason,
+                                                   *max_ask, side, *post_end, now) {
             tracing::warn!("record_missed_window failed for {underlying}@{start_ts}: {e}");
         }
     }
@@ -644,6 +653,8 @@ fn window_for_recovered(end_ts: i64, side: &str) -> WindowState {
         buy_side: Some(side.to_string()),
         max_size: 0.0,
         miss_reason: None,
+        peak_ask: 0.0,
+        fav_side: None,
     }
 }
 
@@ -962,6 +973,10 @@ async fn main() -> Result<()> {
                 let entry_ok = (w.end_ts - now) <= cfg.strategy.entry_window_s
                     && (now - w.end_ts) <= SETTLE_LAG_S;
 
+                // 追踪 favorite 峰值卖价与方向(未成交窗口分析用:离 0.99 多近)。
+                if ask > w.peak_ask { w.peak_ask = ask; }
+                w.fav_side = Some(side.clone());
+
                 // 盘口事件计数日志:放在入场判定之前,保证冒烟测试可观测到收包(即使不在入场窗)。
                 if book_events <= 5 || book_events % 50 == 0 {
                     tracing::info!(
@@ -1225,6 +1240,8 @@ mod tests {
             buy_side: if bought { Some("up".into()) } else { None },
             max_size: 250.0,
             miss_reason: None,
+            peak_ask: 0.0,
+            fav_side: None,
         }
     }
 
@@ -1698,7 +1715,7 @@ mod tests {
         let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
         assert_eq!(cls.to_unsub.len(), 2);
         // 未写任何原因(无盘口事件)→ 默认"无盘口数据(可能断连)"。
-        assert_eq!(cls.missed, vec![(100, "btc".to_string(), 5, MR_NO_BOOK.to_string())]);
+        assert_eq!(cls.missed, vec![(100, "btc".to_string(), 5, MR_NO_BOOK.to_string(), 0.0, "".to_string(), true)]);
     }
 
     #[test]
@@ -1712,7 +1729,7 @@ mod tests {
         let stale: Vec<String> = vec!["up".into(), "down".into()];
         let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
         assert_eq!(cls.missed.len(), 1);
-        assert_eq!(cls.missed[0], (100, "btc".to_string(), 5, MR_NO_BOOK.to_string()));
+        assert_eq!(cls.missed[0], (100, "btc".to_string(), 5, MR_NO_BOOK.to_string(), 0.0, "".to_string(), true));
     }
 
     #[test]
@@ -1721,8 +1738,8 @@ mod tests {
         // 每窗带具体原因(第 4 元)。
         let mut store = Store::open(":memory:").unwrap();
         let missed = vec![
-            (1000, "doge".to_string(), 5, MR_NO_BOOK.to_string()),
-            (1100, "hype".to_string(), 5, MR_CHAINLINK_CONTRADICT.to_string()),
+            (1000, "doge".to_string(), 5, MR_NO_BOOK.to_string(), 0.95, "down".to_string(), true),
+            (1100, "hype".to_string(), 5, MR_CHAINLINK_CONTRADICT.to_string(), 0.0, "".to_string(), true),
         ];
         record_missed(&mut store, &missed, 1200);
         let rows = store.missed_windows().unwrap();
@@ -1806,7 +1823,7 @@ mod tests {
         let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new();
         let stale: Vec<String> = vec!["up".into()];
         let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
-        assert_eq!(cls.missed, vec![(100, "btc".to_string(), 5, MR_NO_BOOK.to_string())]);
+        assert_eq!(cls.missed, vec![(100, "btc".to_string(), 5, MR_NO_BOOK.to_string(), 0.0, "".to_string(), true)]);
     }
 
     #[test]
@@ -1818,7 +1835,7 @@ mod tests {
         let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new();
         let stale: Vec<String> = vec!["up".into()];
         let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
-        assert_eq!(cls.missed, vec![(100, "btc".to_string(), 5, MR_CHAINLINK_CONTRADICT.to_string())]);
+        assert_eq!(cls.missed, vec![(100, "btc".to_string(), 5, MR_CHAINLINK_CONTRADICT.to_string(), 0.0, "".to_string(), true)]);
     }
 
     #[test]
@@ -1837,6 +1854,6 @@ mod tests {
         let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
         assert_eq!(cls.missed.len(), 1);
         assert_eq!(cls.missed[0].3, MR_CHAINLINK_CONTRADICT);
-        assert_eq!(cls.missed[0], (100, "btc".to_string(), 5, MR_CHAINLINK_CONTRADICT.to_string()));
+        assert_eq!(cls.missed[0], (100, "btc".to_string(), 5, MR_CHAINLINK_CONTRADICT.to_string(), 0.0, "".to_string(), true));
     }
 }

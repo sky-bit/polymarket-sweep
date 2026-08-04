@@ -19,6 +19,10 @@ pub struct WindowState {
     /// (盘口未到0.99 / 基准价未捕获 / 无行情源 / 链上方向不符 / 风控拦截)。
     /// 退役时仍为 None(从未收到盘口)→ 落库默认"无盘口数据(可能断连)"。
     pub miss_reason: Option<String>,
+    /// 窗口内 favorite 最优卖价峰值(未成交分析:离 0.99 多近)。
+    pub peak_ask: f64,
+    /// 窗口 favorite 方向(up/down,book 事件确定;未成交分析用)。
+    pub fav_side: Option<String>,
 }
 
 pub fn symbol_for(underlying: &str) -> String {
@@ -36,5 +40,6 @@ pub fn parse_window(slug: &str) -> Option<WindowState> {
     let start_ts: i64 = start.parse().ok()?;
     let end_ts = start_ts + minutes * 60;
     Some(WindowState { underlying, minutes, start_ts, end_ts, reference_price: None,
-                       bought: false, buy_side: None, max_size: 0.0, miss_reason: None })
+                       bought: false, buy_side: None, max_size: 0.0, miss_reason: None,
+                       peak_ask: 0.0, fav_side: None })
 }
