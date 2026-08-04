@@ -54,6 +54,65 @@ const ORPHAN_RESOLVE_TIMEOUT_S: u64 = 5;
 /// 日志 KILL SWITCH、最后保存一次 risk 快照、退出。
 const STOP_FILE: &str = "STOP";
 
+// --- 未成交窗口的漏单原因(看板 miss 统计) ---
+// 沿买入路径在拦截点把具体原因写入 WindowState.miss_reason;退役时由 classify_stale
+// 落库。`pick_miss_reason` 按"最具体优先"保留:同一窗口可能先后因多种原因不能买入
+// (如先"盘口未到0.99"后"链上方向不符"),只记最能定位根因的那一个,已设的更具体原因
+// 不被后续较笼统原因降级。
+/// 盘口到价但 favorite 未达 price_min 下界(含空盘口:无 best_ask 可买)。
+const MR_BOOK_FLOOR: &str = "盘口未到0.99";
+/// 参考价在开盘后 REF_MAX_LAG_S 内未捕获(启动过晚 / 首包迟到,错过开盘)。
+const MR_REF_NOT_CAPTURED: &str = "基准价未捕获";
+/// pre-end 无 Chainlink 价格(underlying 未被 RTDS 覆盖)。
+const MR_NO_FEED: &str = "无行情源";
+/// pre-end Chainlink 方向与盘口 favorite 相反(双信号不一致)。
+const MR_CHAINLINK_CONTRADICT: &str = "链上方向不符";
+/// RiskState 门拒绝(日回撤硬停 / 亏损冷却)。
+const MR_RISK_BLOCKED: &str = "风控拦截(日停/冷却)";
+/// 退役时从未收到任何盘口事件(可能断连)——默认原因。
+const MR_NO_BOOK: &str = "无盘口数据(可能断连)";
+
+/// 漏单原因的特定性等级(数值越大越具体)。作为 `pick_miss_reason` 的覆盖依据:
+/// 越具体 = 越接近"本可成交"的拦截点 → 对看板越可行动。排序:
+///   风控拦截 > 链上方向不符 > 盘口未到0.99 > 基准价未捕获 > 无行情源 > 无盘口数据(默认)
+fn miss_reason_rank(reason: &str) -> u8 {
+    match reason {
+        MR_RISK_BLOCKED => 6,
+        MR_CHAINLINK_CONTRADICT => 5,
+        MR_BOOK_FLOOR => 4,
+        MR_REF_NOT_CAPTURED => 3,
+        MR_NO_FEED => 2,
+        MR_NO_BOOK => 1,
+        _ => 0, // 未知原因视为最不具体
+    }
+}
+
+/// 纯函数:决定是否用 `new` 覆盖当前漏单原因(优先级见 `miss_reason_rank`)。
+/// 返回 `Some` 表示应更新为 `new`,`None` 表示保留当前(不降级)。
+/// 规则:首次赋值(`current=None`)必设;仅当 `new` 比当前**更具体**(rank 更高)时覆盖,
+/// 同级或更笼统的原因不覆盖 → 保证已记录的原因只升不降。
+fn pick_miss_reason(current: Option<&str>, new: &str) -> Option<String> {
+    match current {
+        None => Some(new.to_string()),
+        Some(c) if miss_reason_rank(new) > miss_reason_rank(c) => Some(new.to_string()),
+        Some(_) => None,
+    }
+}
+
+/// 沿买入路径记录漏单原因:按 `pick_miss_reason` 的优先级更新 `asset_to_ctx` 中该 asset
+/// 窗口的 `miss_reason`(map 内就地改,无需额外写回)。已成交窗口由 buy 分支显式清 None。
+fn set_miss_reason(
+    asset_to_ctx: &mut HashMap<String, (String, WindowState, String)>,
+    asset_id: &str,
+    reason: &str,
+) {
+    if let Some((_, w, _)) = asset_to_ctx.get_mut(asset_id) {
+        if let Some(new) = pick_miss_reason(w.miss_reason.as_deref(), reason) {
+            w.miss_reason = Some(new);
+        }
+    }
+}
+
 fn now_ts() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -259,8 +318,9 @@ struct RollStaleClass {
     /// 不再直接 `cash += refund`,改走 orphans 的按结果入账,失败才用回退值)。
     refund: f64,
     /// 从未买入且已退役(结算窗已过)的窗口,按 (window_start_ts, underlying, minutes) 去重。
-    /// 看板据此统计漏单(missed_windows 表)。
-    missed: Vec<(i64, String, i64)>,
+    /// 第 4 元素是该窗口累计的具体漏单原因(买路径各拦截点写入;从未收到盘口 → 默认
+    /// "无盘口数据(可能断连)")。看板据此统计漏单(missed_windows 表)。
+    missed: Vec<(i64, String, i64, String)>,
 }
 
 /// 对 stale 资产按结算窗分类(纯逻辑,便于单测):
@@ -279,7 +339,7 @@ fn classify_stale(
     let mut retained = Vec::new();
     let mut orphans = Vec::new();
     let mut refund = 0.0;
-    let mut missed: Vec<(i64, String, i64)> = Vec::new();
+    let mut missed: Vec<(i64, String, i64, String)> = Vec::new();
     for a in stale_assets {
         let end_ts = old_ctx.get(a).map(|(_, w, _)| w.end_ts).unwrap_or(0);
         if should_retain(now, end_ts, settle_lag_s) {
@@ -323,12 +383,19 @@ fn classify_stale(
                 to_unsub.push(a.clone());
                 // 未成交窗口记录(看板漏单统计):`w.bought` 为 false 说明该资产从未买入(已结算
                 // 资产 w.bought 仍为 true,不会被误记)。up/down 两 asset 共享同一窗口,按
-                // (start_ts, underlying) 去重,一窗一行。
+                // (start_ts, underlying) 去重,一窗一行;已存在时保留更具体的原因(不降级)。
                 if let Some((_, w, _)) = old_ctx.get(a) {
                     if !w.bought {
                         let key = (w.start_ts, w.underlying.clone(), w.minutes);
-                        if !missed.contains(&key) {
-                            missed.push(key);
+                        // 漏单原因:买路径累计的具体原因;从未收到盘口(未写入任何原因)→ 默认断连。
+                        let reason = w.miss_reason.clone().unwrap_or_else(|| MR_NO_BOOK.to_string());
+                        match missed.iter_mut().find(|(s, u, m, _)| *s == key.0 && *u == key.1 && *m == key.2) {
+                            Some(existing) => {
+                                if let Some(new) = pick_miss_reason(Some(&existing.3), &reason) {
+                                    existing.3 = new;
+                                }
+                            }
+                            None => missed.push((w.start_ts, w.underlying.clone(), w.minutes, reason)),
                         }
                     }
                 }
@@ -438,9 +505,10 @@ async fn settle_orphan(
 }
 
 /// 把未成交窗口写入 missed_windows(看板漏单统计)。`missed` 已按 (start_ts, underlying)
-/// 去重(classify_stale 保证),这里逐条落库;失败仅告警,不阻塞滚动。
-fn record_missed(store: &mut Store, missed: &[(i64, String, i64)], reason: &str, now: i64) {
-    for (start_ts, underlying, minutes) in missed {
+/// 去重(classify_stale 保证)并携带每窗具体原因(第 4 元),这里逐条落库;失败仅告警,
+/// 不阻塞滚动。
+fn record_missed(store: &mut Store, missed: &[(i64, String, i64, String)], now: i64) {
+    for (start_ts, underlying, minutes, reason) in missed {
         if let Err(e) = store.record_missed_window(*start_ts, underlying, *minutes, reason, now) {
             tracing::warn!("record_missed_window failed for {underlying}@{start_ts}: {e}");
         }
@@ -483,8 +551,10 @@ async fn roll_window(
     }
 
     let cls = classify_stale(&stale_assets, old_ctx, bought, now, SETTLE_LAG_S);
-    // 未成交窗口:退役时记录(看板漏单统计)。独立于孤儿入账,失败仅告警不阻塞滚动。
-    record_missed(store, &cls.missed, "no trade this window", now);
+    // 未成交窗口:退役时记录(看板漏单统计),每窗带具体原因(classify_stale 已按窗口去重
+    // 并保留最具体原因;从未收到盘口的窗口默认"无盘口数据(可能断连)")。独立于孤儿入账,
+    // 失败仅告警不阻塞滚动。
+    record_missed(store, &cls.missed, now);
     // P0-01: 孤儿持仓先结算入账(现金安全),再退订 —— 退订是文档化的不稳定 WSS 操作,
     // 若在退订之后结算,`?` 提前返回会让孤儿永远不入账(现金丢失 / OPEN 行泄漏)。
     for op in &cls.orphans {
@@ -564,6 +634,7 @@ fn window_for_recovered(end_ts: i64, side: &str) -> WindowState {
         bought: true,
         buy_side: Some(side.to_string()),
         max_size: 0.0,
+        miss_reason: None,
     }
 }
 
@@ -834,9 +905,11 @@ async fn main() -> Result<()> {
                     }
                 }
 
-                // 空盘口(无 asks)→ 无流动性,不交易(绝不回退到合成价格)。
+                // 空盘口(无 asks)→ 无流动性,不交易(绝不回退到合成价格)。盘口到了但无
+                // 可买档位,等价于 favorite 从未到价 → 记"盘口未到0.99"。
                 let Some(ask) = book.best_ask else {
                     tracing::debug!("{asset_id}: empty book, skipping");
+                    set_miss_reason(&mut asset_to_ctx, &asset_id, MR_BOOK_FLOOR);
                     continue;
                 };
                 let entry_ok = (w.end_ts - now) <= cfg.strategy.entry_window_s
@@ -883,7 +956,14 @@ async fn main() -> Result<()> {
                 //     缺失时用占位符(cl=0.0 / ref=1.0)交给 compute_signal 的 post-end 分支照买。
                 // 这使 DOGE/BNB/HYPE 即使无 Chainlink feed 也能在结算滞后窗交易。
                 let Some((cl_now, ref_price)) = buy_signal_inputs(post_end, ref_price, cl_now) else {
+                    // pre-end 缺双信号入参:无参考价(从未捕获)→ "基准价未捕获"(更具体);
+                    // 有参考价但实时 Chainlink 缺失 / 或 both 无 → "无行情源"(underlying 未覆盖)。
+                    // 两个原因都 set,pick_miss_reason 只保留更具体的那个。
                     tracing::info!("no chainlink feed for {}; skipping pre-end buy", w.underlying);
+                    if ref_price.is_none() {
+                        set_miss_reason(&mut asset_to_ctx, &asset_id, MR_REF_NOT_CAPTURED);
+                    }
+                    set_miss_reason(&mut asset_to_ctx, &asset_id, MR_NO_FEED);
                     continue;
                 };
 
@@ -906,6 +986,13 @@ async fn main() -> Result<()> {
                 match ref_captured_at.get(&asset_id).copied() {
                     Some(rc) => {
                         if !entry_gate(ask, cfg.strategy.price_min, rc, w.start_ts, w.end_ts) {
+                            // 分诊入场门失败:ask 低于 price_min 下界(或 1.0 上界)→ 盘口未到0.99;
+                            // 其余为基准价开盘捕获(REF_MAX_LAG_S)或前置(REF_MIN_LEAD_S)失败 → 基准价未捕获。
+                            if ask < cfg.strategy.price_min || ask >= 1.0 {
+                                set_miss_reason(&mut asset_to_ctx, &asset_id, MR_BOOK_FLOOR);
+                            } else {
+                                set_miss_reason(&mut asset_to_ctx, &asset_id, MR_REF_NOT_CAPTURED);
+                            }
                             continue;
                         }
                     }
@@ -913,7 +1000,10 @@ async fn main() -> Result<()> {
                         tracing::info!("post-end buy without chainlink feed for {} (book-trust)", w.underlying);
                     }
                     None => {
+                        // 防御分支(buy_signal_inputs 已拦 pre-end 无参考价;此处双保险)。
                         tracing::info!("no chainlink feed for {}; skipping pre-end buy", w.underlying);
+                        set_miss_reason(&mut asset_to_ctx, &asset_id, MR_REF_NOT_CAPTURED);
+                        set_miss_reason(&mut asset_to_ctx, &asset_id, MR_NO_FEED);
                         continue;
                     }
                 }
@@ -955,16 +1045,32 @@ async fn main() -> Result<()> {
                                 bought_conditions.insert(cond.clone());
                                 w.bought = true;
                                 w.buy_side = Some(side.clone());
+                                w.miss_reason = None; // 已成交窗口不记漏单原因(清掉中途累计的拦截原因)
                                 asset_to_ctx.insert(asset_id.clone(), (cond.clone(), w.clone(), side.clone()));
                                 tracing::info!(
                                     "sim BUY {asset_id} size={:.0} @ {:.3} side={side} (ref={ref_price:.1}, cl={cl_now:.1}) cash={:.2}",
                                     f.size, f.price, pb.cash(),
                                 );
                             }
-                            GateResult::Reject { reason } => tracing::warn!("reject {cond}: {reason}"),
+                            GateResult::Reject { reason } => {
+                                // 风控门拒绝(日停 / 冷却):盘口与信号都过了,是风控拦下买入 → 最具体原因。
+                                set_miss_reason(&mut asset_to_ctx, &asset_id, MR_RISK_BLOCKED);
+                                tracing::warn!("reject {cond}: {reason}");
+                            }
                         }
                     }
-                    SignalDecision::Skip { reason } => tracing::info!("skip {cond}: {reason}"),
+                    SignalDecision::Skip { reason } => {
+                        // 把 compute_signal 的 Skip 细分原因映射为漏单原因:
+                        //   chainlink contradicts book (pre-end) → 链上方向不符;
+                        //   book not at threshold → 盘口未到0.99;其余(no reference 等)→ 基准价未捕获。
+                        let mr = match reason.as_str() {
+                            "chainlink contradicts book (pre-end)" => MR_CHAINLINK_CONTRADICT,
+                            "book not at threshold" => MR_BOOK_FLOOR,
+                            _ => MR_REF_NOT_CAPTURED,
+                        };
+                        set_miss_reason(&mut asset_to_ctx, &asset_id, mr);
+                        tracing::info!("skip {cond}: {reason}");
+                    }
                 }
             }
             MarketEvent::MarketResolved { assets_ids, winning_asset_id } => {
@@ -1037,6 +1143,7 @@ mod tests {
             bought,
             buy_side: if bought { Some("up".into()) } else { None },
             max_size: 250.0,
+            miss_reason: None,
         }
     }
 
@@ -1509,7 +1616,8 @@ mod tests {
         let stale: Vec<String> = vec!["never".into(), "settled".into()];
         let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
         assert_eq!(cls.to_unsub.len(), 2);
-        assert_eq!(cls.missed, vec![(100, "btc".to_string(), 5)]);
+        // 未写任何原因(无盘口事件)→ 默认"无盘口数据(可能断连)"。
+        assert_eq!(cls.missed, vec![(100, "btc".to_string(), 5, MR_NO_BOOK.to_string())]);
     }
 
     #[test]
@@ -1523,18 +1631,131 @@ mod tests {
         let stale: Vec<String> = vec!["up".into(), "down".into()];
         let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
         assert_eq!(cls.missed.len(), 1);
-        assert_eq!(cls.missed[0], (100, "btc".to_string(), 5));
+        assert_eq!(cls.missed[0], (100, "btc".to_string(), 5, MR_NO_BOOK.to_string()));
     }
 
     #[test]
     fn record_missed_writes_missed_rows() {
-        // record_missed(roll_window 的落库接线)把 classify_stale 产出的 missed 逐条写入。
+        // record_missed(roll_window 的落库接线)把 classify_stale 产出的 missed 逐条写入,
+        // 每窗带具体原因(第 4 元)。
         let mut store = Store::open(":memory:").unwrap();
-        let missed = vec![(1000, "doge".to_string(), 5), (1100, "hype".to_string(), 5)];
-        record_missed(&mut store, &missed, "no trade this window", 1200);
+        let missed = vec![
+            (1000, "doge".to_string(), 5, MR_NO_BOOK.to_string()),
+            (1100, "hype".to_string(), 5, MR_CHAINLINK_CONTRADICT.to_string()),
+        ];
+        record_missed(&mut store, &missed, 1200);
         let rows = store.missed_windows().unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], (1000, "doge".to_string(), 5, "no trade this window".to_string(), 1200));
-        assert_eq!(rows[1], (1100, "hype".to_string(), 5, "no trade this window".to_string(), 1200));
+        assert_eq!(rows[0], (1000, "doge".to_string(), 5, MR_NO_BOOK.to_string(), 1200));
+        assert_eq!(rows[1], (1100, "hype".to_string(), 5, MR_CHAINLINK_CONTRADICT.to_string(), 1200));
+    }
+
+    // --- 漏单原因(pick_miss_reason / set_miss_reason / classify_stale 透传) ---
+
+    #[test]
+    fn pick_miss_reason_first_sets_and_only_more_specific_overrides() {
+        // 首次赋值(None)→ 必设。
+        assert_eq!(pick_miss_reason(None, MR_NO_BOOK), Some(MR_NO_BOOK.to_string()));
+        // 更具体的覆盖(风控拦截 > 盘口未到0.99)。
+        assert_eq!(pick_miss_reason(Some(MR_BOOK_FLOOR), MR_RISK_BLOCKED), Some(MR_RISK_BLOCKED.to_string()));
+        // 较笼统的不降级:已有更具体原因 → 返回 None(调用方保留原值)。
+        assert_eq!(pick_miss_reason(Some(MR_CHAINLINK_CONTRADICT), MR_NO_FEED), None);
+        // 同级不覆盖 → None。
+        assert_eq!(pick_miss_reason(Some(MR_BOOK_FLOOR), MR_BOOK_FLOOR), None);
+    }
+
+    #[test]
+    fn pick_miss_reason_full_precedence_order() {
+        // 特定性排序(高 → 低):风控拦截 > 链上方向不符 > 盘口未到0.99 > 基准价未捕获 >
+        // 无行情源 > 无盘口数据(默认)。索引 i 越小 = 越具体。对任意有序对 (a@i, b@j):
+        // 更具体的一方覆盖另一方;同级不覆盖。
+        let order = [MR_RISK_BLOCKED, MR_CHAINLINK_CONTRADICT, MR_BOOK_FLOOR,
+                     MR_REF_NOT_CAPTURED, MR_NO_FEED, MR_NO_BOOK];
+        for (i, a) in order.iter().enumerate() {
+            for (j, b) in order.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let a_more_specific = i < j;
+                assert_eq!(pick_miss_reason(Some(b), a).is_some(), a_more_specific,
+                           "overriding {b} with {a} should be {a_more_specific}");
+                assert_eq!(pick_miss_reason(Some(a), b).is_some(), !a_more_specific,
+                           "overriding {a} with {b} should be {}", !a_more_specific);
+            }
+        }
+        // 同级不覆盖。
+        assert_eq!(pick_miss_reason(Some(MR_NO_FEED), MR_NO_FEED), None);
+    }
+
+    #[test]
+    fn set_miss_reason_writes_window_reason_and_does_not_downgrade() {
+        // set_miss_reason(买路径接线)把原因写进 map 里的 WindowState;更具体的覆盖,
+        // 较笼统的不降级。
+        let mut ctx: HashMap<String, (String, WindowState, String)> = HashMap::new();
+        ctx.insert("up".into(), ("c1".into(), ws(100, None, false), "up".into()));
+        set_miss_reason(&mut ctx, "up", MR_NO_FEED);
+        assert_eq!(ctx["up"].1.miss_reason.as_deref(), Some(MR_NO_FEED));
+        set_miss_reason(&mut ctx, "up", MR_RISK_BLOCKED); // 更具体 → 覆盖
+        assert_eq!(ctx["up"].1.miss_reason.as_deref(), Some(MR_RISK_BLOCKED));
+        set_miss_reason(&mut ctx, "up", MR_NO_BOOK); // 更笼统 → 保留原值
+        assert_eq!(ctx["up"].1.miss_reason.as_deref(), Some(MR_RISK_BLOCKED));
+        // 不存在的 asset 安全 no-op。
+        set_miss_reason(&mut ctx, "ghost", MR_NO_FEED);
+    }
+
+    #[test]
+    fn classify_stale_bought_window_never_missed() {
+        // 已买入的窗口(w.bought=true,即使已结算无在持 bought 条目)→ 退役不记漏单(有成交)。
+        let old = HashMap::from([
+            ("up".into(), ("c1".to_string(), ws(100, Some(0.5), true), "up".to_string())),
+        ]);
+        let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new();
+        let stale: Vec<String> = vec!["up".into()];
+        let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
+        assert_eq!(cls.to_unsub, vec!["up"]);
+        assert!(cls.missed.is_empty());
+    }
+
+    #[test]
+    fn classify_stale_defaults_miss_reason_when_no_book_seen() {
+        // 窗口从未收到盘口(买路径未写入任何原因)→ 退役默认"无盘口数据(可能断连)"。
+        let old = HashMap::from([
+            ("up".into(), ("c1".to_string(), ws(100, None, false), "up".to_string())),
+        ]);
+        let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new();
+        let stale: Vec<String> = vec!["up".into()];
+        let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
+        assert_eq!(cls.missed, vec![(100, "btc".to_string(), 5, MR_NO_BOOK.to_string())]);
+    }
+
+    #[test]
+    fn classify_stale_carries_specific_miss_reason() {
+        // 买路径写入的具体原因(如"链上方向不符")在退役时原样透传到 missed 记录。
+        let mut w = ws(100, Some(0.5), false);
+        w.miss_reason = Some(MR_CHAINLINK_CONTRADICT.to_string());
+        let old = HashMap::from([("up".into(), ("c1".to_string(), w, "up".to_string()))]);
+        let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new();
+        let stale: Vec<String> = vec!["up".into()];
+        let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
+        assert_eq!(cls.missed, vec![(100, "btc".to_string(), 5, MR_CHAINLINK_CONTRADICT.to_string())]);
+    }
+
+    #[test]
+    fn classify_stale_dedup_keeps_more_specific_reason() {
+        // 同窗口 up/down 两侧都漏单:一窗一行,保留更具体的原因(链上方向不符 > 盘口未到0.99)。
+        let mut up_w = ws(100, Some(0.5), false);
+        up_w.miss_reason = Some(MR_CHAINLINK_CONTRADICT.to_string());
+        let mut down_w = ws(100, Some(0.5), false);
+        down_w.miss_reason = Some(MR_BOOK_FLOOR.to_string());
+        let old = HashMap::from([
+            ("up".into(), ("c1".to_string(), up_w, "up".to_string())),
+            ("down".into(), ("c2".to_string(), down_w, "down".to_string())),
+        ]);
+        let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new();
+        let stale: Vec<String> = vec!["up".into(), "down".into()];
+        let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
+        assert_eq!(cls.missed.len(), 1);
+        assert_eq!(cls.missed[0].3, MR_CHAINLINK_CONTRADICT);
+        assert_eq!(cls.missed[0], (100, "btc".to_string(), 5, MR_CHAINLINK_CONTRADICT.to_string()));
     }
 }

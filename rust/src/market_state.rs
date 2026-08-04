@@ -15,6 +15,10 @@ pub struct WindowState {
     pub bought: bool,
     pub buy_side: Option<String>,
     pub max_size: f64,
+    /// 未成交原因(漏单统计):沿买入路径在拦截点写入具体原因
+    /// (盘口未到0.99 / 基准价未捕获 / 无行情源 / 链上方向不符 / 风控拦截)。
+    /// 退役时仍为 None(从未收到盘口)→ 落库默认"无盘口数据(可能断连)"。
+    pub miss_reason: Option<String>,
 }
 
 pub fn symbol_for(underlying: &str) -> String {
@@ -32,5 +36,5 @@ pub fn parse_window(slug: &str) -> Option<WindowState> {
     let start_ts: i64 = start.parse().ok()?;
     let end_ts = start_ts + minutes * 60;
     Some(WindowState { underlying, minutes, start_ts, end_ts, reference_price: None,
-                       bought: false, buy_side: None, max_size: 0.0 })
+                       bought: false, buy_side: None, max_size: 0.0, miss_reason: None })
 }
