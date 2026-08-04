@@ -3,6 +3,9 @@
 # (get_balance_allowance、_get/_l2_headers、OrderArgs/PartialCreateOrderOptions 等),
 # 无提示的升级会破坏 get_positions / 下单路径。升版前先跑 wire probe 与全量测试。
 py-clob-client-v2==1.1.0
+# Chainlink TWAP 实时订阅(TWAP 翻转预警门):executor/twap.py 依赖
+# AsyncPublicClient + CryptoPricesChainlinkTwapSpec(30s/60s, topic prices.crypto.chainlink.twap)
+polymarket-client==0.3.0
 fastapi>=0.110
 uvicorn>=0.29
 python-dotenv>=1.0
