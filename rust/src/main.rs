@@ -103,8 +103,12 @@ fn resolution_winner(tokens_json: &str, outcomes: &[String]) -> Option<String> {
         .unwrap_or_default();
 
     // 1) 每 token 显式信号:winner 布尔 = true,或标量 outcomePrices > 0.5。
+    //    用 if-let 跳过畸形 token(缺 token_id / 非字符串)—— 单枚畸形不能中止整场搜索
+    //    (另一枚可能携带 winner:true);无有效 id 的 token 无法作为胜者返回。
     for t in &tokens {
-        let tid = t.get("token_id").or_else(|| t.get("tokenId"))?.as_str()?;
+        let Some(tid) = t.get("token_id").or_else(|| t.get("tokenId")).and_then(Value::as_str) else {
+            continue;
+        };
         if t.get("winner").and_then(Value::as_bool) == Some(true) {
             return Some(tid.to_string());
         }
@@ -331,13 +335,56 @@ async fn fetch_resolution_winner(condition_id: &str) -> Option<String> {
     resolution_winner(&body, &["Up".into(), "Down".into()])
 }
 
+/// 孤儿持仓入账的落库 + 内存提交部分(与 CLOB 解析解耦,便于单测)。
+/// **先写库、成功提交后才改动内存**(pb.cash / risk)—— 写库失败(事务整体回滚)时:
+///   - 现金不记(杜绝双记:位置保持 OPEN,重启 `recover_session` 会重新按孤儿结算);
+///   - risk 不就地改动(避免失败后 daily_pnl 被重复累加 / cooldown 被重复武装)。
+/// `equity` = 写库成功后的现金(当前 + credit);`rday/rpnl/rcool` 是
+/// `RiskState::record_result` 的纯计算镜像(不先 mutate 再读回)。
+fn settle_orphan_commit(
+    store: &mut Store,
+    risk: &mut RiskState,
+    pb: &mut PaperBroker,
+    cfg: &Strategy,
+    now: i64,
+    op: &OrphanPosition,
+    status: &str,
+    reason: &str,
+    cash_credit: f64,
+    realized: f64,
+) -> Result<()> {
+    let equity = pb.cash + cash_credit;
+    // record_result 的纯计算镜像:目标快照(day 跨日重置 / daily_pnl 累加 / 亏损冷却)。
+    let day = now / 86400;
+    let day_reset = day != risk.day;
+    let rday = if day_reset { day } else { risk.day };
+    let rpnl = if day_reset { realized } else { risk.daily_pnl + realized };
+    let rcool = if realized < 0.0 { now + cfg.cooldown_after_loss as i64 * 300 } else { risk.cooldown_until };
+    store.transaction(|conn| {
+        Store::record_pnl_conn(conn, now, realized, equity)?;
+        Store::save_risk_conn(conn, rday, rpnl, rcool)?;
+        Store::record_signal_conn(conn, now, &op.condition_id, &op.asset, "SETTLE",
+                                  op.price, 0.0, 0.0, status, reason)?;
+        Store::upsert_position_conn(conn, &op.condition_id, &op.asset, &op.side,
+                                    op.size, op.price, status, op.opened_ts, now)?;
+        Ok(())
+    })?;
+    // 写库已提交 → 现在把内存状态对账(现金 + risk),与持久化快照保持一致。
+    pb.cash = equity;
+    risk.day = rday;
+    risk.daily_pnl = rpnl;
+    risk.cooldown_until = rcool;
+    Ok(())
+}
+
 /// 结算一笔孤儿持仓(P0-01):优先经 CLOB 解析真实结果入账,失败回退退款。
 /// 记账口径与正常 settle 分支完全一致:
 ///   赢 → `cash += size`(赎回 $1/股,净利 size*(1-price));
 ///   输 → `cash += 0`(全损 -size*price);
 ///   回退(解析不可用)→ `cash += size*price`(退回成本,PnL=0)。
 /// 三条路径都写 sim_pnl + SETTLE 信号 + upsert position,把 OPEN 行关掉,避免重启
-/// 恢复时把已处理的孤儿当 OPEN 重新结算(双记)。
+/// 恢复时把已处理的孤儿当 OPEN 重新结算(双记)。写库失败 → 现金不记、位置保持 OPEN,
+/// 重启重试(见 settle_orphan_commit)。
 async fn settle_orphan(
     store: &mut Store,
     risk: &mut RiskState,
@@ -362,21 +409,11 @@ async fn settle_orphan(
             ("REFUND", "orphan-refund", op.size * op.price, 0.0)
         }
     };
-    pb.cash += cash_credit;
-    let equity = pb.cash;
-    risk.record_result(now, realized, cfg);
-    let (rday, rpnl, rcool) = (risk.day, risk.daily_pnl, risk.cooldown_until);
-    let write_res = store.transaction(|conn| {
-        Store::record_pnl_conn(conn, now, realized, equity)?;
-        Store::save_risk_conn(conn, rday, rpnl, rcool)?;
-        Store::record_signal_conn(conn, now, &op.condition_id, &op.asset, "SETTLE",
-                                  op.price, 0.0, 0.0, status, reason)?;
-        Store::upsert_position_conn(conn, &op.condition_id, &op.asset, &op.side,
-                                    op.size, op.price, status, op.opened_ts, now)?;
-        Ok(())
-    });
-    if let Err(e) = write_res {
-        tracing::warn!("orphan settle writes failed (rolled back): {e}");
+    if let Err(e) = settle_orphan_commit(store, risk, pb, cfg, now, op, status, reason, cash_credit, realized) {
+        tracing::error!(
+            "orphan {} settle writes failed (rolled back); cash NOT credited, position left OPEN, restart will re-attempt: {e}",
+            op.asset,
+        );
     }
 }
 
@@ -409,21 +446,27 @@ async fn roll_window(
 
     if !new_assets.is_empty() {
         tracing::info!("roll bucket {new_bucket}: subscribing {} new assets", new_assets.len());
-        feed.add_subscription(&new_assets).await?;
+        // 订阅失败不中止滚动:未订阅的新资产只是暂时收不到盘口,下一轮滚动会再试。
+        if let Err(e) = feed.add_subscription(&new_assets).await {
+            tracing::warn!("roll bucket {new_bucket}: failed to subscribe new assets ({e}); continuing without them");
+        }
     }
 
     let cls = classify_stale(&stale_assets, old_ctx, bought, now, SETTLE_LAG_S);
+    // P0-01: 孤儿持仓先结算入账(现金安全),再退订 —— 退订是文档化的不稳定 WSS 操作,
+    // 若在退订之后结算,`?` 提前返回会让孤儿永远不入账(现金丢失 / OPEN 行泄漏)。
+    for op in &cls.orphans {
+        settle_orphan(store, risk, pb, &cfg.strategy, now, op).await;
+    }
     if !cls.to_unsub.is_empty() {
         tracing::info!("roll bucket {new_bucket}: unsubscribing {} stale assets", cls.to_unsub.len());
-        feed.remove_subscription(&cls.to_unsub).await?;
+        // 退订失败仅记录告警并继续:资产已移出 merged ctx,残留订阅在后续滚动/重连中收敛。
+        if let Err(e) = feed.remove_subscription(&cls.to_unsub).await {
+            tracing::warn!("roll bucket {new_bucket}: failed to unsubscribe stale assets ({e}); continuing");
+        }
         for a in &cls.to_unsub {
             ref_captured_at.remove(a);
         }
-    }
-    // P0-01: 孤儿持仓不再盲目退款 —— 逐笔经 CLOB 解析真实结果入账(赢 +size / 输 +0),
-    // 解析不可用才回退退款。每笔写 sim_pnl + 关掉 OPEN 行,与正常 settle 同口径。
-    for op in &cls.orphans {
-        settle_orphan(store, risk, pb, &cfg.strategy, now, op).await;
     }
     // 保留的未结算持仓继续留在 ctx(roll_assets 已把它们从 merged 剔除),持续收 market_resolved。
     for a in &cls.retained {
@@ -492,11 +535,25 @@ fn window_for_recovered(end_ts: i64, side: &str) -> WindowState {
     }
 }
 
+/// P0-04: 从 DB 恢复 risk 快照(单行 risk_state)。**无条件**调用 —— 即使无 OPEN 持仓
+/// 也要读回 kill-switch 停机前最后保存的 daily_pnl / cooldown_until,否则两者重启后
+/// 重置为 0,daily_stop 静默重新武装。无快照记录(全新会话)→ Ok(()) 不动;DB 错误 →
+/// Err → 调用方 fail-closed(与有持仓路径一致)。
+fn restore_risk_snapshot(store: &Store, risk: &mut RiskState) -> Result<()> {
+    if let Some((day, daily_pnl, cooldown_until)) = store.load_risk()? {
+        risk.day = day;
+        risk.daily_pnl = daily_pnl;
+        risk.cooldown_until = cooldown_until;
+        tracing::info!("recover: restored risk day={day} daily_pnl={daily_pnl:.2} cooldown_until={cooldown_until}");
+    }
+    Ok(())
+}
+
 /// P0-03: 重启恢复会话状态 —— 从 DB 加载 OPEN 持仓 + risk 快照。
 ///   - 仍在结算窗内(`end_ts + SETTLE_LAG_S`):重建 bought / bought_conditions / ctx,
 ///     并补订阅这些 asset 以接收 market_resolved;
 ///   - 已过结算窗:按孤儿处理(解析真实结果 / 退款),关闭 OPEN 行;
-///   - risk 快照存在则恢复 RiskState(day 跨日由 check() 自行重置)。
+///   - risk 快照**无条件**恢复(P0-04,即使无 OPEN 持仓;day 跨日由 check() 自行重置)。
 /// 任一步骤失败 → Err,调用方 fail-closed(禁止新买入,等人工处理)。
 /// `window_end_ts` 由 store::load_open_positions 从最近 BUY fill 推导(文档见 store.rs)。
 async fn recover_session(
@@ -510,18 +567,12 @@ async fn recover_session(
     bought_conditions: &mut HashSet<String>,
     now: i64,
 ) -> Result<()> {
+    // P0-04: risk 快照先于 OPEN 持仓早退无条件恢复(见 restore_risk_snapshot 文档)。
+    restore_risk_snapshot(store, risk)?;
     let open_positions = store.load_open_positions()?;
     if open_positions.is_empty() {
         tracing::info!("recover: no OPEN positions to recover");
         return Ok(());
-    }
-    // 有 OPEN 持仓才需要 risk 快照保持一致;读失败 → Err → fail-closed。
-    let risk_row = store.load_risk()?;
-    if let Some((day, daily_pnl, cooldown_until)) = risk_row {
-        risk.day = day;
-        risk.daily_pnl = daily_pnl;
-        risk.cooldown_until = cooldown_until;
-        tracing::info!("recover: restored risk day={day} daily_pnl={daily_pnl:.2} cooldown_until={cooldown_until}");
     }
 
     let mut to_subscribe: Vec<String> = Vec::new();
@@ -685,7 +736,8 @@ async fn main() -> Result<()> {
                     if let Err(e) = store.save_risk(risk.day, risk.daily_pnl, risk.cooldown_until) {
                         tracing::warn!("final risk save failed: {e}");
                     }
-                    println!("KILL SWITCH: {STOP_FILE} file detected; sweep-core exiting gracefully");
+                    // eprintln:stderr 无缓冲,exit(0) 前消息必达(piped stdout 不丢)。
+                    eprintln!("KILL SWITCH: {STOP_FILE} file detected; sweep-core exiting gracefully");
                     std::process::exit(0);
                 }
                 continue;
@@ -696,7 +748,7 @@ async fn main() -> Result<()> {
                 if let Err(e) = store.save_risk(risk.day, risk.daily_pnl, risk.cooldown_until) {
                     tracing::warn!("final risk save failed: {e}");
                 }
-                println!("SIGINT received; sweep-core exiting gracefully");
+                eprintln!("SIGINT received; sweep-core exiting gracefully");
                 std::process::exit(0);
             }
         };
@@ -1294,5 +1346,92 @@ mod tests {
         assert!(stop_requested(&p));
         std::fs::remove_file(&p).unwrap();
         assert!(!stop_requested(&p));
+    }
+
+    // --- Phase 0 fix round 1 ---
+
+    fn test_strategy() -> Strategy {
+        Strategy { price_min: 0.99, entry_window_s: 10, max_size_per_window: 100.0,
+                   daily_stop: 200.0, cooldown_after_loss: 1, only_5m: true }
+    }
+
+    fn test_orphan() -> OrphanPosition {
+        OrphanPosition { asset: "tokA".into(), condition_id: "condA".into(), side: "up".into(),
+                         size: 100.0, price: 0.90, opened_ts: 400, end_ts: 700 }
+    }
+
+    // P0-04 (Minor 2): 无 OPEN 持仓时也要恢复 risk 快照。recover_session 现无条件调用
+    // restore_risk_snapshot(先于 OPEN 持仓早退)—— 否则 kill-switch 的 save_risk 不被读回,
+    // daily_pnl / cooldown 重置为 0,daily_stop 静默重新武装。
+    #[test]
+    fn recover_restores_risk_snapshot_even_without_open_positions() {
+        let store = Store::open(":memory:").unwrap();
+        store.save_risk(12345, -50.0, 1300).unwrap();
+        let mut risk = RiskState::new();
+        restore_risk_snapshot(&store, &mut risk).unwrap();
+        assert_eq!(risk.day, 12345);
+        assert_eq!(risk.daily_pnl, -50.0);
+        assert_eq!(risk.cooldown_until, 1300);
+        // 快照缺失(全新会话)→ Ok(()) 且不动 risk。
+        let store2 = Store::open(":memory:").unwrap();
+        let mut risk2 = RiskState::new();
+        restore_risk_snapshot(&store2, &mut risk2).unwrap();
+        assert_eq!(risk2.day, 0);
+        assert_eq!(risk2.daily_pnl, 0.0);
+        assert_eq!(risk2.cooldown_until, 0);
+    }
+
+    // Minor 3: 写库成功后才提交现金/risk 内存状态;位置被关掉(OPEN 行消失),
+    // 重启恢复不会把已结算孤儿当 OPEN 重复结算。
+    #[test]
+    fn settle_orphan_commit_credits_cash_and_closes_position_on_success() {
+        let mut store = Store::open(":memory:").unwrap();
+        store.create_python_tables().unwrap();
+        let mut risk = RiskState::new();
+        let mut pb = PaperBroker { cash: 10000.0 };
+        let op = test_orphan();
+        // WON:现金 credit = size(赎回价值),realized = size*(1-price) = 10。
+        let res = settle_orphan_commit(&mut store, &mut risk, &mut pb, &test_strategy(), 800,
+                                       &op, "WON", "orphan-recovered", 100.0, 10.0);
+        assert!(res.is_ok());
+        assert!((pb.cash - 10100.0).abs() < 1e-9, "cash credited after successful write");
+        assert!((risk.daily_pnl - 10.0).abs() < 1e-9, "risk daily_pnl applied after write");
+        // 位置已关掉(无 OPEN 行)→ 重启恢复不重复入账(无双记)。
+        assert!(store.load_open_positions().unwrap().is_empty());
+    }
+
+    // Minor 3: 写库失败(缺失表 → 事务首写报错整体回滚)→ 现金不记、risk 不动,
+    // 位置保持 OPEN,重启会重新按孤儿结算(重试一次,绝不双记)。
+    #[test]
+    fn settle_orphan_commit_failure_leaves_cash_and_risk_uncredited() {
+        // Store::open 只自动创建 risk_state;sim_pnl 等四表缺失 → 事务内首写失败回滚。
+        let mut store = Store::open(":memory:").unwrap();
+        let mut risk = RiskState::new();
+        let mut pb = PaperBroker { cash: 10000.0 };
+        let op = test_orphan();
+        let res = settle_orphan_commit(&mut store, &mut risk, &mut pb, &test_strategy(), 800,
+                                       &op, "WON", "orphan-recovered", 100.0, 10.0);
+        assert!(res.is_err(), "missing tables must fail the tx and roll back");
+        assert_eq!(pb.cash, 10000.0, "cash must NOT be credited on failed write");
+        assert_eq!(risk.daily_pnl, 0.0, "risk must not be mutated on failed write");
+        assert_eq!(risk.cooldown_until, 0);
+    }
+
+    // Minor 4: 第一枚 token 缺 token_id(畸形)→ 不得整场中止;继续扫描直到拿到
+    // 携带 winner:true 的 token。全畸形 / 无胜者 → None(不 panic)。
+    #[test]
+    fn resolution_winner_skips_malformed_token_without_aborting() {
+        let json = r#"{"tokens":[
+            {"outcome":"Up","winner":false},
+            {"token_id":"B","outcome":"Down","winner":true},
+            {"token_id":"C"}
+        ]}"#;
+        assert_eq!(resolution_winner(json, &["Up".into(), "Down".into()]), Some("B".into()));
+        // 畸形 token 无 winner 标记 + 另一枚无 token_id 可返回 → None。
+        let json2 = r#"{"tokens":[
+            {"outcome":"Up","winner":false},
+            {"token_id":"B","winner":false}
+        ]}"#;
+        assert_eq!(resolution_winner(json2, &["Up".into(), "Down".into()]), None);
     }
 }

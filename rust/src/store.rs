@@ -153,6 +153,33 @@ impl Store {
         result
     }
 
+    /// 测试辅助:幂等创建 Python 侧拥有的四张表(sim_pnl / signals / sim_positions /
+    /// sim_fills),供 main.rs 中依赖事务落库的测试(settle_orphan_commit)使用。
+    /// 仅 #[cfg(test)] 编译;生产路径表已由 Python 侧在真实 sweep.db 建好。
+    #[cfg(test)]
+    pub fn create_python_tables(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sim_pnl (
+               ts INTEGER PRIMARY KEY, realized REAL, equity REAL
+             );
+             CREATE TABLE IF NOT EXISTS signals (
+               ts INTEGER, condition_id TEXT, asset TEXT, side TEXT,
+               book_price REAL, chainlink_price REAL, reference_price REAL,
+               decision TEXT, reason TEXT
+             );
+             CREATE TABLE IF NOT EXISTS sim_positions (
+               condition_id TEXT PRIMARY KEY, asset TEXT, side TEXT, size REAL,
+               avg_price REAL, status TEXT, opened_ts INTEGER, resolved_ts INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS sim_fills (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+               condition_id TEXT, asset TEXT, side TEXT, size REAL, price REAL,
+               outcome TEXT, window_end_ts INTEGER
+             );",
+        )?;
+        Ok(())
+    }
+
     /// 最近一次持久化的 equity(看板 equity 曲线的末点)。无记录时返回 None,
     /// 用于 PaperBroker 进程重启时以此续作起始现金(避免每次重置回 $10,000)。
     pub fn last_equity(&self) -> Result<Option<f64>> {
