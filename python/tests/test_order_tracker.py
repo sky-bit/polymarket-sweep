@@ -91,3 +91,18 @@ def test_submit_concurrent_same_condition_single_active(tracker):
     actives = tracker.all_open()
     assert len(actives) == 1
     assert actives[0].condition_id == "c_conc"
+
+
+def test_any_for_condition_returns_any_status(tracker):
+    rec = tracker.submit("c1", "t1", 100.0, 0.99, "FOK", 1700000000)
+    tracker.update(rec.order_id, status="FILLED", filled_size=100.0, avg_price=0.99)
+    assert tracker.open_for_condition("c1") is None       # 老语义:终态不算 active
+    assert tracker.any_for_condition("c1").order_id == rec.order_id  # 新语义:任意状态都拦
+
+def test_exchange_order_id_default_and_update(tracker):
+    rec = tracker.submit("c1", "t1", 100.0, 0.99, "FOK", 1700000000)
+    assert rec.exchange_order_id == ""
+    rec = tracker.update(rec.order_id, exchange_order_id="mock-t1", status="FILLED",
+                         filled_size=100.0, avg_price=0.99)
+    assert rec.exchange_order_id == "mock-t1"
+    assert tracker.get(rec.order_id).exchange_order_id == "mock-t1"

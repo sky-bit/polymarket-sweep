@@ -31,6 +31,7 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
 
     @app.post("/order", status_code=201)
     def order(body: dict):
+        # 1️⃣ 数值边界(422;NaN/Inf/非数字)
         try:
             size = to_decimal(body.get("size"), "size")
             price = to_decimal(body.get("price"), "price")
@@ -39,13 +40,17 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
         condition_id = body.get("condition_id")
         token_id = body.get("token_id")
         tif = body.get("tif", "FOK")
-        entry_ts = int(body.get("entry_ts", 0))
         if not condition_id or not token_id:
             _reject("condition_id/token_id required", 422)
-        # ① 幂等
-        if tracker.open_for_condition(condition_id) is not None:
-            _reject(f"condition {condition_id} already has an active order", 409)
-        # ② 盘口复核(fail-closed:价格/深度不符即拒,信任实时盘口而非 Rust 的 snapshot)
+        try:  # 2️⃣ entry_ts 非数字(null/字母)→ 422,绝不在下单前炸 500
+            entry_ts = int(body.get("entry_ts", 0))
+        except (TypeError, ValueError):
+            _reject("entry_ts must be an integer", 422)
+        # 3️⃣ 预留预检:同 condition 任意状态已存在 → 409。先于任何真实下单,
+        #    串行重放(FILLED 后重发)与并发重复(不同 entry_ts)都在这被拦下。
+        if tracker.any_for_condition(condition_id) is not None:
+            _reject(f"condition {condition_id} already has an order", 409)
+        # 4️⃣ 盘口复核(fail-closed:价格/深度不符即拒,信任实时盘口而非 Rust 的 snapshot)
         try:
             tick, asks = executor.get_order_book(token_id)
         except Exception as e:
@@ -56,23 +61,28 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
             _reject(f"best ask {best_ask} > price {price} (book moved)", 400)
         if depth < float(size):
             _reject(f"book depth {depth} < size {size}", 400)
-        # ③ 下单
-        try:
-            filled = executor.place_buy(token_id, float(size), float(price), tif=tif)
-        except OrderRejected as e:
-            _reject(str(e), 400)
-        except Exception as e:
-            _reject(f"order failed: {e}", 502)
-        # ④ 状态落库(fail-closed:submit 的 DB 级幂等冲突 → 409,不吞不炸)
+        # 5️⃣ SUBMITTED 预留行(自身锁 + partial unique index 是并发兜底;冲突 → 409 在下单前)
         try:
             rec = tracker.submit(condition_id, token_id, float(size), float(price), tif, entry_ts)
         except DuplicateOrder as e:
             _reject(str(e), 409)
+        # 6️⃣ 真实下单:任何异常先把预留行标记 FAILED(fail-closed:状态未知,绝不复买)
+        try:
+            filled = executor.place_buy(token_id, float(size), float(price), tif=tif)
+        except OrderRejected as e:
+            tracker.update(rec.order_id, status="FAILED")
+            _reject(str(e), 400)
+        except Exception as e:
+            tracker.update(rec.order_id, status="FAILED")
+            _reject(f"order failed: {e}", 502)
+        # 7️⃣ 状态落库:exchange_order_id = 真实 CLOB 单号(供 cancel 对账使用)
         if filled["status"] == "FILLED" and filled["filled_size"] > 0:
-            rec = tracker.update(rec.order_id, status="FILLED", filled_size=filled["filled_size"],
+            rec = tracker.update(rec.order_id, exchange_order_id=filled["order_id"],
+                                 status="FILLED", filled_size=filled["filled_size"],
                                  avg_price=filled["avg_price"])
         else:
-            rec = tracker.update(rec.order_id, status="FAILED")
+            rec = tracker.update(rec.order_id, exchange_order_id=filled["order_id"],
+                                 status="FAILED")
         return {"order_id": rec.order_id, "status": rec.status,
                 "filled_size": rec.filled_size, "avg_price": rec.avg_price}
 
@@ -88,7 +98,15 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
         rec = tracker.get(order_id)
         if rec is None:
             raise HTTPException(status_code=404, detail={"error": "not found"})
-        executor.cancel(order_id)
+        # 终态不可取消:干净 409,绝不把 _TRANSITIONS 的 ValueError 漏成 500
+        if rec.status in ("FILLED", "REDEEMED", "CANCELLED", "FAILED", "REFUNDED"):
+            raise HTTPException(status_code=409, detail={"error": f"order {order_id} is {rec.status}; cannot cancel"})
+        # order_id 是合成 id;真实 CLOB 单号在 exchange_order_id。老行无该列时回退合成 id。
+        exchange_id = rec.exchange_order_id or order_id
+        try:
+            executor.cancel(exchange_id)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail={"error": f"cancel failed: {e}"})
         return tracker.update(order_id, status="CANCELLED").__dict__
 
     @app.get("/open_orders")
