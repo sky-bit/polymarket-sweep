@@ -18,35 +18,64 @@
   --teal:#5FD4C8;
   --win:#3DDC84;
   --loss:#FF5D6C;
-  --mono:"SF Mono","Cascadia Code","JetBrains Mono",Consolas,"Courier New",monospace;
-  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  --amberGlow:rgba(232,184,75,.55);
+  --tealGlow:rgba(95,212,200,.45);
+  --lossGlow:rgba(255,93,108,.45);
+  --winGlow:rgba(61,220,132,.35);
+  --mono:"SF Mono","Cascadia Code",Consolas,"Courier New",monospace;
+  --sans:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
 }
 *{box-sizing:border-box}
 html{color-scheme:dark}
 body{
   margin:0;
   background:var(--bg);
-  background-image:radial-gradient(1100px 480px at 50% -12%, #141C2B 0%, var(--bg) 62%);
-  background-attachment:fixed;
   color:var(--ink);
   font-family:var(--sans);
   font-size:14px;
   line-height:1.5;
   padding:18px 20px 28px;
+  overflow-x:hidden;
 }
+::selection{background:rgba(232,184,75,.25)}
 :focus-visible{outline:2px solid var(--amber); outline-offset:2px; border-radius:3px}
 .num{font-family:var(--mono); font-variant-numeric:tabular-nums; letter-spacing:.02em}
+
+/* ---------- ambient background ---------- */
+.bg{position:fixed; inset:0; z-index:-1; overflow:hidden; pointer-events:none}
+.bg-grid{
+  position:absolute; inset:-60px;
+  background-image:
+    linear-gradient(rgba(35,44,60,.22) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(35,44,60,.22) 1px, transparent 1px);
+  background-size:44px 44px;
+  animation:gridScroll 24s linear infinite;
+  mask-image:radial-gradient(1200px 760px at 50% -5%, #000 35%, transparent 82%);
+  -webkit-mask-image:radial-gradient(1200px 760px at 50% -5%, #000 35%, transparent 82%);
+}
+@keyframes gridScroll{from{transform:translateY(0)}to{transform:translateY(44px)}}
+.bg-glow{position:absolute; border-radius:50%; filter:blur(90px); opacity:.5; animation:glowFloat 15s ease-in-out infinite alternate}
+.glow-a{width:520px; height:520px; top:-160px; left:-120px; background:radial-gradient(circle, rgba(95,212,200,.16), transparent 65%)}
+.glow-b{width:640px; height:640px; bottom:-220px; right:-160px; background:radial-gradient(circle, rgba(232,184,75,.13), transparent 65%); animation-delay:4s}
+@keyframes glowFloat{from{transform:translate(0,0) scale(1)}to{transform:translate(30px,22px) scale(1.08)}}
+.scanline{
+  position:absolute; left:0; right:0; height:150px;
+  background:linear-gradient(to bottom, transparent, rgba(231,234,242,.035), transparent);
+  animation:scanMove 9s linear infinite;
+}
+@keyframes scanMove{from{transform:translateY(-170px)}to{transform:translateY(100vh)}}
 
 /* ---------- top bar ---------- */
 .topbar{
   display:flex; align-items:center; justify-content:space-between;
   gap:14px; flex-wrap:wrap;
-  padding-bottom:14px; margin-bottom:16px;
+  padding-bottom:14px; margin-bottom:14px;
   border-bottom:1px solid var(--line);
 }
-.brand{display:flex; align-items:baseline; gap:10px}
-.brand-cn{font-size:19px; font-weight:600; letter-spacing:.1em}
-.sweep-dot{color:var(--amber); font-weight:700}
+.brand{display:flex; align-items:baseline; gap:10px; flex-wrap:wrap}
+.brand-kicker{font-size:9.5px; letter-spacing:.32em; color:var(--muted); opacity:.8}
+.brand-cn{font-size:20px; font-weight:700; letter-spacing:.1em}
+.sweep-dot{color:var(--amber); font-weight:800; text-shadow:0 0 10px var(--amberGlow)}
 .brand-en{font-size:11px; font-weight:600; letter-spacing:.34em; color:var(--muted); text-transform:uppercase}
 .topbar-right{display:flex; align-items:center; gap:10px; flex-wrap:wrap}
 .chip{
@@ -56,62 +85,103 @@ body{
   padding:6px 12px; border-radius:999px; white-space:nowrap;
 }
 .chip.live{color:var(--teal); border-color:rgba(95,212,200,.38)}
-.pulse{width:7px; height:7px; border-radius:50%; background:var(--teal); display:inline-block; animation:pulse 2.4s ease-in-out infinite}
+.chip.cd{color:var(--ink)}
+.cd-label{color:var(--muted); letter-spacing:.08em}
+.cd-val{color:var(--muted); min-width:44px; text-align:right}
+.cd-val.warn{color:var(--amber); text-shadow:0 0 8px var(--amberGlow)}
+.cd-val.go{color:var(--amber); font-weight:800; text-shadow:0 0 10px var(--amberGlow); animation:blink .8s steps(2,start) infinite}
+@keyframes blink{50%{opacity:.35}}
+.pulse{width:7px; height:7px; border-radius:50%; background:var(--teal); display:inline-block; box-shadow:0 0 8px var(--tealGlow); animation:pulse 2.4s ease-in-out infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
 
-/* ---------- KPI strip ---------- */
-.kpis{
-  display:flex; margin-bottom:16px;
-  border:1px solid var(--line); background:var(--panel); border-radius:8px;
-}
-.kpi-group{flex:1; padding:14px 16px; min-width:0}
-.kpi-group + .kpi-group{border-left:1px solid var(--line)}
-.group-label{
-  display:flex; align-items:baseline; gap:8px;
-  font-size:11px; font-weight:600; letter-spacing:.16em; color:var(--muted); text-transform:uppercase;
+/* ---------- live window / ticker strip ---------- */
+.strip{
+  display:flex; align-items:center; gap:14px; flex-wrap:wrap;
   margin-bottom:12px;
+  border:1px solid var(--line); border-radius:8px;
+  background:linear-gradient(180deg, rgba(27,35,48,.6), rgba(20,25,34,.55));
+  padding:10px 14px;
 }
-.group-label .sub{font-size:10px; letter-spacing:.08em; text-transform:none; opacity:.65}
-.kpi-row{display:grid; grid-template-columns:repeat(auto-fit,minmax(108px,1fr)); gap:10px}
-.kpi{display:flex; flex-direction:column; gap:3px; min-width:0}
-.kpi-label{font-size:11px; color:var(--muted); letter-spacing:.06em; white-space:nowrap}
-.kpi-val{font-family:var(--mono); font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; line-height:1.15; white-space:nowrap}
-.kpi-val.pos{color:var(--win)}
-.kpi-val.neg{color:var(--loss)}
-.kpi-val.amber{color:var(--amber)}
-.kpi-val.dim{color:var(--muted)}
+.strip-title{font-size:10px; font-weight:800; letter-spacing:.28em; color:var(--amber); text-shadow:0 0 8px var(--amberGlow); white-space:nowrap}
+.strip-cells{display:flex; flex:1; min-width:0; flex-wrap:nowrap}
+.scell{flex:1; display:flex; flex-direction:column; gap:2px; min-width:0; padding:0 12px}
+.scell + .scell{border-left:1px solid var(--line)}
+.sc-label{font-size:9.5px; letter-spacing:.18em; color:var(--muted); text-transform:uppercase; white-space:nowrap}
+.sc-val{font-size:16px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.sc-val.sweep{color:var(--amber); text-shadow:0 0 8px var(--amberGlow); animation:pulse 1.1s ease-in-out infinite}
+.sc-val.win{color:var(--win)}
+.sc-val.loss{color:var(--loss)}
+.flash-up{animation:flashUp .9s ease-out}
+.flash-down{animation:flashDown .9s ease-out}
+@keyframes flashUp{0%{filter:brightness(2.2); text-shadow:0 0 14px var(--winGlow)}100%{filter:none}}
+@keyframes flashDown{0%{filter:brightness(1.8); text-shadow:0 0 14px var(--lossGlow)}100%{filter:none}}
 
-/* ---------- main grid ---------- */
+/* ---------- sweep radar (signature) ---------- */
+.radar{
+  margin-bottom:14px;
+  border:1px solid var(--line); border-radius:8px;
+  background:linear-gradient(180deg, rgba(20,25,34,.92), rgba(27,35,48,.55));
+  padding:12px 16px 14px;
+  position:relative; overflow:hidden;
+}
+.radar::before{
+  content:''; position:absolute; inset:0; pointer-events:none;
+  background:repeating-linear-gradient(90deg, rgba(232,184,75,.05) 0 1px, transparent 1px 74px);
+}
+.radar-head{display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; margin-bottom:10px; position:relative}
+.radar-title{font-size:11px; font-weight:800; letter-spacing:.3em; color:var(--amber); text-shadow:0 0 12px var(--amberGlow)}
+.radar-sub{font-size:10px; letter-spacing:.1em; color:var(--muted)}
+.radar-live{margin-left:auto; font-size:12px; color:var(--muted)}
+.radar-live.win{color:var(--win)}
+.radar-live.loss{color:var(--loss)}
+.radar-track{
+  position:relative; height:22px;
+  border:1px solid var(--line); border-radius:4px;
+  background:linear-gradient(90deg, rgba(95,212,200,.06), rgba(232,184,75,.10) 55%, rgba(232,184,75,.20));
+}
+.radar-ticks{
+  position:absolute; inset:0; z-index:2;
+  display:flex; justify-content:space-between; align-items:center; padding:0 8px;
+  font-size:9px; color:var(--muted); letter-spacing:.06em;
+}
+.radar-beam{
+  position:absolute; top:-4px; bottom:-4px; left:-12%; width:96px; z-index:1; border-radius:3px;
+  background:linear-gradient(90deg, transparent, rgba(232,184,75,.9), rgba(232,184,75,.05));
+  box-shadow:0 0 18px var(--amberGlow);
+  animation:radarSweep 4.6s linear infinite;
+}
+.radar-beam.hit{animation:none; left:94%; background:linear-gradient(90deg, transparent, rgba(232,184,75,1)); box-shadow:0 0 26px rgba(232,184,75,.9)}
+.radar-beam.miss{animation:none; left:18%; background:linear-gradient(90deg, transparent, rgba(255,93,108,.95)); box-shadow:0 0 22px var(--lossGlow)}
+@keyframes radarSweep{from{left:-12%}to{left:100%}}
+
+/* ---------- bot area grid ---------- */
 .grid{
-  display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1fr);
-  gap:16px; margin-bottom:16px; align-items:stretch;
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:16px; margin-bottom:18px; align-items:stretch;
 }
 .panel{
   border:1px solid var(--line); background:var(--panel); border-radius:8px;
   min-width:0; display:flex; flex-direction:column;
+  transition:border-color .25s ease, box-shadow .25s ease;
 }
+.panel:hover{border-color:#2E3A50; box-shadow:0 0 0 1px rgba(46,58,80,.4)}
 .panel-head{
   display:flex; align-items:baseline; justify-content:space-between; gap:8px;
   padding:12px 16px; border-bottom:1px solid var(--line);
 }
-.panel-head h2{margin:0; font-size:12px; font-weight:600; letter-spacing:.14em; color:var(--ink); text-transform:uppercase}
+.panel-head h2{margin:0; font-size:12px; font-weight:700; letter-spacing:.14em; text-transform:uppercase}
 .panel-sub{font-size:10.5px; color:var(--muted); letter-spacing:.04em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
-.chart{height:224px; min-height:190px; flex:none}
-.col-c{display:flex; flex-direction:column; gap:16px; min-width:0}
-.col-c .panel{flex:1}
-
-/* target-user compact stats */
+.chart{height:228px; min-height:190px; flex:none}
 .stats-block{display:flex; border-top:1px solid var(--line); margin-top:auto}
-.stat{flex:1; padding:11px 14px; min-width:0}
+.stat{flex:1; padding:10px 14px; min-width:0}
 .stat + .stat{border-left:1px solid var(--line)}
-.stat-label{display:block; font-size:10.5px; color:var(--muted); letter-spacing:.06em; margin-bottom:4px}
-.stat-val{font-family:var(--mono); font-size:15px; font-weight:600; font-variant-numeric:tabular-nums; white-space:nowrap}
-.stat-val.amber{color:var(--amber)}
+.stat-label{display:block; font-size:10.5px; color:var(--muted); letter-spacing:.06em; margin-bottom:3px}
+.stat-val{font-family:var(--mono); font-size:14px; font-weight:600; font-variant-numeric:tabular-nums; white-space:nowrap}
 
 /* sweep ledger */
 .ledger-body{
   font-family:var(--mono); font-size:12px;
-  padding:6px 16px 10px; overflow:auto; max-height:206px; min-height:120px;
+  padding:6px 16px 10px; overflow:auto; max-height:236px; min-height:120px;
 }
 .ledger-row{
   display:flex; align-items:center; gap:14px;
@@ -122,7 +192,7 @@ body{
 .l-win{color:var(--win); font-weight:700}
 .l-loss{color:var(--loss); font-weight:700}
 .l-label{color:var(--ink)}
-.l-edge{color:var(--amber); font-weight:600}
+.l-edge{color:var(--amber); font-weight:600; text-shadow:0 0 6px var(--amberGlow)}
 .l-amt{font-weight:700}
 .l-amt.win{color:var(--win)}
 .l-amt.loss{color:var(--loss)}
@@ -132,10 +202,89 @@ body{
 }
 .tag{
   font-family:var(--mono); font-size:10px; letter-spacing:.1em;
-  padding:2px 8px; border-radius:3px; border:1px solid;
+  padding:2px 8px; border-radius:3px; border:1px solid; white-space:nowrap;
+  display:inline-flex; align-items:center; gap:6px;
 }
 .tag.demo{color:var(--muted); border-color:var(--line); background:var(--panel2)}
 .tag.live{color:var(--teal); border-color:rgba(95,212,200,.4); background:rgba(95,212,200,.08)}
+
+/* ---------- target user section (BOTTOM) ---------- */
+.target{
+  margin-bottom:18px;
+  border:1px solid var(--line); border-radius:10px;
+  background:linear-gradient(180deg, rgba(23,30,44,.85), rgba(16,20,30,.85));
+  padding:14px 16px 16px;
+  position:relative;
+}
+.target::before{
+  content:''; position:absolute; inset:0; border-radius:10px; pointer-events:none;
+  box-shadow:inset 0 0 0 1px rgba(95,212,200,.12);
+}
+.target-rule{
+  display:flex; align-items:center; gap:10px;
+  margin-bottom:12px; padding-bottom:10px; border-bottom:1px solid var(--line);
+}
+.target-label{font-size:11px; font-weight:800; letter-spacing:.26em; color:var(--teal); text-shadow:0 0 10px var(--tealGlow)}
+.target-kpis{
+  display:grid; grid-template-columns:repeat(6,minmax(0,1fr));
+  gap:1px; background:var(--line);
+  border:1px solid var(--line); border-radius:8px; overflow:hidden;
+  margin-bottom:14px;
+}
+.tkpi{background:var(--panel); padding:12px 14px; min-width:0}
+.tkpi-label{display:block; font-size:9.5px; letter-spacing:.14em; color:var(--muted); text-transform:uppercase; margin-bottom:5px; white-space:nowrap}
+.kpi-val{
+  font-family:var(--mono); font-size:19px; font-weight:600; font-variant-numeric:tabular-nums;
+  line-height:1.2; white-space:nowrap;
+}
+.kpi-val.pos{color:var(--win); text-shadow:0 0 10px var(--winGlow)}
+.kpi-val.neg{color:var(--loss); text-shadow:0 0 10px var(--lossGlow)}
+.kpi-val.amber{color:var(--amber)}
+.kpi-val.dim{color:var(--muted)}
+.target-grid{display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); gap:14px}
+.tpanel{background:rgba(20,25,34,.6)}
+
+/* positions */
+.pos-body{
+  display:grid; grid-template-columns:repeat(auto-fill,minmax(280px,1fr));
+  gap:12px; padding:12px 14px; overflow:auto; max-height:360px;
+}
+.pos-card{
+  border:1px solid var(--line); border-radius:8px; background:var(--panel2);
+  padding:12px 14px; display:flex; flex-direction:column; gap:9px;
+  animation:cardIn .5s ease-out both;
+  transition:border-color .2s ease, transform .2s ease, box-shadow .2s ease;
+}
+.pos-card:hover{border-color:rgba(232,184,75,.55); transform:translateY(-2px); box-shadow:0 6px 22px rgba(0,0,0,.4), 0 0 14px rgba(232,184,75,.10)}
+.pos-card.losing{border-left:3px solid var(--loss)}
+@keyframes cardIn{from{opacity:0; transform:translateY(8px)}to{opacity:1; transform:none}}
+.pos-head{display:flex; align-items:flex-start; justify-content:space-between; gap:8px}
+.pos-title{
+  margin:0; font-size:12.5px; font-weight:600; line-height:1.4; color:var(--ink);
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
+}
+.pos-out{
+  flex-shrink:0; font-family:var(--mono); font-size:9.5px; letter-spacing:.1em;
+  padding:2px 8px; border-radius:3px; border:1px solid;
+}
+.pos-out.up{color:var(--teal); border-color:rgba(95,212,200,.4); background:rgba(95,212,200,.08)}
+.pos-out.down{color:#FFB4B4; border-color:rgba(255,93,108,.4); background:rgba(255,93,108,.08)}
+.pos-meta{display:flex; flex-wrap:wrap; gap:4px 14px; font-size:11px; color:var(--muted)}
+.pos-meta b{color:var(--ink); font-weight:600}
+.pos-meta b.edge{color:var(--amber)}
+.pos-pnl{display:grid; grid-template-columns:1fr 1fr; gap:6px 10px}
+.pos-lbl{display:block; font-size:9.5px; letter-spacing:.12em; color:var(--muted); text-transform:uppercase; margin-bottom:1px}
+.pos-cash{font-size:14px; font-weight:700}
+.pos-cash.win{color:var(--win)}
+.pos-cash.loss{color:var(--loss)}
+.pos-bar{grid-column:1/-1; height:5px; border-radius:3px; background:var(--panel); overflow:hidden; margin-top:2px}
+.pos-fill{display:block; height:100%; border-radius:3px}
+.pos-fill.g{background:linear-gradient(90deg, var(--teal), var(--win))}
+.pos-fill.r{background:linear-gradient(90deg, rgba(255,93,108,.6), var(--loss))}
+.pos-empty{grid-column:1/-1; text-align:center; padding:36px 14px; color:var(--muted); display:flex; flex-direction:column; gap:6px; align-items:center}
+.pos-empty .num{color:var(--ink); font-size:14px}
+.pos-empty-sub{font-size:11px; opacity:.7}
+.pos-empty .err{color:var(--loss)}
 
 /* ---------- bottom rail ---------- */
 .rail{
@@ -145,7 +294,7 @@ body{
 }
 .rail-label{
   flex-shrink:0; padding-top:2px;
-  font-size:11px; font-weight:600; letter-spacing:.14em; color:var(--muted); text-transform:uppercase;
+  font-size:11px; font-weight:700; letter-spacing:.14em; color:var(--muted); text-transform:uppercase;
 }
 .rail-log{
   font-family:var(--mono); font-size:12px; color:var(--muted);
@@ -155,67 +304,80 @@ body{
 .rail-log .err{color:var(--loss)}
 
 /* ---------- responsive ---------- */
-@media(max-width:1120px){
+@media(max-width:1160px){
   .grid{grid-template-columns:1fr}
+  .target-grid{grid-template-columns:1fr}
 }
-@media(max-width:720px){
+@media(max-width:760px){
   body{padding:14px 12px 22px}
-  .kpis{flex-direction:column}
-  .kpi-group + .kpi-group{border-left:none; border-top:1px solid var(--line)}
-  .kpi-val{font-size:19px}
+  .strip-cells{flex-wrap:wrap}
+  .scell{flex:1 1 40%; padding:6px 8px}
+  .scell + .scell{border-left:none}
+  .target-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .radar-live{margin-left:0}
+  .pos-body{grid-template-columns:1fr}
 }
 @media (prefers-reduced-motion: reduce){
-  .pulse{animation:none}
+  .pulse,.bg-grid,.bg-glow,.scanline,.radar-beam,.pos-card,.cd-val.go{animation:none !important}
+  .radar-beam{left:50%}
   *{transition:none !important}
 }
 </style>
 </head>
 <body>
 
+<div class="bg" aria-hidden="true">
+  <div class="bg-grid"></div>
+  <div class="bg-glow glow-a"></div>
+  <div class="bg-glow glow-b"></div>
+  <div class="scanline"></div>
+</div>
+
 <header class="topbar">
   <div class="brand">
-    <span class="brand-cn">扫尾</span><span class="sweep-dot">·</span>
-    <span class="brand-en">Sweep Terminal</span>
+    <span class="brand-kicker num">POLYMARKET // SWEEP ENGINE</span>
+    <span class="brand-cn">扫尾</span><span class="sweep-dot num">·</span>
+    <span class="brand-en">SWEEP TERMINAL</span>
   </div>
   <div class="topbar-right">
-    <span class="chip live" role="status" tabindex="0" title="FastAPI :8000 · 模拟盘每 10s 轮询"><span class="pulse"></span>模拟盘运行中</span>
-    <span class="chip" id="winReadout">窗口 待结算</span>
-    <span class="chip" id="lastRefresh">上次刷新 —:—:—</span>
+    <span class="chip live" role="status" tabindex="0" title="FastAPI :8000 · 每 10s 轮询"><span class="pulse"></span>模拟盘运行中</span>
+    <span class="chip cd" role="timer" title="距下一个 5 分钟窗口的进场时刻（窗口结束前 3s）"><span class="cd-label num">进场</span><span class="cd-val num" id="cdVal">--:--</span></span>
+    <span class="chip" id="lastRefresh">上次刷新 --:--:--</span>
   </div>
 </header>
 
-<section class="kpis" aria-label="关键指标">
-  <div class="kpi-group">
-    <div class="group-label">目标用户 <span class="sub">3个月画像</span></div>
-    <div class="kpi-row">
-      <div class="kpi"><span class="kpi-label">净盈亏</span><span class="kpi-val num dim" id="kNetPnl">—</span></div>
-      <div class="kpi"><span class="kpi-label">胜率</span><span class="kpi-val num amber" id="kWinRate">—</span></div>
-      <div class="kpi"><span class="kpi-label">市场数</span><span class="kpi-val num" id="kMarkets">—</span></div>
-      <div class="kpi"><span class="kpi-label">最大回撤</span><span class="kpi-val num" id="kMaxDD">—</span></div>
-    </div>
+<section class="strip" aria-label="实时窗口状态">
+  <span class="strip-title num">LIVE // 窗口状态</span>
+  <div class="strip-cells">
+    <div class="scell"><span class="sc-label num">窗口 · 扫描</span><span class="sc-val num" id="scWindowV">待机</span></div>
+    <div class="scell"><span class="sc-label num">最近结算</span><span class="sc-val num" id="scLastV">—</span></div>
+    <div class="scell"><span class="sc-label num">累计已实现</span><span class="sc-val num" id="scCumV">—</span></div>
+    <div class="scell"><span class="sc-label num">目标持仓</span><span class="sc-val num" id="scPosV">—</span></div>
   </div>
-  <div class="kpi-group">
-    <div class="group-label">模拟盘 <span class="sub">实盘仿真</span></div>
-    <div class="kpi-row">
-      <div class="kpi"><span class="kpi-label">权益</span><span class="kpi-val num dim" id="kEquity">—</span></div>
-      <div class="kpi"><span class="kpi-label">已实现盈亏</span><span class="kpi-val num dim" id="kRealized">—</span></div>
-      <div class="kpi"><span class="kpi-label">未平仓位</span><span class="kpi-val num dim" id="kOpenPos">—</span></div>
-      <div class="kpi"><span class="kpi-label">最近结算</span><span class="kpi-val num dim" id="kLastSettle">—</span></div>
-    </div>
+</section>
+
+<section class="radar" aria-label="扫尾雷达">
+  <div class="radar-head">
+    <span class="radar-title num">SWEEP RADAR</span>
+    <span class="radar-sub num">扫尾边缘 0.990 → 1.000 · 光束随模拟盘结算反馈</span>
+    <span class="radar-live num" id="radarSettle">等待模拟盘结算…</span>
+  </div>
+  <div class="radar-track" id="radarTrack">
+    <div class="radar-beam" id="radarBeam"></div>
+    <div class="radar-ticks num"><span>0.990</span><span>0.995</span><span>1.000</span></div>
   </div>
 </section>
 
 <main class="grid">
   <section class="panel">
     <header class="panel-head">
-      <h2>目标用户画像</h2>
-      <span class="panel-sub">净盈亏构成 · 单位 USDC</span>
+      <h2>模拟盘权益</h2>
+      <span class="panel-sub" id="pnlSub">等待首个结算…</span>
     </header>
-    <div class="chart" id="userChart" role="img" aria-label="目标用户净盈亏与平均赢输柱状图"></div>
+    <div class="chart" id="pnlChart" role="img" aria-label="模拟盘权益曲线"></div>
     <div class="stats-block">
-      <div class="stat"><span class="stat-label">累计投入</span><span class="stat-val num" id="sSpent">—</span></div>
-      <div class="stat"><span class="stat-label">累计赎回</span><span class="stat-val num" id="sRedeemed">—</span></div>
-      <div class="stat"><span class="stat-label">赎回 / 投入</span><span class="stat-val num amber" id="sRatio">—</span></div>
+      <div class="stat"><span class="stat-label">权益</span><span class="stat-val num kpi-val" id="kEquity">—</span></div>
+      <div class="stat"><span class="stat-label">累计已实现</span><span class="stat-val num kpi-val" id="kRealized">—</span></div>
     </div>
   </section>
 
@@ -227,25 +389,55 @@ body{
     <div class="chart" id="btChart" role="img" aria-label="回测参数扫描横向柱状图"></div>
   </section>
 
-  <div class="col-c">
-    <section class="panel">
+  <section class="panel">
+    <header class="panel-head">
+      <h2>扫尾台账 · Sweep Ledger</h2>
+      <span class="tag demo" id="ledgerTag">示例</span>
+    </header>
+    <div class="ledger-body num" id="ledger" aria-live="polite" aria-label="扫尾台账,最近成交结算"></div>
+    <div class="ledger-note" id="ledgerNote">演示数据 · 非真实成交 · 模拟盘结算后自动切换为实时台账</div>
+  </section>
+</main>
+
+<section class="target" aria-label="目标用户实时监控">
+  <div class="target-rule">
+    <span class="target-label num">MONITORED WHALE // 目标用户 · 实时</span>
+    <span class="pulse" aria-hidden="true"></span>
+  </div>
+
+  <div class="target-kpis">
+    <div class="tkpi"><span class="tkpi-label">净盈亏</span><span class="kpi-val num dim" id="kNetPnl">—</span></div>
+    <div class="tkpi"><span class="tkpi-label">胜率</span><span class="kpi-val num amber" id="kWinRate">—</span></div>
+    <div class="tkpi"><span class="tkpi-label">市场数</span><span class="kpi-val num" id="kMarkets">—</span></div>
+    <div class="tkpi"><span class="tkpi-label">最大回撤</span><span class="kpi-val num dim" id="kMaxDD">—</span></div>
+    <div class="tkpi"><span class="tkpi-label">平均赢</span><span class="kpi-val num pos" id="kAvgWin">—</span></div>
+    <div class="tkpi"><span class="tkpi-label">平均输</span><span class="kpi-val num neg" id="kAvgLoss">—</span></div>
+  </div>
+
+  <div class="target-grid">
+    <section class="panel tpanel">
       <header class="panel-head">
-        <h2>模拟盘权益</h2>
-        <span class="panel-sub" id="pnlSub">暂无数据 · 模拟盘写入后自动显示</span>
+        <h2>实时持仓</h2>
+        <span class="tag live"><span class="pulse"></span>LIVE 持仓</span>
+        <span class="panel-sub" id="posSub">—</span>
       </header>
-      <div class="chart" id="pnlChart" role="img" aria-label="模拟盘权益曲线"></div>
+      <div class="pos-body" id="posBody" aria-live="polite" aria-label="目标用户实时持仓"></div>
     </section>
 
-    <section class="panel">
+    <section class="panel tpanel">
       <header class="panel-head">
-        <h2>扫尾台账 · Sweep Ledger</h2>
-        <span class="tag demo" id="ledgerTag">示例</span>
+        <h2>目标用户画像</h2>
+        <span class="panel-sub">净盈亏构成 · 单位 USDC</span>
       </header>
-      <div class="ledger-body num" id="ledger" aria-live="polite" aria-label="扫尾台账,最近成交结算"></div>
-      <div class="ledger-note" id="ledgerNote">演示数据 · 非真实成交 · 模拟盘结算后自动切换为实时台账</div>
+      <div class="chart" id="userChart" role="img" aria-label="目标用户净盈亏与平均赢输柱状图"></div>
+      <div class="stats-block">
+        <div class="stat"><span class="stat-label">累计投入</span><span class="stat-val num kpi-val" id="sSpent">—</span></div>
+        <div class="stat"><span class="stat-label">累计赎回</span><span class="stat-val num kpi-val" id="sRedeemed">—</span></div>
+        <div class="stat"><span class="stat-label">赎回 / 投入</span><span class="stat-val num kpi-val amber" id="sRatio">—</span></div>
+      </div>
     </section>
   </div>
-</main>
+</section>
 
 <footer class="rail">
   <span class="rail-label">信号 / 活动日志</span>
@@ -255,48 +447,56 @@ body{
 <script>
 (function(){
 'use strict';
-const $ = id => document.getElementById(id);
-const C = {
+var $ = function(id){ return document.getElementById(id); };
+var C = {
   bg:'#0B0E14', panel:'#141922', panel2:'#1B2330', line:'#232C3C',
   ink:'#E7EAF2', muted:'#8B93A7', amber:'#E8B84B', teal:'#5FD4C8',
-  win:'#3DDC84', loss:'#FF5D6D'
+  win:'#3DDC84', loss:'#FF5D6C'
 };
-const MONO = '"SF Mono","Cascadia Code","JetBrains Mono",Consolas,"Courier New",monospace';
-const SANS = '-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
+var MONO = '"SF Mono","Cascadia Code","JetBrains Mono",Consolas,"Courier New",monospace';
+var SANS = 'system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
 
-const num = n => { const v = Number(n); return isFinite(v) ? v : 0; };
-const fmtUSD = n => { const v = num(n); return (v < 0 ? '-' : '') + '$' + Math.abs(v).toLocaleString('en-US', {maximumFractionDigits:0}); };
-const fmtUSDP = n => { const v = num(n); return (v < 0 ? '-' : '') + '$' + Math.abs(v).toFixed(2); };
-const parseTs = ts => {
+var num = function(n){ var v = Number(n); return isFinite(v) ? v : 0; };
+var fmtUSD = function(n){ var v = num(n); return (v < 0 ? '-' : '') + '$' + Math.abs(v).toLocaleString('en-US', {maximumFractionDigits:0}); };
+var fmtUSDP = function(n){ var v = num(n); return (v < 0 ? '-' : '') + '$' + Math.abs(v).toFixed(2); };
+var signedUSDP = function(n){ var v = num(n); return (v >= 0 ? '+' : '-') + '$' + Math.abs(v).toFixed(2); };
+var fmtPct = function(n){ return (num(n) * 100).toFixed(2) + '%'; };
+var fmtInt = function(n){ return num(n).toLocaleString('en-US'); };
+var parseTs = function(ts){
   if (ts == null) return null;
-  let t;
+  var t;
   if (typeof ts === 'number') t = ts < 1e12 ? ts * 1000 : ts;
   else t = Date.parse(String(ts));
   return isNaN(t) ? null : new Date(t);
 };
-const fmtClock = d => {
+var fmtClock = function(d){
   if (!d || isNaN(d.getTime())) return '--:--:--';
-  const p = n => String(n).padStart(2, '0');
+  var p = function(n){ return String(n).padStart(2, '0'); };
   return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 };
-const shortLabel = s => {
+var shortLabel = function(s){
   try {
-    const o = JSON.parse(s);
-    const w = o.entry_window_s != null ? o.entry_window_s + 's' : '?';
-    const p = o.price_min != null ? num(o.price_min).toFixed(2) : '?';
-    const m = o.max_size_per_window != null ? '$' + o.max_size_per_window : '?';
-    return 'win' + w + ' · p' + p + ' · ' + m;
+    var o = JSON.parse(s);
+    var w = o.entry_window_s != null ? o.entry_window_s + 's' : '?';
+    var p = o.price_min != null ? num(o.price_min).toFixed(2) : '?';
+    var m = o.max_size_per_window != null ? '$' + o.max_size_per_window : '?';
+    return 'w' + w + ' · p' + p + ' · ' + m;
   } catch (e) {
     return (String(s) || '').slice(0, 24);
   }
 };
-const humanErr = (url, err) => {
-  const tag = url.replace('/api/', '');
+var humanErr = function(url, err){
+  var tag = url.replace('/api/', '');
   if (err instanceof TypeError) return tag + ' 网络请求失败 · 确认 FastAPI 服务在 :8000 运行中';
   return tag + ' 加载失败 (' + (err && err.message ? err.message : '未知错误') + ')';
 };
+var esc = function(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+  });
+};
 
-const TOOLTIP = {
+var TOOLTIP = {
   backgroundColor:C.panel2, borderColor:C.line, borderWidth:1,
   padding:[6,10], textStyle:{color:C.ink, fontFamily:MONO, fontSize:11},
   extraCssText:'box-shadow:none;border-radius:4px;'
@@ -304,7 +504,7 @@ const TOOLTIP = {
 
 /* Inline demo ledger — clearly NOT real data. Swapped for derived rows
    once /api/paper/pnl returns settle points (see renderLedger). */
-const DEMO_LEDGER = [
+var DEMO_LEDGER = [
   { time:'23:58:42', win:true,  label:'btc-up 250@', from:'0.990', to:'1.000', amount:2.50 },
   { time:'23:53:07', win:true,  label:'eth-up 250@', from:'0.990', to:'1.000', amount:2.50 },
   { time:'23:47:51', win:false, label:'sol-up 100@', from:'0.990', to:'0.000', amount:-99.00 },
@@ -312,133 +512,206 @@ const DEMO_LEDGER = [
   { time:'23:36:44', win:true,  label:'xrp-up 250@', from:'0.990', to:'1.000', amount:2.50 }
 ];
 
-let uc = null, bc = null, pc = null;
+var uc = null, bc = null, pc = null;
+var prev = {};
+var tweenState = {};
+var lastPosKey = null;
+var radarTimer = null;
 
-function showEmpty(chart, text) {
+var KV = function(extra){ return 'kpi-val num' + (extra ? ' ' + extra : ''); };
+
+function showEmpty(chart, text){
   chart.clear();
   chart.setOption({
     graphic: [{ type:'text', left:'center', top:'middle', silent:true,
-      style:{ text, fill:C.muted, font:'12px ' + SANS } }]
+      style:{ text:text, fill:C.muted, font:'12px ' + SANS } }]
   });
 }
 
-function renderUser(u) {
-  const net = num(u.net_pnl);
-  const kNet = $('kNetPnl');
-  kNet.textContent = fmtUSD(net);
-  kNet.className = 'kpi-val num ' + (net >= 0 ? 'pos' : 'neg');
-  $('kWinRate').textContent = (num(u.win_rate) * 100).toFixed(2) + '%';
-  $('kMarkets').textContent = num(u.n_markets).toLocaleString('en-US');
-  $('kMaxDD').textContent = fmtUSD(u.max_drawdown);
+/* Animated count-up for any KPI / stat value. First render tweens from 0. */
+function animateNum(el, to, fmt, cls){
+  var from = (tweenState[el.id] != null) ? tweenState[el.id] : 0;
+  tweenState[el.id] = to;
+  if (cls) el.className = cls;
+  if (Math.abs(to - from) < 1e-9) { el.textContent = fmt(to); return; }
+  var t0 = performance.now(), dur = 650;
+  var step = function(t){
+    var k = Math.min(1, (t - t0) / dur);
+    var e = 1 - Math.pow(1 - k, 3); /* easeOutCubic */
+    var v = from + (to - from) * e;
+    el.textContent = fmt(v);
+    if (k < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+function setKPI(id, to, fmt, cls){ animateNum($(id), to, fmt, cls); }
 
-  $('sSpent').textContent = fmtUSD(u.total_spent);
-  $('sRedeemed').textContent = fmtUSD(u.total_redeemed);
-  const spent = num(u.total_spent), red = num(u.total_redeemed);
-  $('sRatio').textContent = spent > 0 ? (red / spent * 100).toFixed(2) + '%' : '—';
+/* Green/red flash on a strip cell when its value changes. */
+function flash(el, up){
+  el.classList.remove('flash-up', 'flash-down');
+  void el.offsetWidth; /* restart animation */
+  el.classList.add(up ? 'flash-up' : 'flash-down');
+}
+function cellNum(el, to, fmt, key){
+  var pk = 'cell_' + key;
+  if (prev[pk] != null && Math.abs(prev[pk] - to) > 1e-9) flash(el, to > prev[pk]);
+  prev[pk] = to;
+  el.textContent = fmt(to);
+}
 
-  const avgWin = num(u.avg_win), avgLoss = num(u.avg_loss);
-  const axisLbl = { color:C.muted, fontSize:11 };
+/* Live countdown — seconds until the next 5-min window's entry moment
+   (next boundary minus the 3s entry window). Amber when < 10s. */
+function tickCountdown(){
+  var now = Date.now();
+  var toBoundary = 300000 - (now % 300000);       /* ms to next 5-min boundary */
+  var ms = toBoundary - 3000;                      /* entry moment = boundary - 3s */
+  var sec = Math.ceil(ms / 1000);
+  var cd = $('cdVal'), sw = $('scWindowV');
+  if (sec <= 0) {
+    cd.textContent = '进场!';
+    cd.className = 'cd-val num go';
+    sw.textContent = '扫尾窗';
+    sw.className = 'sc-val num sweep';
+  } else {
+    cd.textContent = String(Math.floor(sec / 60)).padStart(2, '0') + ':' + String(sec % 60).padStart(2, '0');
+    cd.className = 'cd-val num' + (sec < 10 ? ' warn' : '');
+    if (sec <= 3) {
+      sw.textContent = '扫尾窗';
+      sw.className = 'sc-val num sweep';
+    } else {
+      sw.textContent = '待机';
+      sw.className = 'sc-val num';
+    }
+  }
+}
+
+/* ----- target user profile ----- */
+function renderUser(u){
+  var net = num(u.net_pnl);
+  setKPI('kNetPnl', net, fmtUSD, KV(net >= 0 ? 'pos' : 'neg'));
+  setKPI('kWinRate', num(u.win_rate), fmtPct, KV('amber'));
+  setKPI('kMarkets', num(u.n_markets), fmtInt, KV(''));
+  setKPI('kMaxDD', num(u.max_drawdown), fmtUSD, KV('dim'));
+  setKPI('kAvgWin', num(u.avg_win), fmtUSD, KV('pos'));
+  setKPI('kAvgLoss', num(u.avg_loss), fmtUSD, KV('neg'));
+  setKPI('sSpent', num(u.total_spent), fmtUSD, KV(''));
+  setKPI('sRedeemed', num(u.total_redeemed), fmtUSD, KV(''));
+  var spent = num(u.total_spent), red = num(u.total_redeemed);
+  if (spent > 0) setKPI('sRatio', red / spent * 100, function(n){ return n.toFixed(2) + '%'; }, KV('amber'));
+  else { $('sRatio').textContent = '—'; $('sRatio').className = 'stat-val num kpi-val amber'; }
+
+  var avgWin = num(u.avg_win), avgLoss = num(u.avg_loss);
+  var axisLbl = { color:C.muted, fontSize:11 };
   uc.setOption({
+    animation:true, animationDuration:800, animationEasing:'cubicOut',
     grid: [
-      { left:10, right:14, top:6, height:'36%' },
-      { left:10, right:14, top:'56%', bottom:4 }
+      { left:10, right:16, top:8, height:'34%' },
+      { left:10, right:16, top:'54%', bottom:6 }
     ],
     xAxis: [
       { type:'category', data:['净盈亏'], gridIndex:0, axisTick:{show:false}, axisLine:{lineStyle:{color:C.line}}, axisLabel:axisLbl },
       { type:'category', data:['平均赢','平均输'], gridIndex:1, axisTick:{show:false}, axisLine:{lineStyle:{color:C.line}}, axisLabel:axisLbl }
     ],
     yAxis: [
-      { type:'value', gridIndex:0, axisLabel:{ color:C.muted, fontSize:10, formatter:v => fmtUSD(v) }, splitLine:{ lineStyle:{color:C.line} } },
-      { type:'value', gridIndex:1, axisLabel:{ color:C.muted, fontSize:10, formatter:v => fmtUSD(v) }, splitLine:{ lineStyle:{color:C.line} } }
+      { type:'value', gridIndex:0, axisLabel:{ color:C.muted, fontSize:10, formatter:function(v){ return fmtUSD(v); } }, splitLine:{ lineStyle:{color:C.line} } },
+      { type:'value', gridIndex:1, axisLabel:{ color:C.muted, fontSize:10, formatter:function(v){ return fmtUSD(v); } }, splitLine:{ lineStyle:{color:C.line} } }
     ],
-    tooltip: { ...TOOLTIP, formatter: p => {
-      const it = Array.isArray(p) ? p[0] : p;
+    tooltip: Object.assign({}, TOOLTIP, { formatter:function(p){
+      var it = Array.isArray(p) ? p[0] : p;
       return it.marker + ' ' + it.name + '<br/><span class="num">' + fmtUSD(it.value) + '</span>';
-    }},
+    }}),
     series: [
-      { type:'bar', xAxisIndex:0, yAxisIndex:0, barWidth:26,
-        data: [{ value:net, itemStyle:{ color:net >= 0 ? C.win : C.loss, borderRadius:[3,3,0,0] } }],
-        label:{ show:true, position:'top', color:C.muted, fontSize:11, fontFamily:MONO, formatter:p => fmtUSD(p.value) } },
-      { type:'bar', xAxisIndex:1, yAxisIndex:1, barWidth:26,
+      { type:'bar', xAxisIndex:0, yAxisIndex:0, barWidth:30,
+        data: [{ value:net, itemStyle:{ color:net >= 0 ? C.win : C.loss, borderRadius:[4,4,0,0],
+          shadowBlur:12, shadowColor: net >= 0 ? 'rgba(61,220,132,.4)' : 'rgba(255,93,108,.4)' } }],
+        label:{ show:true, position:'top', color:C.muted, fontSize:11, fontFamily:MONO, formatter:function(p){ return fmtUSD(p.value); } } },
+      { type:'bar', xAxisIndex:1, yAxisIndex:1, barWidth:30, animationDelay:function(idx){ return idx * 120; },
         data: [
-          { value:avgWin,  itemStyle:{ color:C.teal, borderRadius:[3,3,0,0] } },
-          { value:avgLoss, itemStyle:{ color:C.loss, borderRadius:[3,3,0,0] } }
+          { value:avgWin,  itemStyle:{ color:C.teal, borderRadius:[4,4,0,0], shadowBlur:10, shadowColor:'rgba(95,212,200,.35)' } },
+          { value:avgLoss, itemStyle:{ color:C.loss, borderRadius:[4,4,0,0], shadowBlur:10, shadowColor:'rgba(255,93,108,.35)' } }
         ],
-        label:{ show:true, position:'top', color:C.muted, fontSize:11, fontFamily:MONO, formatter:p => fmtUSD(p.value) } }
+        label:{ show:true, position:'top', color:C.muted, fontSize:11, fontFamily:MONO, formatter:function(p){ return fmtUSD(p.value); } } }
     ]
   }, true);
 }
 
-function renderBacktest(rows) {
+/* ----- backtest param scan ----- */
+function renderBacktest(rows){
   if (!rows || !rows.length) { showEmpty(bc, '等待参数扫描写入…'); return; }
-  const top = rows.slice(0, 8);
+  var top = rows.slice(0, 8);
   bc.setOption({
-    grid: { left:8, right:34, top:8, bottom:4, containLabel:true },
-    tooltip: { ...TOOLTIP, formatter: p => {
-      const it = Array.isArray(p) ? p[0] : p;
+    animation:true, animationDuration:700, animationEasing:'cubicOut',
+    grid: { left:8, right:36, top:8, bottom:4, containLabel:true },
+    tooltip: Object.assign({}, TOOLTIP, { formatter:function(p){
+      var it = Array.isArray(p) ? p[0] : p;
       return it.marker + ' ' + it.name + '<br/><span class="num">' + fmtUSD(it.value) + '</span>';
-    }},
-    xAxis: { type:'value', axisLabel:{ color:C.muted, fontSize:10, formatter:v => fmtUSD(v) }, splitLine:{ lineStyle:{color:C.line} } },
+    }}),
+    xAxis: { type:'value', axisLabel:{ color:C.muted, fontSize:10, formatter:function(v){ return fmtUSD(v); } }, splitLine:{ lineStyle:{color:C.line} } },
     yAxis: {
-      type:'category', inverse:true, data:top.map(r => shortLabel(r.params)),
+      type:'category', inverse:true, data:top.map(function(r){ return shortLabel(r.params); }),
       axisLine:{ lineStyle:{color:C.line} }, axisTick:{show:false},
       axisLabel:{ color:C.ink, fontSize:10, fontFamily:MONO, width:120, overflow:'truncate' }
     },
     series: [{
-      type:'bar', barWidth:9,
-      data: top.map(r => ({ value:num(r.total_pnl), itemStyle:{ color:C.amber, borderRadius:[0,3,3,0] } })),
-      label:{ show:true, position:'right', color:C.muted, fontSize:10, fontFamily:MONO, formatter:p => fmtUSD(p.value) }
+      type:'bar', barWidth:10, animationDelay:function(idx){ return idx * 60; },
+      data: top.map(function(r){
+        return { value:num(r.total_pnl), itemStyle:{ color:C.amber, borderRadius:[0,3,3,0], shadowBlur:8, shadowColor:'rgba(232,184,75,.3)' } };
+      }),
+      label:{ show:true, position:'right', color:C.muted, fontSize:10, fontFamily:MONO, formatter:function(p){ return fmtUSD(p.value); } }
     }]
   }, true);
 }
 
-function renderPnl(p) {
-  const pts = Array.isArray(p) && p.length
-    ? p.map(x => { const d = parseTs(x.ts); return d ? { d, equity:num(x.equity), realized:num(x.realized) } : null; }).filter(Boolean)
+/* ----- paper equity curve (animated + glow + live marker) ----- */
+function renderPnl(p){
+  var pts = Array.isArray(p) && p.length
+    ? p.map(function(x){ var d = parseTs(x.ts); return d ? { d:d, equity:num(x.equity), realized:num(x.realized) } : null; }).filter(Boolean)
     : [];
   if (!pts.length) {
     showEmpty(pc, '等待模拟盘首个结算…');
     $('pnlSub').textContent = '暂无数据 · 模拟盘写入后自动显示';
-    ['kEquity','kRealized','kOpenPos','kLastSettle'].forEach(id => {
-      const el = $(id); el.textContent = '—'; el.className = 'kpi-val num dim';
-    });
-    $('winReadout').textContent = '窗口 待结算';
+    $('kEquity').textContent = '—'; $('kEquity').className = 'stat-val num kpi-val dim';
+    $('kRealized').textContent = '—'; $('kRealized').className = 'stat-val num kpi-val dim';
     return;
   }
-  const last = pts[pts.length - 1];
-  const totalReal = pts.reduce((a, b) => a + b.realized, 0);
+  var last = pts[pts.length - 1];
+  var totalReal = pts.reduce(function(a, b){ return a + b.realized; }, 0);
 
-  const kE = $('kEquity'); kE.textContent = fmtUSDP(last.equity); kE.className = 'kpi-val num';
-  const kR = $('kRealized'); kR.textContent = fmtUSDP(totalReal); kR.className = 'kpi-val num ' + (totalReal >= 0 ? 'pos' : 'neg');
-  const kO = $('kOpenPos'); kO.textContent = '—'; kO.className = 'kpi-val num dim';
-  const kS = $('kLastSettle'); kS.textContent = fmtUSDP(last.realized) + ' ' + (last.realized >= 0 ? '▲' : '▼');
-  kS.className = 'kpi-val num ' + (last.realized >= 0 ? 'pos' : 'neg');
-
-  $('winReadout').textContent = '窗口 ' + fmtClock(last.d);
+  animateNum($('kEquity'), last.equity, fmtUSDP, KV(''));
+  animateNum($('kRealized'), totalReal, fmtUSDP, KV(totalReal >= 0 ? 'pos' : 'neg'));
   $('pnlSub').textContent = fmtClock(last.d) + ' · 共 ' + pts.length + ' 点';
 
   pc.setOption({
-    grid: { left:10, right:14, top:18, bottom:6, containLabel:true },
-    tooltip: { ...TOOLTIP, trigger:'axis', valueFormatter:v => fmtUSDP(v) },
-    xAxis: { type:'time', axisLabel:{ color:C.muted, fontSize:10, formatter:val => fmtClock(new Date(val)) }, axisLine:{ lineStyle:{color:C.line} }, splitLine:{show:false} },
-    yAxis: { type:'value', scale:true, axisLabel:{ color:C.muted, fontSize:10, formatter:v => fmtUSD(v) }, splitLine:{ lineStyle:{color:C.line} } },
+    animation:true, animationDuration:900, animationEasing:'cubicOut',
+    animationDurationUpdate:600, animationEasingUpdate:'cubicOut',
+    grid: { left:10, right:16, top:26, bottom:6, containLabel:true },
+    tooltip: Object.assign({}, TOOLTIP, { trigger:'axis', valueFormatter:function(v){ return fmtUSDP(v); } }),
+    xAxis: { type:'time', axisLabel:{ color:C.muted, fontSize:10, formatter:function(val){ return fmtClock(new Date(val)); } }, axisLine:{ lineStyle:{color:C.line} }, splitLine:{show:false} },
+    yAxis: { type:'value', scale:true, axisLabel:{ color:C.muted, fontSize:10, formatter:function(v){ return fmtUSD(v); } }, splitLine:{ lineStyle:{color:C.line} } },
     series: [{
-      type:'line', data:pts.map(x => [x.d.getTime(), x.equity]), showSymbol:false, smooth:true,
-      lineStyle:{ color:C.teal, width:2 },
+      type:'line', data:pts.map(function(x){ return [x.d.getTime(), x.equity]; }), showSymbol:false, smooth:true,
+      lineStyle:{ color:C.teal, width:2, shadowBlur:12, shadowColor:'rgba(95,212,200,.55)' },
       areaStyle:{ color:new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-        { offset:0, color:'rgba(95,212,200,0.28)' },
+        { offset:0, color:'rgba(232,184,75,.20)' },
+        { offset:.55, color:'rgba(95,212,200,.10)' },
         { offset:1, color:'rgba(95,212,200,0)' }
-      ]) }
+      ]) },
+      markPoint:{ symbol:'circle', symbolSize:7, silent:true,
+        data: [{ coord:[last.d.getTime(), last.equity],
+          itemStyle:{ color:C.amber, shadowBlur:10, shadowColor:'rgba(232,184,75,.8)' },
+          label:{ show:true, position:'top', formatter:fmtUSDP(last.equity), color:C.amber,
+            fontFamily:MONO, fontSize:10, backgroundColor:'rgba(11,14,20,.75)', padding:[2,5], borderRadius:3 } }] }
     }]
   }, true);
 }
 
-function rowHTML(r) {
-  const tag = r.win ? '<span class="l-win">[WIN]</span>' : '<span class="l-loss">[LOSS]</span>';
-  const edge = r.from
+/* ----- sweep ledger (signature: 0.990 -> 1.000 in amber) ----- */
+function rowHTML(r){
+  var tag = r.win ? '<span class="l-win">[WIN]</span>' : '<span class="l-loss">[LOSS]</span>';
+  var edge = r.from
     ? '<span class="l-edge">' + r.from + '→' + r.to + '</span>'
     : '<span class="l-edge">→' + r.to + '</span>';
-  const amt = (r.amount >= 0 ? '+' : '-') + Math.abs(r.amount).toFixed(2);
+  var amt = (r.amount >= 0 ? '+' : '-') + Math.abs(r.amount).toFixed(2);
   return '<div class="ledger-row">' +
     '<span class="l-time">' + r.time + '</span>' + tag +
     '<span class="l-label">' + r.label + '</span>' + edge +
@@ -446,22 +719,22 @@ function rowHTML(r) {
     '</div>';
 }
 
-function renderLedger(p) {
-  const has = Array.isArray(p) && p.length;
-  const box = $('ledger'), tag = $('ledgerTag'), note = $('ledgerNote');
-  let rows;
+function renderLedger(p){
+  var has = Array.isArray(p) && p.length;
+  var box = $('ledger'), tag = $('ledgerTag'), note = $('ledgerNote');
+  var rows;
   if (has) {
-    const pts = p.map(x => ({ d:parseTs(x.ts), realized:num(x.realized) }))
-                 .filter(x => x.d && !isNaN(x.d.getTime()))
-                 .slice(-5);
+    var pts = p.map(function(x){ return { d:parseTs(x.ts), realized:num(x.realized) }; })
+               .filter(function(x){ return x.d && !isNaN(x.d.getTime()); })
+               .slice(-5);
     if (pts.length) {
       tag.textContent = '实时'; tag.className = 'tag live';
       note.style.display = 'none';
-      const base = p.length - pts.length + 1;
-      rows = pts.map((x, i) => ({
+      var base = p.length - pts.length + 1;
+      rows = pts.map(function(x, i){ return {
         time:fmtClock(x.d), win:x.realized >= 0,
         label:'settle#' + (base + i), from:null, to:'1.000', amount:x.realized
-      }));
+      }; });
     } else { rows = null; }
   } else { rows = null; }
 
@@ -474,36 +747,124 @@ function renderLedger(p) {
   box.scrollTop = box.scrollHeight;
 }
 
-async function getJSON(url) {
-  const res = await fetch(url, { cache:'no-store' });
+/* ----- live strip (window status / last settle / cumulative / target positions) ----- */
+function renderStrip(p){
+  var pts = Array.isArray(p) ? p : [];
+  if (!pts.length) {
+    $('scLastV').textContent = '—';
+    $('scCumV').textContent = '—';
+    $('radarSettle').textContent = '等待模拟盘结算…';
+    $('radarSettle').className = 'radar-live num';
+    return;
+  }
+  var last = pts[pts.length - 1];
+  var cum = pts.reduce(function(a, b){ return a + num(b.realized); }, 0);
+  cellNum($('scLastV'), num(last.realized), signedUSDP, 'last');
+  cellNum($('scCumV'), cum, signedUSDP, 'cum');
+
+  var d = parseTs(last.ts);
+  var rs = $('radarSettle');
+  rs.textContent = 'T0 ' + (d ? fmtClock(d) : '--:--:--') + ' · ' + signedUSDP(num(last.realized));
+  rs.className = 'radar-live num ' + (num(last.realized) >= 0 ? 'win' : 'loss');
+
+  /* radar beam feedback from the real settle outcome */
+  var beam = $('radarBeam');
+  beam.classList.remove('hit', 'miss');
+  void beam.offsetWidth;
+  beam.classList.add(num(last.realized) >= 0 ? 'hit' : 'miss');
+  clearTimeout(radarTimer);
+  radarTimer = setTimeout(function(){ beam.classList.remove('hit', 'miss'); }, 1600);
+}
+
+/* ----- target user live positions (bottom section) ----- */
+function posCard(p){
+  var cash = num(p.cash_pnl), pct = num(p.percent_pnl);
+  var up = String(p.outcome) === 'Up';
+  var redeemable = !!p.redeemable;
+  var cur = p.cur_price != null ? num(p.cur_price) : null;
+  var avg = p.avg_price != null ? num(p.avg_price) : null;
+  var barW = Math.max(3, Math.min(100, Math.abs(pct)));
+  var barClass = cash >= 0 ? 'g' : 'r';
+  return '<article class="pos-card' + (cash < 0 ? ' losing' : '') + '">' +
+    '<div class="pos-head">' +
+      '<h3 class="pos-title">' + esc(p.title || '未命名市场') + '</h3>' +
+      '<span class="pos-out ' + (up ? 'up' : 'down') + '">' + esc(String(p.outcome || '—')) + '</span>' +
+    '</div>' +
+    '<div class="pos-meta num">' +
+      '<span>size <b>' + fmtInt(p.size) + '</b></span>' +
+      '<span>avg <b class="edge">' + (avg != null ? avg.toFixed(3) : '—') + '</b></span>' +
+      '<span>now <b>' + (cur != null ? cur.toFixed(3) : '—') + '</b></span>' +
+      (p.end_date ? '<span>end <b>' + esc(p.end_date) + '</b></span>' : '') +
+    '</div>' +
+    '<div class="pos-pnl">' +
+      '<div><span class="pos-lbl">已实现盈亏</span><span class="pos-cash num ' + (cash >= 0 ? 'win' : 'loss') + '">' + signedUSDP(cash) + '</span></div>' +
+      '<div><span class="pos-lbl">收益率</span><span class="pos-cash num ' + (pct >= 0 ? 'win' : 'loss') + '">' + (pct >= 0 ? '+' : '') + pct.toFixed(1) + '%</span></div>' +
+      '<div class="pos-bar"><i class="pos-fill ' + barClass + '" style="width:' + barW + '%"></i></div>' +
+      (redeemable ? '<span class="tag live" style="justify-self:start">可赎回</span>' : '') +
+    '</div>' +
+  '</article>';
+}
+
+function renderPositions(data){
+  var body = $('posBody'), sub = $('posSub');
+  var list = data && Array.isArray(data.positions) ? data.positions : null;
+  var count = list ? list.length : 0;
+  var sv = $('scPosV');
+  if (prev.posCount != null && prev.posCount !== count) { sv.textContent = String(count); flash(sv, true); }
+  prev.posCount = count;
+  sv.textContent = String(count);
+
+  if (data && data.error && !count) {
+    body.innerHTML = '<div class="pos-empty"><span class="num err">接口异常</span><span class="pos-empty-sub">' + esc(data.error) + '</span></div>';
+    sub.textContent = '抓取失败';
+    return;
+  }
+  if (!count) {
+    body.innerHTML = '<div class="pos-empty"><span class="num">当前无未平仓持仓</span><span class="pos-empty-sub">目标用户暂无 live 仓位</span></div>';
+    sub.textContent = '0 持仓';
+    return;
+  }
+  sub.textContent = (data.fetched_at ? fmtClock(parseTs(data.fetched_at)) + ' · ' : '') + count + ' 持仓';
+
+  /* Rebuild cards only when something actually changed (stable between polls). */
+  var key = list.map(function(x){ return x.condition_id + '|' + Math.round(num(x.cash_pnl) * 100); }).join(';');
+  if (key === lastPosKey) return;
+  lastPosKey = key;
+  body.innerHTML = list.map(posCard).join('');
+}
+
+async function getJSON(url){
+  var res = await fetch(url, { cache:'no-store' });
   if (!res.ok) throw new Error('HTTP ' + res.status);
   return await res.json();
 }
 
-async function load() {
-  const t0 = new Date();
-  const [uRes, bRes, pRes] = await Promise.allSettled([
+async function load(){
+  var t0 = new Date();
+  var all = await Promise.allSettled([
     getJSON('/api/user/overview'),
     getJSON('/api/backtest/results'),
-    getJSON('/api/paper/pnl')
+    getJSON('/api/paper/pnl'),
+    getJSON('/api/user/positions')
   ]);
-  const errs = [];
-  if (uRes.status === 'fulfilled') renderUser(uRes.value); else errs.push(humanErr('/api/user/overview', uRes.reason));
-  if (bRes.status === 'fulfilled') renderBacktest(bRes.value); else errs.push(humanErr('/api/backtest/results', bRes.reason));
-  if (pRes.status === 'fulfilled') { renderPnl(pRes.value); renderLedger(pRes.value); }
-  else errs.push(humanErr('/api/paper/pnl', pRes.reason));
+  var errs = [];
+  if (all[0].status === 'fulfilled') renderUser(all[0].value); else errs.push(humanErr('/api/user/overview', all[0].reason));
+  if (all[1].status === 'fulfilled') renderBacktest(all[1].value); else errs.push(humanErr('/api/backtest/results', all[1].reason));
+  if (all[2].status === 'fulfilled') { renderPnl(all[2].value); renderLedger(all[2].value); renderStrip(all[2].value); }
+  else errs.push(humanErr('/api/paper/pnl', all[2].reason));
+  if (all[3].status === 'fulfilled') renderPositions(all[3].value); else errs.push(humanErr('/api/user/positions', all[3].reason));
 
-  const log = $('log');
-  const now = fmtClock(t0);
+  var log = $('log');
+  var now = fmtClock(t0);
   if (errs.length) {
     log.innerHTML = '<span class="err">[' + now + ']</span> 部分接口异常 — ' + errs.join(' · ');
   } else {
-    log.innerHTML = '<span class="ok">[' + now + ']</span> 已刷新 · 3/3 接口正常 · 每 10s 自动轮询';
+    log.innerHTML = '<span class="ok">[' + now + ']</span> 已刷新 · 4/4 接口正常 · 每 10s 自动轮询';
   }
   $('lastRefresh').textContent = '上次刷新 ' + now;
 }
 
-window.addEventListener('DOMContentLoaded', () => {
+window.addEventListener('DOMContentLoaded', function(){
   if (typeof echarts === 'undefined') {
     $('log').innerHTML = '<span class="err">ECharts 未加载</span> 请确认 /static/echarts.min.js 存在且可访问';
     return;
@@ -511,13 +872,15 @@ window.addEventListener('DOMContentLoaded', () => {
   uc = echarts.init($('userChart'));
   bc = echarts.init($('btChart'));
   pc = echarts.init($('pnlChart'));
+  tickCountdown();
+  setInterval(tickCountdown, 1000);
   renderLedger(null); /* signature element is never blank */
   load();
   setInterval(load, 10000);
-  let rt;
-  window.addEventListener('resize', () => {
+  var rt;
+  window.addEventListener('resize', function(){
     clearTimeout(rt);
-    rt = setTimeout(() => { uc && uc.resize(); bc && bc.resize(); pc && pc.resize(); }, 150);
+    rt = setTimeout(function(){ uc && uc.resize(); bc && bc.resize(); pc && pc.resize(); }, 150);
   });
 });
 })();
