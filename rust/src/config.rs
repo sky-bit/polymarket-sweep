@@ -7,6 +7,38 @@ pub struct Config {
     pub market: Market,
     pub strategy: Strategy,
     pub broker: Broker,
+    #[serde(default)]
+    pub twap: Twap,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Twap {
+    #[serde(default = "default_twap_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_twap_url")]
+    pub url: String,
+    #[serde(default = "default_twap_eps")]
+    pub trend_eps: f64,
+    #[serde(default = "default_twap_use_ref")]
+    pub use_ref_cross: bool,
+}
+
+fn default_twap_enabled() -> bool { false }
+fn default_twap_url() -> String { "http://127.0.0.1:8901".into() }
+/// 相对阈值:twap30 与 twap60 的偏差超过 twap60 的 0.05% 视为翻盘趋势。
+fn default_twap_eps() -> f64 { 0.0005 }
+fn default_twap_use_ref() -> bool { true }
+
+/// `#[serde(default)]` 于 `Config.twap` 需要 `Twap: Default`(缺 `[twap]` 段时整段取默认)。
+impl Default for Twap {
+    fn default() -> Self {
+        Self {
+            enabled: default_twap_enabled(),
+            url: default_twap_url(),
+            trend_eps: default_twap_eps(),
+            use_ref_cross: default_twap_use_ref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

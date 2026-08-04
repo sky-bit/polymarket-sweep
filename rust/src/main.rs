@@ -14,6 +14,7 @@ mod market_state;
 mod rules;
 mod signal;
 mod store;
+mod twap;
 mod ws;
 
 use anyhow::Result;
@@ -26,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store::{Fill, Store};
+use twap::{gate_allow, TwapClient};
 use ws::market::{MarketEvent, MarketFeed};
 use ws::rtds::{rtds_loop, PriceState};
 
@@ -71,17 +73,24 @@ const MR_CHAINLINK_CONTRADICT: &str = "链上方向不符";
 const MR_RISK_BLOCKED: &str = "风控拦截(日停/冷却)";
 /// 退役时从未收到任何盘口事件(可能断连)——默认原因。
 const MR_NO_BOOK: &str = "无盘口数据(可能断连)";
+/// TWAP 翻转预警门拦截:book 到价但 30s/60s TWAP 趋势已朝 favorite 反方向漂移。
+const MR_TWAP_FLIP: &str = "TWAP翻盘预警";
+/// TWAP 服务不可达 / 无数据(fail-closed:无法确认趋势即跳过)。
+const MR_TWAP_UNAVAILABLE: &str = "TWAP服务不可用";
 
 /// 漏单原因的特定性等级(数值越大越具体)。作为 `pick_miss_reason` 的覆盖依据:
 /// 越具体 = 越接近"本可成交"的拦截点 → 对看板越可行动。排序:
 ///   风控拦截 > 链上方向不符 > 盘口未到0.99 > 基准价未捕获 > 无行情源 > 无盘口数据(默认)
 fn miss_reason_rank(reason: &str) -> u8 {
     match reason {
+        // TWAP 翻盘预警与风控拦截同属"本可成交"的拦截点 → 最具体一档。
+        MR_TWAP_FLIP => 6,
         MR_RISK_BLOCKED => 6,
         MR_CHAINLINK_CONTRADICT => 5,
         MR_BOOK_FLOOR => 4,
         MR_REF_NOT_CAPTURED => 3,
         MR_NO_FEED => 2,
+        MR_TWAP_UNAVAILABLE => 2,
         MR_NO_BOOK => 1,
         _ => 0, // 未知原因视为最不具体
     }
@@ -759,6 +768,13 @@ async fn main() -> Result<()> {
     let starting_cash = store.last_equity()?.unwrap_or(10_000.0);
     let mut pb = AnyBroker::from_mode(&cfg.broker.mode, &cfg.broker.sidecar_url, &cfg.broker.live_tif, starting_cash);
     tracing::info!("paper broker seeded cash={starting_cash:.2}");
+    let twap_client = TwapClient::new(cfg.twap.url.clone());
+    if cfg.twap.enabled {
+        tracing::info!(
+            "TWAP flip gate ENABLED (url={} eps={} ref_cross={}); twap service must be running",
+            cfg.twap.url, cfg.twap.trend_eps, cfg.twap.use_ref_cross,
+        );
+    }
     let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::new(); // asset -> (size, price, opened_ts)
     // 单侧守卫:已有一笔活跃买入的 condition_id(up/down 两 asset 共享同一 condition_id)。
     // 策略要求一窗只买单侧 favorite;settle/退款从 `bought` 移除持仓时**不**清出该 condition
@@ -1016,6 +1032,27 @@ async fn main() -> Result<()> {
                         }
                         match risk.check(&cfg.strategy, now, cfg.strategy.max_size_per_window) {
                             GateResult::Allow => {
+                                // TWAP 翻转预警门(fail-closed):book 到价,但 30s/60s TWAP 趋势
+                                // 已朝 favorite 反方向漂移(翻转前置信号)→ 跳过。服务不可达同样跳过。
+                                if cfg.twap.enabled {
+                                    match twap_client.get(&w.underlying) {
+                                        Ok((tw30, tw60, _ts)) => {
+                                            if !gate_allow(&side, tw30, tw60, ref_price,
+                                                           cfg.twap.trend_eps, cfg.twap.use_ref_cross) {
+                                                set_miss_reason(&mut asset_to_ctx, &asset_id, MR_TWAP_FLIP);
+                                                tracing::info!(
+                                                    "twap gate blocked {cond} side={side} twap30={tw30:.2} twap60={tw60:.2} ref={ref_price:.2}",
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            set_miss_reason(&mut asset_to_ctx, &asset_id, MR_TWAP_UNAVAILABLE);
+                                            tracing::warn!("twap unavailable for {}: {e}", w.underlying);
+                                            continue;
+                                        }
+                                    }
+                                }
                                 // 实际成交受盘口最优卖价档深度封顶(book.best_ask_size);
                                 // 空盘口(ask_size <= 0)→ place_buy 返回 Err,不成交。
                                 let f = match pb.place_buy(&asset_id, &cond, cfg.strategy.max_size_per_window, ask, book.best_ask_size) {
