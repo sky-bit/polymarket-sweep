@@ -1,0 +1,154 @@
+"""订单生命周期状态机 + SQLite 持久化 + 崩溃恢复 + 幂等。单写者=本模块。"""
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+LIVE_ORDERS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS live_orders (
+  order_id TEXT PRIMARY KEY,
+  condition_id TEXT NOT NULL,
+  token_id TEXT NOT NULL,
+  side TEXT NOT NULL,
+  size REAL NOT NULL,
+  price REAL NOT NULL,
+  status TEXT NOT NULL,
+  filled_size REAL DEFAULT 0,
+  avg_price REAL DEFAULT 0,
+  tif TEXT NOT NULL,
+  entry_ts INTEGER NOT NULL,
+  updated_ts INTEGER NOT NULL
+);
+"""
+
+# 合法状态迁移(源 → 目标集合)
+_TRANSITIONS = {
+    "SUBMITTED": {"OPEN", "FILLED", "PARTIAL", "CANCELLED", "FAILED", "REFUNDED"},
+    "OPEN": {"FILLED", "PARTIAL", "CANCELLED", "FAILED"},
+    "PARTIAL": {"FILLED", "CANCELLED", "FAILED"},
+    "FILLED": set(),
+    "CANCELLED": set(),
+    "FAILED": set(),
+    "REFUNDED": set(),
+}
+_ACTIVE = {"SUBMITTED", "OPEN", "PARTIAL"}
+
+
+class DuplicateOrder(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class OrderRecord:
+    order_id: str
+    condition_id: str
+    token_id: str
+    side: str
+    size: float
+    price: float
+    status: str
+    filled_size: float
+    avg_price: float
+    tif: str
+    entry_ts: int
+    updated_ts: int
+
+
+def _row_to_record(row) -> OrderRecord:
+    return OrderRecord(*row)
+
+
+class OrderTracker:
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        conn = self._conn()
+        try:
+            conn.executescript(LIVE_ORDERS_SCHEMA)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def submit(self, condition_id: str, token_id: str, size: float, price: float,
+               tif: str, entry_ts: int) -> OrderRecord:
+        conn = self._conn()
+        try:
+            existing = conn.execute(
+                "SELECT * FROM live_orders WHERE condition_id=? AND status IN ('SUBMITTED','OPEN','PARTIAL')",
+                (condition_id,),
+            ).fetchone()
+            if existing:
+                raise DuplicateOrder(f"condition {condition_id} already has active order {existing['order_id']}")
+            order_id = f"{condition_id}-{entry_ts}"
+            conn.execute(
+                "INSERT INTO live_orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (order_id, condition_id, token_id, "BUY", size, price, "SUBMITTED", 0.0, 0.0, tif, entry_ts, entry_ts),
+            )
+            conn.commit()
+            return _row_to_record(conn.execute("SELECT * FROM live_orders WHERE order_id=?", (order_id,)).fetchone())
+        finally:
+            conn.close()
+
+    def update(self, order_id: str, **fields) -> OrderRecord:
+        conn = self._conn()
+        try:
+            row = conn.execute("SELECT * FROM live_orders WHERE order_id=?", (order_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"no order {order_id}")
+            cur = _row_to_record(row)
+            if "status" in fields:
+                nxt = fields["status"].upper()
+                if nxt not in _TRANSITIONS[cur.status]:
+                    raise ValueError(f"invalid transition {cur.status} -> {nxt}")
+            import time
+            sets = ", ".join(f"{k}=?" for k in fields) + ", updated_ts=?"
+            conn.execute(f"UPDATE live_orders SET {sets} WHERE order_id=?",
+                         (*fields.values(), int(time.time()), order_id))
+            conn.commit()
+            return _row_to_record(conn.execute("SELECT * FROM live_orders WHERE order_id=?", (order_id,)).fetchone())
+        finally:
+            conn.close()
+
+    def get(self, order_id: str) -> OrderRecord | None:
+        conn = self._conn()
+        try:
+            row = conn.execute("SELECT * FROM live_orders WHERE order_id=?", (order_id,)).fetchone()
+            return _row_to_record(row) if row else None
+        finally:
+            conn.close()
+
+    def open_for_condition(self, condition_id: str) -> OrderRecord | None:
+        conn = self._conn()
+        try:
+            row = conn.execute(
+                "SELECT * FROM live_orders WHERE condition_id=? AND status IN ('SUBMITTED','OPEN','PARTIAL')",
+                (condition_id,),
+            ).fetchone()
+            return _row_to_record(row) if row else None
+        finally:
+            conn.close()
+
+    def all_open(self) -> list[OrderRecord]:
+        conn = self._conn()
+        try:
+            rows = conn.execute("SELECT * FROM live_orders WHERE status IN ('SUBMITTED','OPEN','PARTIAL')").fetchall()
+            return [_row_to_record(r) for r in rows]
+        finally:
+            conn.close()
+
+    def reconcile_startup(self, fetcher: Callable[[str], str]) -> int:
+        """把 crash 遗留的 SUBMITTED 对账为 OPEN/FAILED。fetcher(order_id) -> 'OPEN'|'...'"""
+        n = 0
+        for rec in self.all_open():
+            if rec.status != "SUBMITTED":
+                continue
+            live = fetcher(rec.order_id)
+            self.update(rec.order_id, status="OPEN" if live == "OPEN" else "FAILED")
+            n += 1
+        return n
