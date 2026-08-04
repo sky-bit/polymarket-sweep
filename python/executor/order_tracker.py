@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -21,6 +23,9 @@ CREATE TABLE IF NOT EXISTS live_orders (
   entry_ts INTEGER NOT NULL,
   updated_ts INTEGER NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_live_orders_active_cond
+  ON live_orders(condition_id)
+  WHERE status IN ('SUBMITTED','OPEN','PARTIAL');
 """
 
 # 合法状态迁移(源 → 目标集合)
@@ -63,6 +68,8 @@ def _row_to_record(row) -> OrderRecord:
 class OrderTracker:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
+        # 单进程多线程(FastAPI uvicorn 线程池): submit/update 的 read-modify-write 用锁串行化
+        self._lock = threading.Lock()
         conn = self._conn()
         try:
             conn.executescript(LIVE_ORDERS_SCHEMA)
@@ -77,43 +84,48 @@ class OrderTracker:
 
     def submit(self, condition_id: str, token_id: str, size: float, price: float,
                tif: str, entry_ts: int) -> OrderRecord:
-        conn = self._conn()
-        try:
-            existing = conn.execute(
-                "SELECT * FROM live_orders WHERE condition_id=? AND status IN ('SUBMITTED','OPEN','PARTIAL')",
-                (condition_id,),
-            ).fetchone()
-            if existing:
-                raise DuplicateOrder(f"condition {condition_id} already has active order {existing['order_id']}")
-            order_id = f"{condition_id}-{entry_ts}"
-            conn.execute(
-                "INSERT INTO live_orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (order_id, condition_id, token_id, "BUY", size, price, "SUBMITTED", 0.0, 0.0, tif, entry_ts, entry_ts),
-            )
-            conn.commit()
-            return _row_to_record(conn.execute("SELECT * FROM live_orders WHERE order_id=?", (order_id,)).fetchone())
-        finally:
-            conn.close()
+        with self._lock:  # check-and-insert 原子化,防止同 condition 并发活单
+            conn = self._conn()
+            try:
+                existing = conn.execute(
+                    "SELECT * FROM live_orders WHERE condition_id=? AND status IN ('SUBMITTED','OPEN','PARTIAL')",
+                    (condition_id,),
+                ).fetchone()
+                if existing:
+                    raise DuplicateOrder(f"condition {condition_id} already has active order {existing['order_id']}")
+                order_id = f"{condition_id}-{entry_ts}"
+                try:
+                    conn.execute(
+                        "INSERT INTO live_orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (order_id, condition_id, token_id, "BUY", size, price, "SUBMITTED", 0.0, 0.0, tif, entry_ts, entry_ts),
+                    )
+                except sqlite3.IntegrityError as exc:  # 兜底: partial unique index 捕获并发/同entry_ts重复
+                    raise DuplicateOrder(f"condition {condition_id} already has active order (concurrent)") from exc
+                conn.commit()
+                return _row_to_record(conn.execute("SELECT * FROM live_orders WHERE order_id=?", (order_id,)).fetchone())
+            finally:
+                conn.close()
 
     def update(self, order_id: str, **fields) -> OrderRecord:
-        conn = self._conn()
-        try:
-            row = conn.execute("SELECT * FROM live_orders WHERE order_id=?", (order_id,)).fetchone()
-            if row is None:
-                raise KeyError(f"no order {order_id}")
-            cur = _row_to_record(row)
-            if "status" in fields:
-                nxt = fields["status"].upper()
-                if nxt not in _TRANSITIONS[cur.status]:
-                    raise ValueError(f"invalid transition {cur.status} -> {nxt}")
-            import time
-            sets = ", ".join(f"{k}=?" for k in fields) + ", updated_ts=?"
-            conn.execute(f"UPDATE live_orders SET {sets} WHERE order_id=?",
-                         (*fields.values(), int(time.time()), order_id))
-            conn.commit()
-            return _row_to_record(conn.execute("SELECT * FROM live_orders WHERE order_id=?", (order_id,)).fetchone())
-        finally:
-            conn.close()
+        with self._lock:  # read-modify-write 原子化
+            conn = self._conn()
+            try:
+                row = conn.execute("SELECT * FROM live_orders WHERE order_id=?", (order_id,)).fetchone()
+                if row is None:
+                    raise KeyError(f"no order {order_id}")
+                cur = _row_to_record(row)
+                if "status" in fields:
+                    nxt = fields["status"].upper()
+                    if nxt not in _TRANSITIONS[cur.status]:
+                        raise ValueError(f"invalid transition {cur.status} -> {nxt}")
+                    fields = {**fields, "status": nxt}  # 落库前归一化,保证 DB 内 status 全大写
+                sets = ", ".join(f"{k}=?" for k in fields) + ", updated_ts=?"
+                conn.execute(f"UPDATE live_orders SET {sets} WHERE order_id=?",
+                             (*fields.values(), int(time.time()), order_id))
+                conn.commit()
+                return _row_to_record(conn.execute("SELECT * FROM live_orders WHERE order_id=?", (order_id,)).fetchone())
+            finally:
+                conn.close()
 
     def get(self, order_id: str) -> OrderRecord | None:
         conn = self._conn()

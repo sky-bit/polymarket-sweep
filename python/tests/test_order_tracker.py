@@ -1,6 +1,11 @@
-import sys, pathlib, pytest
+import pathlib
+import sys
+import threading
+
+import pytest
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from executor.order_tracker import OrderTracker, OrderRecord, DuplicateOrder
+from executor.order_tracker import OrderTracker, DuplicateOrder
 
 
 @pytest.fixture()
@@ -42,3 +47,47 @@ def test_all_open_and_open_for_condition(tracker):
     assert len(tracker.all_open()) == 1
     assert tracker.open_for_condition("c1") is None
     assert tracker.open_for_condition("c2").order_id == b.order_id
+
+def test_update_normalizes_status_to_uppercase(tracker):
+    rec = tracker.submit("c1", "t1", 100.0, 0.99, "FOK", 1700000000)
+    # 小写输入必须归一化后再落库
+    rec = tracker.update(rec.order_id, status="open")
+    assert rec.status == "OPEN"
+    assert tracker.get(rec.order_id).status == "OPEN"  # DB 里存大写
+    # 归一化后的值可继续做合法迁移(旧 bug: 存小写 → 下次 _TRANSITIONS[cur.status] 抛 KeyError)
+    rec = tracker.update(rec.order_id, status="filled", filled_size=100.0, avg_price=0.99)
+    assert rec.status == "FILLED"
+    # FILLED 为终态: REDEEMED 式迁移应为干净的 ValueError,绝不是 KeyError
+    with pytest.raises(ValueError):
+        tracker.update(rec.order_id, status="redeemed")
+
+def test_submit_concurrent_same_condition_single_active(tracker):
+    N = 8
+    ok, dup, unexpected = [], [], []
+    guard = threading.Lock()
+
+    def worker(i):
+        try:
+            rec = tracker.submit("c_conc", "t1", 100.0, 0.99, "FOK", 1700000000 + i)
+            with guard:
+                ok.append(rec)
+        except DuplicateOrder as e:
+            with guard:
+                dup.append(e)
+        except Exception as e:  # noqa: BLE001 原始 IntegrityError 绝不能逃逸
+            with guard:
+                unexpected.append((type(e).__name__, str(e)))
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(N)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not unexpected, f"raw exceptions escaped: {unexpected}"
+    assert len(ok) == 1
+    assert len(dup) == N - 1
+    assert all(isinstance(e, DuplicateOrder) for e in dup)
+    actives = tracker.all_open()
+    assert len(actives) == 1
+    assert actives[0].condition_id == "c_conc"
