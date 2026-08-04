@@ -974,8 +974,15 @@ async fn main() -> Result<()> {
                     && (now - w.end_ts) <= SETTLE_LAG_S;
 
                 // 追踪 favorite 峰值卖价与方向(未成交窗口分析用:离 0.99 多近)。
-                if ask > w.peak_ask { w.peak_ask = ask; }
-                w.fav_side = Some(side.clone());
+                // `w` 是克隆,峰值变化时必须写回 asset_to_ctx,否则退役时读到的是初始值。
+                let peak_changed = ask > w.peak_ask;
+                if peak_changed { w.peak_ask = ask; }
+                if w.fav_side.as_deref() != Some(side.as_str()) {
+                    w.fav_side = Some(side.clone());
+                }
+                if peak_changed {
+                    asset_to_ctx.insert(asset_id.clone(), (cond.clone(), w.clone(), side.clone()));
+                }
 
                 // 盘口事件计数日志:放在入场判定之前,保证冒烟测试可观测到收包(即使不在入场窗)。
                 if book_events <= 5 || book_events % 50 == 0 {
