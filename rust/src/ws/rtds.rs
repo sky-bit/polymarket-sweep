@@ -7,6 +7,35 @@ use std::time::Duration;
 
 const RTDS_WSS: &str = "wss://ws-live-data.polymarket.com";
 
+/// 共享 Chainlink 价格表 + 最后更新时刻(wall-clock unix 秒)。
+/// RTDS pump 每写入一条合法价格即经 `record` 刷新 `last_updated`;主循环据此做行情新鲜度
+/// 门控:经代理的 RTDS 同样可能"连而未静"(TCP/TLS/WS 存活但不再转发更新),价格 stale 时
+/// pre-end 双信号买盘必须以最近一次真实更新时刻判定跳过,而非拿数分钟前的价格确认方向。
+pub struct PriceState {
+    pub prices: HashMap<String, f64>,
+    /// 最近一次合法价格写入时刻(unix 秒);0 = 从未更新(启动即视为 stale,直到首条价格)。
+    pub last_updated: i64,
+}
+
+impl PriceState {
+    pub fn new() -> Self {
+        Self { prices: HashMap::new(), last_updated: 0 }
+    }
+
+    /// 记录一条合法价格并刷新 `last_updated`。供 pump 写入共享表与单测使用。
+    pub fn record(&mut self, sym: String, p: f64) {
+        self.prices.insert(sym, p);
+        self.last_updated = unix_now();
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// 清洗 RTDS 行情值:仅接受**有限且 > 0**的数值。解析失败 / 非有限(NaN, inf)/ <= 0
 /// (0.0 占位、负值等链上异常)一律返回 None —— 这类值不得进入共享价格表。
 fn clean_price(v: &Value) -> Option<f64> {
@@ -20,7 +49,7 @@ fn clean_price(v: &Value) -> Option<f64> {
 
 pub struct PriceFeed {
     ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    prices: Arc<Mutex<HashMap<String, f64>>>,
+    prices: Arc<Mutex<PriceState>>,
     wanted: Vec<String>,
     /// 上次对非法值告警的时刻(速率限制:每分钟至多一条)。
     last_invalid_warn: Option<std::time::Instant>,
@@ -28,7 +57,7 @@ pub struct PriceFeed {
 
 impl PriceFeed {
     /// 连接 RTDS WSS,复用调用方提供的共享价格表(重连场景:价格表须跨重连存活)。
-    pub async fn connect_shared(prices: Arc<Mutex<HashMap<String, f64>>>) -> Result<Self> {
+    pub async fn connect_shared(prices: Arc<Mutex<PriceState>>) -> Result<Self> {
         let ws = super::connect_wss(RTDS_WSS).await?;
         Ok(Self { ws, prices, wanted: Vec::new(), last_invalid_warn: None })
     }
@@ -69,7 +98,8 @@ impl PriceFeed {
                 // 方向信号误判;仅在价格合法时才写入。告警按分钟速率限制,避免刷屏。
                 match clean_price(&payload["value"]) {
                     Some(p) => {
-                        self.prices.lock().unwrap().insert(sym.to_string(), p);
+                        // 写入共享表并刷新 last_updated(行情新鲜度门控的依据)。
+                        self.prices.lock().unwrap().record(sym.to_string(), p);
                     }
                     None => {
                         let now = std::time::Instant::now();
@@ -91,7 +121,7 @@ impl PriceFeed {
 
 /// RTDS 后台泵循环(在独立 tokio 任务中运行):连接 → 订阅 → 持续 pump 直到出错/关闭,
 /// 然后指数退避(1s 起 ×2 封顶 30s)重连。共享价格表 `prices` 跨重连存活,永不返回。
-pub async fn rtds_loop(prices: Arc<Mutex<HashMap<String, f64>>>, symbols: Vec<String>) {
+pub async fn rtds_loop(prices: Arc<Mutex<PriceState>>, symbols: Vec<String>) {
     let mut backoff_s: u64 = 1;
     loop {
         match rtds_connect_and_pump(prices.clone(), &symbols).await {
@@ -105,7 +135,7 @@ pub async fn rtds_loop(prices: Arc<Mutex<HashMap<String, f64>>>, symbols: Vec<St
 
 /// 单次 RTDS 连接会话:connect(15s 超时)→ 订阅 → 持续 pump 直到出错/关闭。
 async fn rtds_connect_and_pump(
-    prices: Arc<Mutex<HashMap<String, f64>>>,
+    prices: Arc<Mutex<PriceState>>,
     symbols: &[String],
 ) -> Result<()> {
     let mut pf = tokio::time::timeout(Duration::from_secs(15), PriceFeed::connect_shared(prices))
@@ -136,6 +166,20 @@ mod tests {
         assert!((clean_price(&serde_json::json!(64000.5)).unwrap() - 64000.5).abs() < 1e-9);
         // 字符串数字也兼容(防御解析)
         assert!((clean_price(&serde_json::json!("123.45")).unwrap() - 123.45).abs() < 1e-9);
+    }
+
+    #[test]
+    fn price_state_records_and_stamps_last_updated() {
+        // PriceState::record 写入价格并刷新 last_updated;初始(从未更新)last_updated=0。
+        let mut st = PriceState::new();
+        assert_eq!(st.last_updated, 0);
+        assert!(st.prices.is_empty());
+        st.record("btc/usd".into(), 64000.5);
+        assert!((st.prices["btc/usd"] - 64000.5).abs() < 1e-9);
+        assert!(st.last_updated > 0, "last_updated must be stamped on first record");
+        let t = st.last_updated;
+        st.record("eth/usd".into(), 3000.0);
+        assert!(st.last_updated >= t);
     }
 
     #[test]

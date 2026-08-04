@@ -24,9 +24,10 @@ use rules::{GateResult, RiskState};
 use signal::{compute_signal, entry_gate, SignalDecision};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use store::{Fill, Store};
 use ws::market::{MarketEvent, MarketFeed};
-use ws::rtds::rtds_loop;
+use ws::rtds::{rtds_loop, PriceState};
 
 /// 结算滞后窗口:名义窗口结束后仍可能收到盘口与结算事件。实测 0.99 favorite 在名义
 /// 结束后 +22..+92s 出现(中位 +31.5s),故 SETTLE_LAG_S 取 95 覆盖该尾部;此窗口内仍可买
@@ -35,11 +36,34 @@ use ws::rtds::rtds_loop;
 /// 常驻 signal::entry_gate(REF_MIN_LEAD_S / REF_MAX_LAG_S),统一判定。)
 const SETTLE_LAG_S: i64 = 95;
 
+/// 盘口数据新鲜度看门狗(audit P1 "data freshness 门控",实测确认):CLOB market WSS 经代理会
+/// 退化为"连而未静"—— TCP/TLS/WS 全部存活、recv() 无错无 None、也无任何事件,仅靠 recv 错误
+/// 触发的 M2 重连永远无法检测。超过此秒数无 book 事件即强制走与 recv 错误相同的退避重连。
+const STALE_FEED_TIMEOUT: i64 = 120;
+/// 看门狗探测节奏:远小于 STALE_FEED_TIMEOUT,保证发现延迟有界(约 超时 + 间隔)。
+const STALE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+/// Chainlink 行情新鲜度门控:RTDS 价格超过此秒数未更新时,pre-end 双信号确认依赖 stale 行情,
+/// 跳过 pre-end 买盘;post-end 盘口信任买不依赖 Chainlink,不受门控。
+const STALE_PRICE_TIMEOUT: i64 = 180;
+
 fn now_ts() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// 盘口数据新鲜度判定(纯函数,便于单测):`now - last_book_ts > timeout` 视为 stale。
+/// 边界:恰好等于 timeout 时视为仍未 stale(允许整秒静默),超过才强制重连。
+/// `saturating_sub` 防御时钟异常(last_book_ts 在未来 → 不 stale,避免重连风暴)。
+fn feed_stale(now: i64, last_book_ts: i64, timeout: i64) -> bool {
+    now.saturating_sub(last_book_ts) > timeout
+}
+
+/// Chainlink 行情新鲜度判定(纯函数,便于单测):`now - last_rtds_ts > timeout` 视为 stale。
+/// 语义同 `feed_stale`;RTDS 侧只做买盘门控(不强制重连 pump),恢复新鲜后自动重新启用。
+fn prices_stale(now: i64, last_rtds_ts: i64, timeout: i64) -> bool {
+    now.saturating_sub(last_rtds_ts) > timeout
 }
 
 /// 结算现金记账(纯函数):输入**买入前**的现金余额,返回结算后的现金余额。
@@ -288,7 +312,9 @@ async fn main() -> Result<()> {
     // 4) 订阅 RTDS Chainlink 行情(后台 pump 写共享价格表)。pump 循环自身指数退避
     //    重连(1s ×2 封顶 30s),共享价格表 `prices` 跨重连存活;连接失败不阻塞主循环。
     let syms: Vec<String> = cfg.market.underlyings.iter().map(|u| symbol_for(u)).collect();
-    let prices: Arc<Mutex<HashMap<String, f64>>> = Arc::new(Mutex::new(HashMap::new()));
+    // 共享 Chainlink 价格表 + 最后更新时刻(PriceState):RTDS pump 写入即刷新 last_updated,
+    // 供行情新鲜度门控使用(见 loop 内 pre-end 买盘前的 prices_stale 判定)。
+    let prices: Arc<Mutex<PriceState>> = Arc::new(Mutex::new(PriceState::new()));
     tracing::info!("spawning RTDS pump loop for [{}]", syms.join(", "));
     tokio::spawn(rtds_loop(prices.clone(), syms));
 
@@ -306,21 +332,47 @@ async fn main() -> Result<()> {
     let mut resolutions: u64 = 0;
     // 滚动重试节流:gamma 尚未创建新窗口市场时,避免每事件高频重试。
     let mut last_roll_attempt_ts: i64 = 0;
+    // 盘口数据新鲜度看门狗:last_book_ts 在每条 Book 事件刷新;stale_tick 周期性唤醒探测
+    // (见 loop 内 select!)。启动时视为 fresh,首个探测在完整间隔后才触发。
+    let mut stale_tick = tokio::time::interval(STALE_CHECK_INTERVAL);
+    stale_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    stale_tick.tick().await;
+    let mut last_book_ts: i64 = now_ts();
 
     loop {
-        let ev = match feed.recv().await {
-            Ok(Some(ev)) => ev,
-            Ok(None) => {
-                // WSS 关闭:不退出 —— 指数退避重连并重新订阅当前全部资产。
-                // 交易状态(asset_to_ctx/ref_captured_at/bought/risk)按 asset 键存于 main 侧,跨重连存活。
-                tracing::warn!("market WSS recv returned None (connection closed); reconnecting with backoff");
-                feed = reconnect_market_feed(&asset_to_ctx).await;
-                continue;
-            }
-            Err(e) => {
-                // WSS 协议/IO 错误(如 `Connection reset without closing handshake`):同样不退出,退避重连。
-                tracing::warn!("market WSS recv error: {e}; reconnecting with backoff");
-                feed = reconnect_market_feed(&asset_to_ctx).await;
+        // 盘口数据新鲜度看门狗(audit P1 "data freshness 门控",实测确认):CLOB WSS 经代理会
+        // 退化为"连而未静"—— TCP/TLS/WS 存活、recv() 无错无 None、也无任何事件,M2 仅按 recv
+        // 错误重连永远触发不了。select! 让 stale_tick 在 recv() 阻塞期间周期性唤醒:
+        // STALE_FEED_TIMEOUT 内无 book 事件即强制走与 recv 错误相同的退避重连路径。
+        let ev = tokio::select! {
+            ev = feed.recv() => match ev {
+                Ok(Some(ev)) => ev,
+                Ok(None) => {
+                    // WSS 关闭:不退出 —— 指数退避重连并重新订阅当前全部资产。
+                    // 交易状态(asset_to_ctx/ref_captured_at/bought/risk)按 asset 键存于 main 侧,跨重连存活。
+                    tracing::warn!("market WSS recv returned None (connection closed); reconnecting with backoff");
+                    feed = reconnect_market_feed(&asset_to_ctx).await;
+                    last_book_ts = now_ts();
+                    continue;
+                }
+                Err(e) => {
+                    // WSS 协议/IO 错误(如 `Connection reset without closing handshake`):同样不退出,退避重连。
+                    tracing::warn!("market WSS recv error: {e}; reconnecting with backoff");
+                    feed = reconnect_market_feed(&asset_to_ctx).await;
+                    last_book_ts = now_ts();
+                    continue;
+                }
+            },
+            _ = stale_tick.tick() => {
+                let now = now_ts();
+                if feed_stale(now, last_book_ts, STALE_FEED_TIMEOUT) {
+                    tracing::warn!(
+                        "stale market feed (no book events for {}s); forcing reconnect",
+                        now.saturating_sub(last_book_ts),
+                    );
+                    feed = reconnect_market_feed(&asset_to_ctx).await;
+                    last_book_ts = now_ts();
+                }
                 continue;
             }
         };
@@ -343,6 +395,7 @@ async fn main() -> Result<()> {
         match ev {
             MarketEvent::Book { asset_id, book } => {
                 book_events += 1;
+                last_book_ts = now; // 数据新鲜度看门狗:任何 book 事件都证明 feed 仍活跃。
                 let Some((cond, mut w, side)) = asset_to_ctx.get(&asset_id).cloned() else { continue };
 
                 // 共享基准价捕获:同一 (underlying, window_start) 的 up/down 两个 asset 共用同一个
@@ -360,7 +413,7 @@ async fn main() -> Result<()> {
                         }
                         None => {
                             let sym = symbol_for(&w.underlying);
-                            if let Some(p) = prices.lock().unwrap().get(&sym).copied() {
+                            if let Some(p) = prices.lock().unwrap().prices.get(&sym).copied() {
                                 w.reference_price = Some(p);
                                 window_refs.insert(ref_key, (p, now));
                                 ref_captured_at.insert(asset_id.clone(), now);
@@ -388,19 +441,36 @@ async fn main() -> Result<()> {
                 }
                 // 每 200 个盘口事件打印一次 RTDS 行情快照,验证 Chainlink 价格确实在流入。
                 if book_events % 200 == 0 {
-                    let p = prices.lock().unwrap();
-                    let snap: Vec<String> = p.iter().map(|(k, v)| format!("{k}={v:.1}")).collect();
+                    let ps = prices.lock().unwrap();
+                    let snap: Vec<String> = ps.prices.iter().map(|(k, v)| format!("{k}={v:.1}")).collect();
                     tracing::info!("rtds prices snapshot: {}", snap.join(", "));
                 }
 
-                let (Some(ref_price), Some(cl_now)) = (
-                    w.reference_price,
-                    prices.lock().unwrap().get(&symbol_for(&w.underlying)).copied(),
-                ) else { continue };
+                let (ref_price, cl_now, prices_last_updated) = {
+                    let ps = prices.lock().unwrap();
+                    (
+                        w.reference_price,
+                        ps.prices.get(&symbol_for(&w.underlying)).copied(),
+                        ps.last_updated,
+                    )
+                };
+                let (Some(ref_price), Some(cl_now)) = (ref_price, cl_now) else { continue };
 
                 // 入场窗:最后一小段结束前 + 结算滞后的结束后一小段(含"已过名义结束"的买入)。
                 if !entry_ok { continue; }
                 if w.bought { continue; }
+
+                // 行情新鲜度门控(RTDS 侧,audit P1 "data freshness 门控"):Chainlink 价格
+                // 超过 STALE_PRICE_TIMEOUT 未更新时,pre-end 双信号确认依赖 stale 行情(方向
+                // 可能已反)→ 整窗跳过 pre-end 买入;post-end(now > end_ts)盘口信任买不依赖
+                // Chainlink,照常放行。行情恢复新鲜后自动重新启用。
+                if now <= w.end_ts && prices_stale(now, prices_last_updated, STALE_PRICE_TIMEOUT) {
+                    tracing::warn!(
+                        "stale chainlink prices (last updated {}s ago); skipping pre-end buys",
+                        now.saturating_sub(prices_last_updated),
+                    );
+                    continue;
+                }
 
                 // 只买盘口 favorite(~price_min 的高价边,唯一可被此区间命中的一侧);低价边(败者,~0.01)
                 // 即使 chainlink 误判也绝不买。同时要求基准价足够早捕获(见 signal::entry_gate)。
@@ -703,5 +773,36 @@ mod tests {
         assert!((cash_after_win - (10000.0 + pnl_win)).abs() < 1e-6); // 10001.0
         // 结算阶段只入账赎回价值:现金增量 = size(而非 pnl=1)。
         assert!((cash_after_win - b.cash()).abs() - f.size < 1e-6); // 10001 - 9901 = 100
+    }
+
+    // --- 数据新鲜度看门狗(audit P1 "data freshness 门控")判定层 ---
+    // 判定是纯函数(判定放 loop 内,重连/门控的接线靠实盘冒烟验证,见 watchdog-report)。
+
+    #[test]
+    fn feed_stale_boundaries() {
+        // 边界:恰好等于 timeout 不算 stale(允许整秒静默);超过才 stale;以下为 fresh。
+        assert!(!feed_stale(120, 0, 120));   // now - last == timeout:边界,不算 stale
+        assert!(!feed_stale(119, 0, 120));   // 差 1s:fresh
+        assert!(feed_stale(121, 0, 120));    // 超过 1s:stale → 触发强制重连
+        // last_book_ts 在未来(时钟异常)→ 不 stale,避免重连风暴。
+        assert!(!feed_stale(100, 200, 120));
+    }
+
+    #[test]
+    fn prices_stale_boundaries() {
+        // 与 feed_stale 同语义:恰好等于 timeout 不算 stale;超过才跳过 pre-end 买盘。
+        assert!(!prices_stale(180, 0, 180)); // 边界,不算 stale
+        assert!(!prices_stale(179, 0, 180)); // fresh
+        assert!(prices_stale(181, 0, 180));  // stale
+        assert!(!prices_stale(100, 300, 180)); // last 在未来 → 不 stale
+    }
+
+    #[test]
+    fn price_state_starts_stale_until_first_update() {
+        // 启动即 stale:last_updated=0,任何正常 now 都判定 prices stale,直到 RTDS 首条写入。
+        // 语义:RTDS 从未确认过行情前,pre-end 双信号买盘不应放行。
+        let st = PriceState::new();
+        assert_eq!(st.last_updated, 0);
+        assert!(prices_stale(now_ts(), st.last_updated, STALE_PRICE_TIMEOUT));
     }
 }
