@@ -29,7 +29,7 @@ def test_place_buy_full_fill():
 def test_place_buy_rejects_nonpositive():
     fake = FakeClobClient(book=[("0.99", 500.0)])
     ex = Executor(_cfg(), client=fake)
-    with pytest.raises(Exception):  # NumericError
+    with pytest.raises(Exception):  # OrderRejected (non-positive guard)
         ex.place_buy("token-1", -5.0, 0.99)
 
 def test_place_buy_reject_policy_raises():
@@ -43,3 +43,41 @@ def test_place_buy_quantizes_price_to_tick():
     ex = Executor(_cfg(), client=fake)
     r = ex.place_buy("token-1", 100.0, 0.999, tif="FOK")
     assert r["avg_price"] == 0.99  # 0.999 向下量化到 0.01 网格
+
+
+def test_contract_real_server_response_shapes():
+    # 锁定与真实 SDK v1.1.0 的响应契约,防止回归:
+    # - POST /order 返回 dict:orderID + 小写 status + matchedAmount/averagePrice
+    # - get_order_book 返回 dict(/book 解析 JSON),含 tick_size/asks
+    ex = Executor(_cfg(), client=FakeClobClient())
+    r = ex._normalize({"success": True, "orderID": "real-1", "status": "matched",
+                       "matchedAmount": "50.0", "averagePrice": "0.42"})
+    assert r == {"order_id": "real-1", "status": "FILLED", "filled_size": 50.0, "avg_price": 0.42}
+    # 未成交的小写 lifecycle 状态 → LIVE;零成交不算 fill
+    r2 = ex._normalize({"success": True, "orderID": "real-2", "status": "live"})
+    assert r2 == {"order_id": "real-2", "status": "LIVE", "filled_size": 0.0, "avg_price": 0.0}
+    # dict 版 order book → tick + asks 直接可用
+    fake = FakeClobClient(book=[("0.99", "500.0")], tick_size="0.01")
+    ex2 = Executor(_cfg(), client=fake)
+    tick, asks = ex2.get_order_book("token-1")
+    assert tick == "0.01"
+    assert asks == [("0.99", 500.0)]
+    assert ex2._tick("token-1") == "0.01"
+
+def test_contract_sdk_polyexception_translated_to_orderrejected():
+    # 真实 SDK 的 FOK 拒绝是 PolyApiException(非 200 → http helper 抛出),必须翻译为 OrderRejected
+    from py_clob_client_v2.exceptions import PolyApiException
+    class _RejectingClient(FakeClobClient):
+        def create_and_post_order(self, order_args, options=None, order_type=None, post_only=False, defer_exec=False):
+            raise PolyApiException(error_msg="fok zero-fill")
+    ex = Executor(_cfg(), client=_RejectingClient(book=[("0.99", 10.0)]))
+    with pytest.raises(OrderRejected):
+        ex.place_buy("token-1", 100.0, 0.99)
+
+def test_contract_balance_and_positions_shapes():
+    # 真实路径:余额 = get_balance_allowance(COLLATERAL) → {balance, allowance};
+    # 仓位 = 底层 /data/positions → {data, next_cursor}
+    fake = FakeClobClient()
+    ex = Executor(_cfg(), client=fake)
+    assert ex.get_balance() == {"balance": "10000.0", "allowance": "10000.0"}
+    assert ex.get_positions() == {"data": [], "next_cursor": "MA=="}

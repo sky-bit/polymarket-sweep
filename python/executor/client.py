@@ -10,7 +10,19 @@ class OrderRejected(Exception):
 
 
 class FakeClobClient:
-    """与真实 ClobClient 面同构的测试双(仅覆盖本骨架用到的面)。"""
+    """与 py-clob-client-v2 v1.1.0 的 ClobClient 面同构的测试双(仅覆盖 Executor 用到的面)。
+
+    关键契约与真实 SDK 对齐,而非自定义:
+    - get_order_book(token_id) 返回 **dict**(真实 SDK 返回 /book 解析后的 JSON dict,
+      含 tick_size/asks/bids 等键,见 SDK utilities.parse_raw_orderbook_summary)。
+    - 认证方法是 create_or_derive_api_key(不是 create_or_derive_api_creds)。
+    - 余额走 get_balance_allowance → {"balance": str, "allowance": str}。
+    - 仓位走底层 HTTP _get("/data/positions") → {"data": [...], "next_cursor": str}
+      (SDK v1.1.0 无公开的 get_positions / get_asset_positions)。
+    - create_and_post_order 返回真实 POST /order 形状:orderID / 小写 status /
+      matchedAmount / averagePrice。
+    - fill_policy="reject" 抛 OrderRejected(真实路径由 SDK 的 PolyApiException 翻译而来)。
+    """
 
     def __init__(self, book=None, tick_size="0.01", neg_risk=True, fill_policy="full"):
         self.book = book or [("0.99", 1e9)]
@@ -18,8 +30,9 @@ class FakeClobClient:
         self.neg_risk = neg_risk
         self.fill_policy = fill_policy
         self.placed = []
+        self.host = "http://fake.local"
 
-    def create_or_derive_api_creds(self):
+    def create_or_derive_api_key(self, nonce=None):
         return object()
 
     def set_api_creds(self, _creds):
@@ -33,23 +46,36 @@ class FakeClobClient:
                             "order_type": getattr(order_type, "value", order_type) if order_type is not None else None})
         if self.fill_policy == "reject":
             raise OrderRejected("fok zero-fill (mock)")
-        return {"orderID": f"mock-{token}", "status": "matched", "matched": str(size),
-                "average_price": str(price)}
+        return {"success": True, "orderID": f"mock-{token}", "status": "matched",
+                "matchedAmount": str(size), "averagePrice": str(price)}
 
     def get_order_book(self, token_id):
-        class _B:
-            tick_size = self.tick_size
-            asks = [{"price": p, "size": s} for p, s in self.book]
-        return _B()
+        return {
+            "market": "mock-market",
+            "asset_id": token_id,
+            "timestamp": "0",
+            "last_trade_price": "0.0",
+            "min_order_size": "1.0",
+            "neg_risk": self.neg_risk,
+            "tick_size": self.tick_size,
+            "bids": [],
+            "asks": [{"price": p, "size": s} for p, s in self.book],
+            "hash": "",
+        }
 
     def get_neg_risk(self, token_id):
         return self.neg_risk
 
-    def get_balance(self):
-        return {"USDC": "10000.0", "currency": "USDC"}
+    def get_balance_allowance(self, params=None):
+        return {"balance": "10000.0", "allowance": "10000.0"}
 
-    def get_positions(self):
-        return {"positions": []}
+    def _l2_headers(self, method, endpoint, body=None, serialized_body=None):
+        return {}
+
+    def _get(self, endpoint, headers=None, params=None):
+        if endpoint.rstrip("/").endswith("/data/positions"):
+            return {"data": [], "next_cursor": "MA=="}
+        raise NotImplementedError(f"FakeClobClient._get does not stub {endpoint}")
 
     def cancel_order(self, payload):
         return {"success": True, "status": "cancelled"}
@@ -79,7 +105,7 @@ class Executor:
             client.set_api_creds(ApiCreds(api_key=self.cfg.api_key, api_secret=self.cfg.api_secret,
                                           api_passphrase=self.cfg.api_passphrase))
         else:
-            creds = client.create_or_derive_api_creds()
+            creds = client.create_or_derive_api_key()
             client.set_api_creds(creds)
         return client
 
@@ -88,7 +114,7 @@ class Executor:
 
     def _tick(self, token_id: str) -> str:
         if token_id not in self._tick_cache:
-            self._tick_cache[token_id] = self.client.get_order_book(token_id).tick_size
+            self._tick_cache[token_id] = self.client.get_order_book(token_id)["tick_size"]
         return self._tick_cache[token_id]
 
     def _neg(self, token_id: str) -> bool:
@@ -98,7 +124,7 @@ class Executor:
 
     def get_order_book(self, token_id):
         book = self.client.get_order_book(token_id)
-        return book.tick_size, [(a["price"], float(a["size"])) for a in book.asks]
+        return book["tick_size"], [(a["price"], float(a["size"])) for a in book["asks"]]
 
     def place_buy(self, token_id: str, size: float, price: float, tif: str = "FOK") -> dict:
         tick = self._tick(token_id)
@@ -107,22 +133,32 @@ class Executor:
         if q_size <= 0 or q_price <= 0:
             raise OrderRejected(f"non-positive order: size={q_size} price={q_price}")
         from py_clob_client_v2 import OrderArgs, OrderType, Side, PartialCreateOrderOptions
+        from py_clob_client_v2.exceptions import PolyException
         order_type = OrderType.FOK if tif == "FOK" else OrderType.FAK
-        resp = self.client.create_and_post_order(
-            order_args=OrderArgs(token_id=token_id, price=str(q_price), size=str(q_size), side=Side.BUY),
-            options=PartialCreateOrderOptions(tick_size=tick, neg_risk=self._neg(token_id)),
-            order_type=order_type,
-        )
+        try:
+            resp = self.client.create_and_post_order(
+                order_args=OrderArgs(token_id=token_id, price=str(q_price), size=str(q_size), side=Side.BUY),
+                options=PartialCreateOrderOptions(tick_size=tick, neg_risk=self._neg(token_id)),
+                order_type=order_type,
+            )
+        except OrderRejected:
+            raise
+        except PolyException as exc:
+            # 真实 SDK:非 200(FOK 拒绝等)抛 PolyApiException;签名/参数校验失败抛 PolyException。
+            # 计划其余部分统一以 OrderRejected 作为拒绝信号。
+            raise OrderRejected(str(exc)) from exc
         return self._normalize(resp)
 
     def _normalize(self, resp: dict) -> dict:
         if isinstance(resp, dict) and resp.get("error"):
             raise OrderRejected(str(resp["error"]))
+        if isinstance(resp, dict) and resp.get("success") is False:
+            raise OrderRejected(str(resp.get("errorMsg") or resp.get("error") or "order rejected"))
         order_id = (resp or {}).get("orderID") or (resp or {}).get("order_id") or (resp or {}).get("id")
         if not order_id:
             raise OrderRejected(f"no order id in response: {resp!r}")
-        filled = float((resp or {}).get("matched") or (resp or {}).get("filled") or 0.0)
-        avg = float((resp or {}).get("average_price") or 0.0)
+        filled = float((resp or {}).get("matchedAmount") or (resp or {}).get("matched") or (resp or {}).get("filled") or 0.0)
+        avg = float((resp or {}).get("averagePrice") or (resp or {}).get("average_price") or 0.0)
         status = (resp or {}).get("status", "FILLED" if filled > 0 else "LIVE")
         status = status.upper()
         if status == "MATCHED":
@@ -134,7 +170,17 @@ class Executor:
         return self.client.cancel_order(OrderPayload(orderID=order_id))
 
     def get_balance(self) -> dict:
-        return self.client.get_balance()
+        from py_clob_client_v2 import AssetType, BalanceAllowanceParams
+        return self.client.get_balance_allowance(
+            BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
+        )
 
     def get_positions(self) -> dict:
-        return self.client.get_positions()
+        # SDK v1.1.0 无公开 positions 方法;走其底层 HTTP 打 /data/positions(与
+        # get_trades/get_open_orders 同族的 L2 data 端点)。返回 {"data": [...], "next_cursor": ...}。
+        client = self.client
+        return client._get(
+            f"{client.host}/data/positions",
+            headers=client._l2_headers("GET", "/data/positions"),
+            params={"next_cursor": "MA=="},
+        )
