@@ -22,10 +22,10 @@
 
 | ID | 项 | 描述 | 工作量 | 状态 |
 |---|---|---|---|---|
-| P0-01 | 孤儿结算恢复 | 断连错过的 `market_resolved` 不再盲目退款,改为结算窗过期后查 gamma `outcomePrices` 补真实结果 | 0.5d | ⬜ |
-| P0-02 | 权益曲线买入点入账 | 买入扣现金也记入 sim_pnl,消除看板权益曲线毛刺 | 0.25d | ⬜ |
-| P0-03 | 重启状态恢复 | positions/risk(daily_pnl/cooldown)/窗口状态持久化到 DB,重启重建;恢复失败 fail closed | 1d | 🔶 仅 cash |
-| P0-04 | kill switch | 紧急停止机制(文件/信号触发停单停连) | 0.5d | ⬜ |
+| P0-01 | 孤儿结算恢复 | 断连错过的 `market_resolved` 不再盲目退款,改为结算窗过期后查 CLOB `/markets/{condition_id}` 补真实结果(赢+size/输+0/查不到退款) | 0.5d | ✅ |
+| P0-02 | 权益曲线买入点入账 | 买入扣现金也记入 sim_pnl,消除看板权益曲线毛刺 | 0.25d | ✅ |
+| P0-03 | 重启状态恢复 | positions/risk(daily_pnl/cooldown)持久化到 DB,重启重建;OPEN 行存在但恢复失败 → fail closed 停开仓 | 1d | ✅ |
+| P0-04 | kill switch | STOP 文件 + Ctrl+C,触发后保存风控快照并优雅退出 | 0.5d | ✅ |
 
 ## Phase 1 · 执行层(最大缺口,约占切换工作量 60%)
 
