@@ -2,12 +2,29 @@
 //
 // Writes fills / signals / positions into the shared `sweep.db` (SQLite, WAL).
 // Table + column names are the Python<->Rust contract and match
-// `python/data/db.py` exactly. The tables already exist (created by the Python
-// side), so this module only writes rows — no schema-creation script here.
+// `python/data/db.py` exactly. Most tables already exist (created by the Python
+// side), so this module only writes rows. The single exception is the small
+// `risk_state` table (P0-03 restart recovery): the bot owns that migration and
+// creates it idempotently in `Store::open`.
 
 use anyhow::Result;
 use rusqlite::Connection;
 use std::path::Path;
+
+/// A recovered OPEN position from `sim_positions` (P0-03 restart state).
+/// `window_end_ts` is derived from the latest BUY fill for the same
+/// condition_id (sim_fills.window_end_ts) — the settle-window deadline the
+/// recovery needs to decide whether the position can still resolve live.
+#[derive(Debug, Clone)]
+pub struct OpenPosition {
+    pub condition_id: String,
+    pub asset: String,
+    pub side: String,
+    pub size: f64,
+    pub avg_price: f64,
+    pub opened_ts: i64,
+    pub window_end_ts: i64,
+}
 
 #[derive(Debug, Clone)]
 pub struct Fill {
@@ -35,6 +52,16 @@ impl Store {
         if p.to_string_lossy() != ":memory:" {
             conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         }
+        // P0-03: bot-owned migration for the small risk_state table (python does
+        // not create it). Single-row (id=1) snapshot of the in-memory RiskState.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS risk_state (
+               id INTEGER PRIMARY KEY CHECK(id = 1),
+               day INTEGER,
+               daily_pnl REAL,
+               cooldown_until INTEGER
+             );",
+        )?;
         Ok(Self { conn })
     }
 
@@ -138,6 +165,67 @@ impl Store {
             Err(e) => Err(e.into()),
         }
     }
+
+    // --- P0-03 restart-state recovery: risk_state 快照 + OPEN 持仓 ---
+
+    /// 持久化 RiskState 快照(单行 upsert,id=1)。事务内变体供 settle 原子提交使用;
+    /// `&self` 变体供 kill-switch / 测试独立调用,共用同一条 SQL。
+    pub fn save_risk_conn(conn: &Connection, day: i64, daily_pnl: f64, cooldown_until: i64) -> Result<()> {
+        conn.execute(
+            "INSERT INTO risk_state (id, day, daily_pnl, cooldown_until) VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET day = ?1, daily_pnl = ?2, cooldown_until = ?3",
+            rusqlite::params![day, daily_pnl, cooldown_until],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_risk(&self, day: i64, daily_pnl: f64, cooldown_until: i64) -> Result<()> {
+        Self::save_risk_conn(&self.conn, day, daily_pnl, cooldown_until)
+    }
+
+    /// 读取 RiskState 快照。无记录(从未 save)→ Ok(None)(全新会话,非错误);
+    /// 真正的 DB 错误 → Err(调用方据此 fail-closed)。
+    pub fn load_risk(&self) -> Result<Option<(i64, f64, i64)>> {
+        match self.conn.query_row(
+            "SELECT day, daily_pnl, cooldown_until FROM risk_state WHERE id = 1",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ) {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// 读取所有 status='OPEN' 的持仓(重启恢复用),并为每条补上窗口结束时刻:
+    /// 从同 condition_id 最近一条 BUY fill 的 window_end_ts 推导(该列由 BUY 路径写入)。
+    /// 无对应 fill 时 window_end_ts=0(调用方按"无法判定结算窗 → 保守处理")。
+    pub fn load_open_positions(&self) -> Result<Vec<OpenPosition>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.condition_id, p.asset, p.side, p.size, p.avg_price, p.opened_ts,
+                    COALESCE((SELECT f.window_end_ts FROM sim_fills f
+                              WHERE f.condition_id = p.condition_id AND f.side = 'BUY'
+                              ORDER BY f.ts DESC LIMIT 1), 0) AS window_end_ts
+             FROM sim_positions p
+             WHERE p.status = 'OPEN'
+             ORDER BY p.opened_ts ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(OpenPosition {
+                condition_id: r.get(0)?,
+                asset: r.get(1)?,
+                side: r.get(2)?,
+                size: r.get(3)?,
+                avg_price: r.get(4)?,
+                opened_ts: r.get(5)?,
+                window_end_ts: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -238,5 +326,56 @@ mod tests {
         store.record_pnl(1002, -3.0, 10002.0).unwrap();
         // 非空 -> 取 ts 最大行的 equity(1002 -> 10002.0)
         assert_eq!(store.last_equity().unwrap(), Some(10002.0));
+    }
+
+    // --- P0-03: risk_state snapshot + OPEN position recovery ---
+
+    // Store::open now creates the risk_state table itself (bot-owned migration),
+    // so these tests need only the python-owned position/fill tables.
+
+    const POSITIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sim_positions (
+      condition_id TEXT PRIMARY KEY,
+      asset TEXT, side TEXT, size REAL, avg_price REAL,
+      status TEXT, opened_ts INTEGER, resolved_ts INTEGER
+    );";
+
+    #[test]
+    fn risk_roundtrip_save_load() {
+        // risk_state 单行快照:save 写入,load 读回;再次 save(同日更新)upsert 而非新增行。
+        let store = Store::open(":memory:").unwrap();
+        // 无记录 → Ok(None)(全新会话,非错误)。
+        assert_eq!(store.load_risk().unwrap(), None);
+        store.save_risk(12345, -50.0, 1300).unwrap();
+        assert_eq!(store.load_risk().unwrap(), Some((12345, -50.0, 1300)));
+        // 同 id 更新:day 跨日重置后重存,行数仍为 1。
+        store.save_risk(12346, 10.0, 0).unwrap();
+        assert_eq!(store.load_risk().unwrap(), Some((12346, 10.0, 0)));
+        let n: i64 = store.conn.query_row("SELECT COUNT(*) FROM risk_state", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn load_open_positions_only_open_with_fill_window_end() {
+        let store = Store::open(":memory:").unwrap();
+        store.conn.execute_batch(POSITIONS_SCHEMA).unwrap();
+        store.conn.execute_batch(TEST_SCHEMA).unwrap(); // sim_fills
+        // 两条 OPEN + 一条已结算(WON):只返回 OPEN,window_end_ts 取自最近 BUY fill。
+        store.upsert_position("c_open_old", "tokA", "up", 100.0, 0.99, "OPEN", 100, 0).unwrap();
+        store.upsert_position("c_open_new", "tokB", "down", 50.0, 0.90, "OPEN", 200, 0).unwrap();
+        store.upsert_position("c_won", "tokC", "up", 10.0, 0.99, "WON", 300, 400).unwrap();
+        store.insert_fill(&Fill { ts: 100, condition_id: "c_open_old".into(), asset: "tokA".into(),
+            side: "BUY".into(), size: 100.0, price: 0.99, outcome: "up".into(), window_end_ts: 400 }).unwrap();
+        store.insert_fill(&Fill { ts: 200, condition_id: "c_open_new".into(), asset: "tokB".into(),
+            side: "BUY".into(), size: 50.0, price: 0.90, outcome: "down".into(), window_end_ts: 500 }).unwrap();
+
+        let open = store.load_open_positions().unwrap();
+        assert_eq!(open.len(), 2);
+        let by_asset: std::collections::HashMap<String, &OpenPosition> =
+            open.iter().map(|p| (p.asset.clone(), p)).collect();
+        assert!(by_asset.contains_key("tokA") && by_asset.contains_key("tokB"));
+        assert!(!by_asset.contains_key("tokC"));
+        assert_eq!(by_asset["tokA"].window_end_ts, 400);
+        assert_eq!(by_asset["tokB"].window_end_ts, 500);
+        assert_eq!(by_asset["tokA"].opened_ts, 100);
     }
 }

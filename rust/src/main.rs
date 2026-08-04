@@ -18,7 +18,7 @@ mod ws;
 
 use anyhow::Result;
 use broker::{paper::PaperBroker, Broker};
-use config::Config;
+use config::{Config, Strategy};
 use market_state::{parse_window, symbol_for, WindowState};
 use rules::{GateResult, RiskState};
 use signal::{compute_signal, entry_gate, SignalDecision};
@@ -45,6 +45,14 @@ const STALE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 /// Chainlink 行情新鲜度门控:RTDS 价格超过此秒数未更新时,pre-end 双信号确认依赖 stale 行情,
 /// 跳过 pre-end 买盘;post-end 盘口信任买不依赖 Chainlink,不受门控。
 const STALE_PRICE_TIMEOUT: i64 = 180;
+
+/// P0-01: 孤儿持仓结算恢复的 CLOB 解析超时。超时(或网络/解析失败)时回退到
+/// 当前盲退款(退回成本),不等死阻塞窗口滚动 —— 孤儿是少数、每窗最多几个。
+const ORPHAN_RESOLVE_TIMEOUT_S: u64 = 5;
+
+/// P0-04: kill-switch 停止文件路径(相对当前工作目录)。文件存在 → 优雅停机:
+/// 日志 KILL SWITCH、最后保存一次 risk 快照、退出。
+const STOP_FILE: &str = "STOP";
 
 fn now_ts() -> i64 {
     std::time::SystemTime::now()
@@ -77,6 +85,76 @@ fn settle_cash(cash: f64, size: f64, price: f64, won: bool) -> f64 {
     } else {
         cash - size * price
     }
+}
+
+/// 从 CLOB `/markets/{condition_id}`(或 gamma)响应中解析获胜 token id(纯函数)。
+/// `tokens_json` 是响应体 JSON;`outcomes` 是市场结果名数组(["Up","Down"]),用作
+/// outcomePrices 对齐时的交叉参照。兼容两种实测响应形态:
+///   - CLOB markets: `{"tokens":[{token_id, outcome, winner: bool}, ...]}`
+///     —— 结算后 winner=true 的那枚即胜者;也兼容每 token 标量 `outcomePrices`("1"/"0")。
+///   - gamma slug: 市场级 `clobTokenIds` + `outcomePrices`(JSON 数组字符串,
+///     与 outcomes 索引对齐)—— 取价格最大(≈1)的索引对应的 token id。
+/// 未解析(无 winner / 价格 0.5 持平)/ 解析失败 → None(调用方回退退款)。
+fn resolution_winner(tokens_json: &str, outcomes: &[String]) -> Option<String> {
+    use serde_json::Value;
+    let v: Value = serde_json::from_str(tokens_json).ok()?;
+    let tokens: Vec<Value> = v.get("tokens").and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    // 1) 每 token 显式信号:winner 布尔 = true,或标量 outcomePrices > 0.5。
+    for t in &tokens {
+        let tid = t.get("token_id").or_else(|| t.get("tokenId"))?.as_str()?;
+        if t.get("winner").and_then(Value::as_bool) == Some(true) {
+            return Some(tid.to_string());
+        }
+        if let Some(p) = t.get("outcomePrices").and_then(Value::as_str)
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            if p > 0.5 {
+                return Some(tid.to_string());
+            }
+        }
+    }
+
+    // 2) gamma 形态:市场级 outcomePrices + clobTokenIds(JSON 数组字符串,索引对齐)。
+    let prices_arr: Vec<String> = v.get("outcomePrices").and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let ids_arr: Vec<String> = v.get("clobTokenIds").and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    if !prices_arr.is_empty() && prices_arr.len() == ids_arr.len() {
+        if let Some((wi, wp)) = max_price_index(&prices_arr) {
+            if wp > 0.5 {
+                return ids_arr.get(wi).cloned();
+            }
+        }
+    }
+
+    // 3) outcome 名交叉参照:token 携带 outcome 名,价格数组与 `outcomes` 索引对齐。
+    if !prices_arr.is_empty() && prices_arr.len() == outcomes.len() {
+        if let Some((wi, wp)) = max_price_index(&prices_arr) {
+            if wp > 0.5 {
+                let want = outcomes.get(wi)?;
+                for t in &tokens {
+                    if t.get("outcome").and_then(Value::as_str) == Some(want.as_str()) {
+                        return t.get("token_id").or_else(|| t.get("tokenId"))?.as_str().map(String::from);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 返回价格数组中价格最大项的 (索引, 价格);空数组返回 None。
+fn max_price_index(prices: &[String]) -> Option<(usize, f64)> {
+    prices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.trim().parse::<f64>().ok().map(|p| (i, p)))
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
 }
 
 /// 单侧守卫判定(纯函数):同一 condition_id(up/down 两个 asset 共享同一 condition_id)是否
@@ -137,14 +215,41 @@ fn should_retain(now: i64, end_ts: i64, settle_lag_s: i64) -> bool {
     now <= end_ts + settle_lag_s
 }
 
-/// 滚动时 stale 旧窗口资产的三分类结果。
+/// P0-03: 重启恢复的 OPEN 持仓是否仍在可结算窗内(纯函数)。`end_ts<=0`(无法从
+/// fill 推导出窗口结束)→ 无法判定,保守返回 false(调用方按孤儿处理,解析/退款关闭)。
+fn position_still_settleable(now: i64, end_ts: i64, settle_lag_s: i64) -> bool {
+    end_ts > 0 && now <= end_ts + settle_lag_s
+}
+
+/// P0-04: kill-switch 停止文件检测(纯函数)。`STOP` 文件存在 → true,主循环优雅停机。
+fn stop_requested(stop_path: &str) -> bool {
+    std::path::Path::new(stop_path).exists()
+}
+
+/// 孤儿持仓:结算窗已过仍未收到 market_resolved 的持仓。P0-01 起不再盲目退款,
+/// 而是尝试经 CLOB 解析真实结果(赢 +size / 输 +0),失败才回退退款(size*price)。
+#[derive(Debug, Clone)]
+struct OrphanPosition {
+    asset: String,
+    condition_id: String,
+    side: String,
+    size: f64,
+    price: f64,
+    opened_ts: i64,
+    end_ts: i64,
+}
+
+/// 滚动时 stale 旧窗口资产的分类结果。
 struct RollStaleClass {
     /// 需退订并移出 ctx 的资产:结算窗已过且无持仓 / 已结算(bought 已被 settle 分支移除)/ 孤儿持仓。
     to_unsub: Vec<String>,
     /// 仍在结算窗内(`now <= end_ts + settle_lag_s`)→ 保留订阅与 ctx:
     /// 未买入的继续接收盘口以买入 post-end 0.99 favorite,已买入的继续收 market_resolved。
     retained: Vec<String>,
-    /// 孤儿持仓(结算窗过期仍未结算)的退款总额,调用方应 `cash += refund`。
+    /// 孤儿持仓明细(P0-01):调用方(roll_window)对每个孤儿解析真实结果入账。
+    orphans: Vec<OrphanPosition>,
+    /// 孤儿持仓的退款总额 = Σ size*price(纯逻辑层的**回退**口径,供测试断言;调用方
+    /// 不再直接 `cash += refund`,改走 orphans 的按结果入账,失败才用回退值)。
     refund: f64,
 }
 
@@ -162,6 +267,7 @@ fn classify_stale(
 ) -> RollStaleClass {
     let mut to_unsub = Vec::new();
     let mut retained = Vec::new();
+    let mut orphans = Vec::new();
     let mut refund = 0.0;
     for a in stale_assets {
         let end_ts = old_ctx.get(a).map(|(_, w, _)| w.end_ts).unwrap_or(0);
@@ -180,12 +286,24 @@ fn classify_stale(
             continue;
         }
         match bought.get(a).copied() {
-            Some((size, price, _opened_ts)) => {
+            Some((size, price, opened_ts)) => {
                 bought.remove(a);
                 refund += size * price;
                 to_unsub.push(a.clone());
+                // P0-01: 记录孤儿明细供调用方解析真实结果;`end_ts` 一并带上供日志/恢复判定。
+                if let Some((cond, w, side)) = old_ctx.get(a) {
+                    orphans.push(OrphanPosition {
+                        asset: a.clone(),
+                        condition_id: cond.clone(),
+                        side: side.clone(),
+                        size,
+                        price,
+                        opened_ts,
+                        end_ts: w.end_ts,
+                    });
+                }
                 tracing::warn!(
-                    "roll: settlement window expired for orphaned position {a} size={size} price={price:.3} end_ts={end_ts}; refunded cost",
+                    "roll: settlement window expired for orphaned position {a} size={size} price={price:.3} end_ts={end_ts}; recovering real outcome",
                 );
             }
             None => {
@@ -194,7 +312,72 @@ fn classify_stale(
             }
         }
     }
-    RollStaleClass { to_unsub, retained, refund }
+    RollStaleClass { to_unsub, retained, orphans, refund }
+}
+
+/// 经 CLOB `/markets/{condition_id}` 解析指定 condition 的获胜 token id(带 5s 超时)。
+/// 超时 / 网络错误 / 解析不出获胜者(未结算、0.5 持平)→ None,调用方回退退款。
+async fn fetch_resolution_winner(condition_id: &str) -> Option<String> {
+    let url = format!("https://clob.polymarket.com/markets/{condition_id}");
+    let body = tokio::time::timeout(
+        Duration::from_secs(ORPHAN_RESOLVE_TIMEOUT_S),
+        async {
+            let resp = reqwest::get(&url).await.ok()?;
+            resp.text().await.ok()
+        },
+    )
+    .await
+    .ok()??;
+    resolution_winner(&body, &["Up".into(), "Down".into()])
+}
+
+/// 结算一笔孤儿持仓(P0-01):优先经 CLOB 解析真实结果入账,失败回退退款。
+/// 记账口径与正常 settle 分支完全一致:
+///   赢 → `cash += size`(赎回 $1/股,净利 size*(1-price));
+///   输 → `cash += 0`(全损 -size*price);
+///   回退(解析不可用)→ `cash += size*price`(退回成本,PnL=0)。
+/// 三条路径都写 sim_pnl + SETTLE 信号 + upsert position,把 OPEN 行关掉,避免重启
+/// 恢复时把已处理的孤儿当 OPEN 重新结算(双记)。
+async fn settle_orphan(
+    store: &mut Store,
+    risk: &mut RiskState,
+    pb: &mut PaperBroker,
+    cfg: &Strategy,
+    now: i64,
+    op: &OrphanPosition,
+) {
+    // 解析结果只影响入账口径;fetch 失败时 `winner=None` → 走回退退款分支。
+    let winner = fetch_resolution_winner(&op.condition_id).await;
+    let (status, reason, cash_credit, realized) = match winner {
+        Some(w) if w == op.asset => {
+            tracing::info!("orphan {} won (recovered, winner={})", op.asset, w);
+            ("WON", "orphan-recovered", op.size, op.size * (1.0 - op.price))
+        }
+        Some(_) => {
+            tracing::info!("orphan {} lost (recovered)", op.asset);
+            ("LOST", "orphan-recovered", 0.0, -op.size * op.price)
+        }
+        None => {
+            tracing::warn!("orphan {} refunded cost {:.2}", op.asset, op.size * op.price);
+            ("REFUND", "orphan-refund", op.size * op.price, 0.0)
+        }
+    };
+    pb.cash += cash_credit;
+    let equity = pb.cash;
+    risk.record_result(now, realized, cfg);
+    let (rday, rpnl, rcool) = (risk.day, risk.daily_pnl, risk.cooldown_until);
+    let write_res = store.transaction(|conn| {
+        Store::record_pnl_conn(conn, now, realized, equity)?;
+        Store::save_risk_conn(conn, rday, rpnl, rcool)?;
+        Store::record_signal_conn(conn, now, &op.condition_id, &op.asset, "SETTLE",
+                                  op.price, 0.0, 0.0, status, reason)?;
+        Store::upsert_position_conn(conn, &op.condition_id, &op.asset, &op.side,
+                                    op.size, op.price, status, op.opened_ts, now)?;
+        Ok(())
+    });
+    if let Err(e) = write_res {
+        tracing::warn!("orphan settle writes failed (rolled back): {e}");
+    }
 }
 
 /// 滚动到下一个 5-min bucket:重发现新窗口市场 → 增量订阅新资产、退订旧资产 → 替换 ctx。
@@ -206,6 +389,8 @@ fn classify_stale(
 async fn roll_window(
     feed: &mut MarketFeed,
     cfg: &Config,
+    store: &mut Store,
+    risk: &mut RiskState,
     pb: &mut PaperBroker,
     old_ctx: &mut HashMap<String, (String, WindowState, String)>,
     ref_captured_at: &mut HashMap<String, i64>,
@@ -235,13 +420,10 @@ async fn roll_window(
             ref_captured_at.remove(a);
         }
     }
-    if cls.refund > 0.0 {
-        // 孤儿持仓从未结算,已扣的成本应退回,否则 paper equity 永久偏低。
-        pb.cash += cls.refund;
-        tracing::warn!(
-            "roll: refunded {:.2} cost of orphaned un-settled positions, cash={:.2}",
-            cls.refund, pb.cash(),
-        );
+    // P0-01: 孤儿持仓不再盲目退款 —— 逐笔经 CLOB 解析真实结果入账(赢 +size / 输 +0),
+    // 解析不可用才回退退款。每笔写 sim_pnl + 关掉 OPEN 行,与正常 settle 同口径。
+    for op in &cls.orphans {
+        settle_orphan(store, risk, pb, &cfg.strategy, now, op).await;
     }
     // 保留的未结算持仓继续留在 ctx(roll_assets 已把它们从 merged 剔除),持续收 market_resolved。
     for a in &cls.retained {
@@ -294,6 +476,96 @@ async fn reconnect_market_feed(
     }
 }
 
+/// P0-03: 为重启恢复的 OPEN 持仓重建 WindowState(放进 asset_to_ctx,使 settle 分支
+/// 能找到 condition/side 写 WON/LOST)。恢复的持仓已 `bought=true`,Book 分支不会再次
+/// 买入;underlying 仅用于 Book 分支的 Chainlink 符号(已跳过),故用占位符。
+fn window_for_recovered(end_ts: i64, side: &str) -> WindowState {
+    WindowState {
+        underlying: "recovered".into(),
+        minutes: 5,
+        start_ts: end_ts - 300,
+        end_ts,
+        reference_price: Some(0.99),
+        bought: true,
+        buy_side: Some(side.to_string()),
+        max_size: 0.0,
+    }
+}
+
+/// P0-03: 重启恢复会话状态 —— 从 DB 加载 OPEN 持仓 + risk 快照。
+///   - 仍在结算窗内(`end_ts + SETTLE_LAG_S`):重建 bought / bought_conditions / ctx,
+///     并补订阅这些 asset 以接收 market_resolved;
+///   - 已过结算窗:按孤儿处理(解析真实结果 / 退款),关闭 OPEN 行;
+///   - risk 快照存在则恢复 RiskState(day 跨日由 check() 自行重置)。
+/// 任一步骤失败 → Err,调用方 fail-closed(禁止新买入,等人工处理)。
+/// `window_end_ts` 由 store::load_open_positions 从最近 BUY fill 推导(文档见 store.rs)。
+async fn recover_session(
+    feed: &mut MarketFeed,
+    store: &mut Store,
+    pb: &mut PaperBroker,
+    risk: &mut RiskState,
+    cfg: &Strategy,
+    asset_to_ctx: &mut HashMap<String, (String, WindowState, String)>,
+    bought: &mut HashMap<String, (f64, f64, i64)>,
+    bought_conditions: &mut HashSet<String>,
+    now: i64,
+) -> Result<()> {
+    let open_positions = store.load_open_positions()?;
+    if open_positions.is_empty() {
+        tracing::info!("recover: no OPEN positions to recover");
+        return Ok(());
+    }
+    // 有 OPEN 持仓才需要 risk 快照保持一致;读失败 → Err → fail-closed。
+    let risk_row = store.load_risk()?;
+    if let Some((day, daily_pnl, cooldown_until)) = risk_row {
+        risk.day = day;
+        risk.daily_pnl = daily_pnl;
+        risk.cooldown_until = cooldown_until;
+        tracing::info!("recover: restored risk day={day} daily_pnl={daily_pnl:.2} cooldown_until={cooldown_until}");
+    }
+
+    let mut to_subscribe: Vec<String> = Vec::new();
+    for op in open_positions {
+        if position_still_settleable(now, op.window_end_ts, SETTLE_LAG_S) {
+            bought.insert(op.asset.clone(), (op.size, op.avg_price, op.opened_ts));
+            bought_conditions.insert(op.condition_id.clone());
+            asset_to_ctx.insert(
+                op.asset.clone(),
+                (op.condition_id.clone(), window_for_recovered(op.window_end_ts, &op.side), op.side.clone()),
+            );
+            to_subscribe.push(op.asset.clone());
+            tracing::info!(
+                "recover: resumed OPEN position {} size={} price={:.3} opened_ts={} (settleable until {})",
+                op.asset, op.size, op.avg_price, op.opened_ts, op.window_end_ts + SETTLE_LAG_S,
+            );
+        } else {
+            tracing::warn!(
+                "recover: OPEN position {} past settle window (end_ts={}); recovering real outcome",
+                op.asset, op.window_end_ts,
+            );
+            settle_orphan(store, risk, pb, cfg, now, &OrphanPosition {
+                asset: op.asset.clone(),
+                condition_id: op.condition_id.clone(),
+                side: op.side.clone(),
+                size: op.size,
+                price: op.avg_price,
+                opened_ts: op.opened_ts,
+                end_ts: op.window_end_ts,
+            })
+            .await;
+        }
+    }
+    if !to_subscribe.is_empty() {
+        tracing::info!("recover: subscribing {} resumed assets", to_subscribe.len());
+        if let Err(e) = feed.add_subscription(&to_subscribe).await {
+            // 订阅失败不致命:未订阅的已恢复持仓会在结算窗过期时走孤儿路径,
+            // 经 CLOB 解析真实结果,不丢失入账。
+            tracing::warn!("recover: failed to subscribe resumed assets: {e}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
@@ -336,6 +608,19 @@ async fn main() -> Result<()> {
     // 策略要求一窗只买单侧 favorite;settle/退款从 `bought` 移除持仓时**不**清出该 condition
     // (窗口唯一,结算后不会再次交易),故仅在成功买入时 insert。
     let mut bought_conditions: HashSet<String> = HashSet::new();
+    // P0-03: 重启恢复 —— 从 DB 恢复 OPEN 持仓 + risk 快照。任一不一致 → fail-closed:
+    // 记录 ERROR 并禁止新买入(settle/roll 照常跑,可把旧持仓收尾),直到人工处理。
+    let mut trading_enabled = true;
+    let recover_now = now_ts();
+    if let Err(e) = recover_session(
+        &mut feed, &mut store, &mut pb, &mut risk, &cfg.strategy,
+        &mut asset_to_ctx, &mut bought, &mut bought_conditions, recover_now,
+    ).await {
+        trading_enabled = false;
+        tracing::error!(
+            "P0-03 FAIL CLOSED: session recovery inconsistent ({e:#}); halting NEW trades until a human resolves it"
+        );
+    }
     let mut ref_captured_at: HashMap<String, i64> = HashMap::new(); // asset -> 基准价捕获时刻
     // (underlying, start_ts) -> (ref_price, captured_at):同一窗口 up/down 两 asset 共享同一
     // 基准价与捕获时刻(否则各自在略有不同的时刻 capture,方向基线不一致)。见 Book 分支。
@@ -350,6 +635,11 @@ async fn main() -> Result<()> {
     stale_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     stale_tick.tick().await;
     let mut last_book_ts: i64 = now_ts();
+    // P0-04: kill-switch 轮询节奏(STOP 文件 / Ctrl-C)。与看门狗共用节奏即可;
+    // 检测到停止文件才真正退出,平时只是每 tick 读一次文件是否存在。
+    let mut kill_tick = tokio::time::interval(STALE_CHECK_INTERVAL);
+    kill_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    kill_tick.tick().await;
 
     loop {
         // 盘口数据新鲜度看门狗(audit P1 "data freshness 门控",实测确认):CLOB WSS 经代理会
@@ -387,6 +677,28 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
+            // P0-04: kill switch。周期检查 CWD 下的 STOP 文件;存在即优雅停机:
+            // 日志 + 最后保存 risk 快照 + 明确退出码。
+            _ = kill_tick.tick() => {
+                if stop_requested(STOP_FILE) {
+                    tracing::error!("KILL SWITCH: STOP file detected; stopping gracefully");
+                    if let Err(e) = store.save_risk(risk.day, risk.daily_pnl, risk.cooldown_until) {
+                        tracing::warn!("final risk save failed: {e}");
+                    }
+                    println!("KILL SWITCH: {STOP_FILE} file detected; sweep-core exiting gracefully");
+                    std::process::exit(0);
+                }
+                continue;
+            }
+            // 优雅停机:Ctrl-C(SIGINT)。Windows 上无 SIGTERM,tokio ctrl_c 覆盖交互停止。
+            _ = tokio::signal::ctrl_c() => {
+                tracing::error!("SIGINT (Ctrl-C) received; stopping gracefully");
+                if let Err(e) = store.save_risk(risk.day, risk.daily_pnl, risk.cooldown_until) {
+                    tracing::warn!("final risk save failed: {e}");
+                }
+                println!("SIGINT received; sweep-core exiting gracefully");
+                std::process::exit(0);
+            }
         };
         let now = now_ts();
 
@@ -394,7 +706,7 @@ async fn main() -> Result<()> {
         let next_bucket_start = engine::bucket_start(now);
         if next_bucket_start != current_bucket_start && now - last_roll_attempt_ts >= 5 {
             last_roll_attempt_ts = now;
-            match roll_window(&mut feed, &cfg, &mut pb, &mut asset_to_ctx, &mut ref_captured_at, &mut window_refs, &mut bought, next_bucket_start).await {
+            match roll_window(&mut feed, &cfg, &mut store, &mut risk, &mut pb, &mut asset_to_ctx, &mut ref_captured_at, &mut window_refs, &mut bought, next_bucket_start).await {
                 Ok(true) => {
                     current_bucket_start = next_bucket_start;
                     tracing::info!("now trading bucket {next_bucket_start}");
@@ -499,6 +811,10 @@ async fn main() -> Result<()> {
 
                 match compute_signal(ask, cl_now, ref_price, cfg.strategy.price_min, &side, now, w.end_ts) {
                     SignalDecision::Buy { side } => {
+                        if !trading_enabled {
+                            // fail-closed(P0-03): 会话恢复不一致时不开新仓,直到人工处理。
+                            continue;
+                        }
                         match risk.check(&cfg.strategy, now, cfg.strategy.max_size_per_window) {
                             GateResult::Allow => {
                                 // 实际成交受盘口最优卖价档深度封顶(book.best_ask_size);
@@ -516,6 +832,10 @@ async fn main() -> Result<()> {
                                 if let Err(e) = store.transaction(|conn| {
                                     Store::record_signal_conn(conn, now, &cond, &asset_id, &side, ask, cl_now, ref_price, "BUY", "dual-confirm")?;
                                     Store::insert_fill_conn(conn, &fill)?;
+                                    // P0-02: 记录买入后的现金(equity 曲线在此真实下跌,realized=0)。
+                                    // P0-03: 写 OPEN 持仓行(重启恢复的持久化来源,含打开时刻)。
+                                    Store::record_pnl_conn(conn, f.ts, 0.0, pb.cash)?;
+                                    Store::upsert_position_conn(conn, &cond, &asset_id, &side, f.size, f.price, "OPEN", f.ts, 0)?;
                                     Ok(())
                                 }) {
                                     tracing::warn!("buy writes failed (rolled back): {e}");
@@ -565,6 +885,8 @@ async fn main() -> Result<()> {
                     // 找不到 ctx 时现金仍入账,仅跳过 db 侧写(理论上不发生)。
                     let write_res = store.transaction(|conn| {
                         Store::record_pnl_conn(conn, now, pnl, equity)?;
+                        // P0-03: 结算后持久化 risk 快照(与 pnl 同事务,保持一致)。
+                        Store::save_risk_conn(conn, risk.day, risk.daily_pnl, risk.cooldown_until)?;
                         match asset_to_ctx.get(asset_id) {
                             Some((cond, _, side)) => {
                                 let status = if pnl >= 0.0 { "WON" } else { "LOST" };
@@ -850,5 +1172,127 @@ mod tests {
         let st = PriceState::new();
         assert_eq!(st.last_updated, 0);
         assert!(prices_stale(now_ts(), st.last_updated, STALE_PRICE_TIMEOUT));
+    }
+
+    // --- P0-01: resolution_winner 解析 CLOB /markets/{condition_id} 响应 ---
+
+    #[test]
+    fn resolution_winner_finds_explicit_winner_flag() {
+        // CLOB 结算后形态:token.winner 布尔标出胜者。
+        let json = r#"{"closed":true,"tokens":[
+            {"token_id":"A","outcome":"Up","price":0,"winner":false},
+            {"token_id":"B","outcome":"Down","price":1,"winner":true}
+        ]}"#;
+        assert_eq!(resolution_winner(json, &["Up".into(), "Down".into()]), Some("B".into()));
+    }
+
+    #[test]
+    fn resolution_winner_finds_scalar_outcome_prices() {
+        // 每 token 标量 outcomePrices:"1" 为胜者。
+        let json = r#"{"tokens":[
+            {"token_id":"A","outcome":"Up","outcomePrices":"0"},
+            {"token_id":"B","outcome":"Down","outcomePrices":"1"}
+        ]}"#;
+        assert_eq!(resolution_winner(json, &[]), Some("B".into()));
+    }
+
+    #[test]
+    fn resolution_winner_gamma_aligned_arrays() {
+        // gamma 形态:市场级 clobTokenIds + outcomePrices(JSON 数组字符串,索引对齐 outcomes)。
+        let json = r#"{"conditionId":"c","clobTokenIds":"[\"A\",\"B\"]","outcomes":"[\"Up\",\"Down\"]","outcomePrices":"[\"0\",\"1\"]"}"#;
+        assert_eq!(resolution_winner(json, &["Up".into(), "Down".into()]), Some("B".into()));
+    }
+
+    #[test]
+    fn resolution_winner_outcome_name_cross_ref() {
+        // token 带 outcome 名 + 市场级 prices 数组与 outcomes 对齐 → 按获胜名回查 token_id。
+        let json = r#"{"outcomePrices":"[\"0\",\"1\"]","tokens":[
+            {"token_id":"A","outcome":"Up"},
+            {"token_id":"B","outcome":"Down"}
+        ]}"#;
+        assert_eq!(resolution_winner(json, &["Up".into(), "Down".into()]), Some("B".into()));
+    }
+
+    #[test]
+    fn resolution_winner_none_when_unresolved() {
+        // 未结算(0.5/0.5)或无 winner 标记 → None(调用方回退退款)。
+        let flat = r#"{"tokens":[
+            {"token_id":"A","outcomePrices":"0.5"},
+            {"token_id":"B","outcomePrices":"0.5"}
+        ]}"#;
+        assert_eq!(resolution_winner(flat, &[]), None);
+        let no_winner = r#"{"closed":true,"tokens":[
+            {"token_id":"A","outcome":"Up","winner":false},
+            {"token_id":"B","outcome":"Down","winner":false}
+        ]}"#;
+        assert_eq!(resolution_winner(no_winner, &["Up".into(), "Down".into()]), None);
+    }
+
+    #[test]
+    fn resolution_winner_malformed_returns_none() {
+        assert_eq!(resolution_winner("not json", &[]), None);
+        assert_eq!(resolution_winner("{}", &[]), None);
+        assert_eq!(resolution_winner(r#"{"tokens":"nope"}"#, &[]), None);
+    }
+
+    // --- P0-01: classify_stale 产出孤儿明细 ---
+
+    #[test]
+    fn classify_stale_emits_orphan_details_for_recovery() {
+        // orphan(end_ts=400,买过)结算窗过 → 进入 orphans 明细(携带 condition/side/end_ts),
+        // 供 roll_window 经 CLOB 解析真实结果;retained 仍在窗内不进 orphans。
+        let old = HashMap::from([
+            ("retained".into(), ("c1".to_string(), ws(200, Some(0.5), true), "up".to_string())),
+            ("orphan".into(), ("c2".to_string(), ws(100, Some(0.5), true), "up".to_string())),
+        ]);
+        let mut bought: HashMap<String, (f64, f64, i64)> = HashMap::from([
+            ("retained".into(), (250.0, 0.99, 470)),
+            ("orphan".into(), (100.0, 0.90, 430)),
+        ]);
+        let stale: Vec<String> = vec!["retained".into(), "orphan".into()];
+        let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
+        // retained: end_ts=500, 结算窗到 560(未过)→ 保留;orphan: end_ts=400 → 孤儿。
+        assert_eq!(cls.orphans.len(), 1);
+        let op = &cls.orphans[0];
+        assert_eq!(op.asset, "orphan");
+        assert_eq!(op.condition_id, "c2");
+        assert_eq!(op.size, 100.0);
+        assert_eq!(op.price, 0.90);
+        assert_eq!(op.opened_ts, 430);
+        assert_eq!(op.end_ts, 400);
+        // 回退口径仍按 size*price 给出(供测试/日志)。
+        assert!((cls.refund - 90.0).abs() < 1e-6);
+        assert!(!bought.contains_key("orphan"));
+        assert!(bought.contains_key("retained"));
+    }
+
+    // --- P0-03: 恢复的 OPEN 持仓是否仍可结算 ---
+
+    #[test]
+    fn position_still_settleable_within_window() {
+        assert!(position_still_settleable(154, 60, 95));  // 窗内
+        assert!(position_still_settleable(155, 60, 95));  // 边界 == end+lag
+    }
+
+    #[test]
+    fn position_still_settleable_past_or_unknown() {
+        assert!(!position_still_settleable(156, 60, 95)); // 窗已过
+        assert!(!position_still_settleable(1000, 0, 95)); // end_ts 未知(0)→ 保守不可结算
+    }
+
+    // --- P0-04: kill-switch 停止文件检测 ---
+
+    #[test]
+    fn stop_requested_detects_file_creation_and_removal() {
+        // 纯文件存在判定:不存在 → false;创建 → true;删除 → false。
+        let mut path = std::env::temp_dir();
+        path.push(format!("sweep-stop-test-{}.stp", std::process::id()));
+        let p = path.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&p); // 清理上次残留
+        assert!(!stop_requested(&p));
+        std::fs::write(&p, "stop").unwrap();
+        assert!(stop_requested(&p));
+        std::fs::remove_file(&p).unwrap();
+        assert!(!stop_requested(&p));
     }
 }
