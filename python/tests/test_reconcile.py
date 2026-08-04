@@ -83,3 +83,118 @@ def test_update_force_adopts_filled(tracker):
     rec = tracker.update(a.order_id, status="FILLED", exchange_order_id="ex1",
                          filled_size=100.0, avg_price=0.99, force=True)
     assert rec.status == "FILLED" and rec.exchange_order_id == "ex1"
+
+
+# ---- ReconciliationService ----
+
+from executor.reconcile import ReconciliationService
+
+
+def _svc(tmp_path, **fake_kw):
+    cfg = _cfg(tmp_path)
+    fake = FakeClobClient(**fake_kw)
+    ex = Executor(cfg, client=fake)
+    tr = OrderTracker(cfg.db_path)
+    return ReconciliationService(ex, tr), ex, fake, tr
+
+
+def test_startup_adopts_filled_by_exchange_id(tmp_path):
+    svc, ex, fake, tr = _svc(tmp_path)
+    a = tr.submit("c1", "t1", 100.0, 0.99, "FOK", 1)
+    tr.update(a.order_id, exchange_order_id="ex1")  # 保持 SUBMITTED,只补真实单号
+    fake.orders = {"ex1": {"id": "ex1", "asset_id": "t1", "status": "matched",
+                           "size_matched": "100", "price": "0.99"}}
+    rep = svc.reconcile_startup()
+    assert rep["adopted"] == 1
+    rec = tr.get(a.order_id)
+    assert rec.status == "FILLED" and rec.filled_size == 100.0
+
+
+def test_startup_unqueryable_exchange_id_reports_unresolved(tmp_path):
+    # 有真实单号但 get_order 查不到:无法区分"幽灵单"与"查询失败"→ 保守 unresolved,
+    # 保留原状态(fail-closed,交给上层停开仓),绝不误标 REFUNDED 释放条件。
+    svc, ex, fake, tr = _svc(tmp_path)
+    a = tr.submit("c1", "t1", 100.0, 0.99, "FOK", 1)
+    tr.update(a.order_id, status="OPEN", exchange_order_id="ghost")
+    fake.orders = {}
+    rep = svc.reconcile_startup()
+    assert rep["unresolved"] == 1
+    assert tr.get(a.order_id).status == "OPEN"
+
+
+def test_startup_adopts_by_token_when_no_exchange_id(tmp_path):
+    svc, ex, fake, tr = _svc(tmp_path)
+    a = tr.submit("c1", "t1", 100.0, 0.99, "FOK", 1)
+    tr.update(a.order_id, status="FAILED")  # 空 id → 歧义
+    fake.open_orders = [{"id": "ex1", "asset_id": "t1", "status": "matched",
+                         "price": "0.99", "original_size": "100", "size_matched": "100"}]
+    rep = svc.reconcile_startup()
+    assert rep["adopted"] == 1
+    rec = tr.get(a.order_id)
+    assert rec.status == "FILLED" and rec.exchange_order_id == "ex1"
+
+
+def test_startup_ambiguous_no_order_refunds(tmp_path):
+    svc, ex, fake, tr = _svc(tmp_path)
+    a = tr.submit("c1", "t1", 100.0, 0.99, "FOK", 1)
+    tr.update(a.order_id, status="FAILED")  # 空 id,CLOB 也没有该 token 订单
+    rep = svc.reconcile_startup()
+    assert rep["resolved_refunded"] == 1
+    assert tr.get(a.order_id).status == "REFUNDED"
+
+
+def test_startup_error_reports_unresolved(tmp_path):
+    svc, ex, fake, tr = _svc(tmp_path)
+    a = tr.submit("c1", "t1", 100.0, 0.99, "FOK", 1)
+    tr.update(a.order_id, status="OPEN", exchange_order_id="ex1")
+    fake.orders = {}  # get_order 会抛(找不到)
+    fake.open_orders = []  # 但这条有 exchange_order_id,不走 token 查
+    # get_order 抛 → 计入 unresolved
+    # 注意:FakeClobClient.get_order 对 ex1 抛 RuntimeError → reconcile 捕获 → errors
+    rep = svc.reconcile_startup()
+    assert rep["unresolved"] == 1
+    assert tr.get(a.order_id).status == "OPEN"  # 未改动(未知状态保留)
+
+
+def test_remote_orders_reported(tmp_path):
+    svc, ex, fake, tr = _svc(tmp_path)
+    fake.open_orders = [
+        {"id": "remote1", "asset_id": "t9", "status": "live", "price": "0.5",
+         "original_size": "10", "size_matched": "0"},
+    ]
+    remote = svc.reconcile_remote()
+    assert [o["id"] for o in remote] == ["remote1"]
+
+
+def test_refunded_condition_retradeable(tmp_path):
+    # 对账把歧义行标 REFUNDED 后,同 condition 可再次下单(app 幂等预检排除 REFUNDED)
+    from executor.app import create_app
+    from fastapi.testclient import TestClient
+    cfg = _cfg(tmp_path)
+    fake = FakeClobClient(book=[("0.99", 500.0)], fill_policy="full")
+    ex = Executor(cfg, client=fake)
+    tr = OrderTracker(cfg.db_path)
+    svc = ReconciliationService(ex, tr)
+    app = create_app(cfg, tr, ex, None, reconciliation=svc)
+    c = TestClient(app)
+    a = tr.submit("c1", "t1", 100.0, 0.99, "FOK", 1)
+    tr.update(a.order_id, status="REFUNDED", force=True)
+    r = c.post("/order", json={"condition_id": "c1", "token_id": "t1", "size": 100,
+                               "price": 0.99, "tif": "FOK", "entry_ts": 2})
+    assert r.status_code == 201  # REFUNDED 不拦,允许重试
+
+
+def test_app_reconcile_endpoint(tmp_path):
+    from executor.app import create_app
+    from fastapi.testclient import TestClient
+    cfg = _cfg(tmp_path)
+    fake = FakeClobClient()
+    ex = Executor(cfg, client=fake)
+    tr = OrderTracker(cfg.db_path)
+    svc = ReconciliationService(ex, tr)
+    a = tr.submit("c1", "t1", 100.0, 0.99, "FOK", 1)
+    tr.update(a.order_id, status="FAILED")
+    app = create_app(cfg, tr, ex, None, reconciliation=svc)
+    r = TestClient(app).post("/reconcile")
+    assert r.status_code == 200
+    assert r.json()["resolved_refunded"] == 1

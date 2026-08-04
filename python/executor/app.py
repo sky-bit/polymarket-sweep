@@ -8,10 +8,13 @@ from executor.client import Executor, OrderRejected
 from executor.config import ExecutorConfig
 from executor.numeric import to_decimal, NumericError
 from executor.order_tracker import DuplicateOrder, OrderTracker
+from executor.reconcile import ReconciliationService
 
 
 def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
-               executor: Executor, redemption) -> FastAPI:
+               executor: Executor, redemption, reconciliation: ReconciliationService | None = None) -> FastAPI:
+    if reconciliation is None:
+        reconciliation = ReconciliationService(executor, tracker)
     app = FastAPI(title="executor-sidecar")
 
     def _reject(reason: str, status: int = 400):
@@ -46,9 +49,11 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
             entry_ts = int(body.get("entry_ts", 0))
         except (TypeError, ValueError):
             _reject("entry_ts must be an integer", 422)
-        # 3️⃣ 预留预检:同 condition 任意状态已存在 → 409。先于任何真实下单,
+        # 3️⃣ 预留预检:同 condition 已有**非 REFUNDED** 记录 → 409。先于任何真实下单,
         #    串行重放(FILLED 后重发)与并发重复(不同 entry_ts)都在这被拦下。
-        if tracker.any_for_condition(condition_id) is not None:
+        #    REFUNDED = 对账确认"无仓位"的终态 → 不拦,允许零成交后重试。
+        _existing = tracker.any_for_condition(condition_id)
+        if _existing is not None and _existing.status != "REFUNDED":
             _reject(f"condition {condition_id} already has an order", 409)
         # 4️⃣ 盘口复核(fail-closed:价格/深度不符即拒,信任实时盘口而非 Rust 的 snapshot)
         try:
@@ -124,5 +129,10 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
     @app.post("/redeem/{condition_id}")
     def redeem(condition_id: str, body: dict | None = None):
         return redemption.redeem(condition_id, winner=(body or {}).get("winner"))
+
+    @app.post("/reconcile")
+    def reconcile():
+        """启动对账:Rust 在 sidecar 模式启动时调用;`unresolved>0` → Rust fail-closed 停开仓。"""
+        return reconciliation.reconcile_startup()
 
     return app

@@ -176,6 +176,17 @@ class OrderTracker:
         finally:
             conn.close()
 
+    def all_exchange_order_ids(self) -> set[str]:
+        """所有 tracker 行的真实 CLOB 单号(对账 remote 判定"已知"用)。"""
+        conn = self._conn()
+        try:
+            rows = conn.execute(
+                "SELECT exchange_order_id FROM live_orders WHERE exchange_order_id != ''"
+            ).fetchall()
+            return {r["exchange_order_id"] for r in rows}
+        finally:
+            conn.close()
+
     def all_open(self) -> list[OrderRecord]:
         conn = self._conn()
         try:

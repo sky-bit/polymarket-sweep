@@ -20,6 +20,7 @@ def main() -> int:
     from executor.client import Executor
     from executor.order_tracker import OrderTracker
     from executor.redemption import RedemptionService
+    from executor.reconcile import ReconciliationService
     from executor import app as app_mod
     import uvicorn
 
@@ -32,8 +33,16 @@ def main() -> int:
     tracker = OrderTracker(cfg.db_path)
     ex = Executor(cfg)
     red = RedemptionService(ex, tracker)
+    reconciliation = ReconciliationService(ex, tracker)
     ex.setup_auth()
-    app = app_mod.create_app(cfg, tracker, ex, red)
+    # 启动对账:崩溃遗留的 SUBMITTED/OPEN/PARTIAL + 歧义 FAILED 先对齐到 CLOB 真实状态。
+    # unresolved>0 = 存在无法确认的仓位 → Rust 侧会 fail-closed 停开仓。
+    try:
+        report = reconciliation.reconcile_startup()
+        print(f"startup reconcile: {report}", file=sys.stderr)
+    except Exception as e:  # noqa: BLE001
+        print(f"startup reconcile FAILED: {e}", file=sys.stderr)
+    app = app_mod.create_app(cfg, tracker, ex, red, reconciliation=reconciliation)
     uvicorn.run(app, host=args.host or cfg.sidecar_host, port=args.port or cfg.sidecar_port,
                 log_level="info")
     return 0
