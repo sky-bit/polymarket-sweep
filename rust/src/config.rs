@@ -92,6 +92,6 @@ mod tests {
         assert!(c.broker.mode == "paper" || c.broker.mode == "sidecar");
         assert!(c.strategy.price_min > 0.9);
         assert!(c.strategy.entry_window_s > 0);
-        assert!(c.strategy.max_size_per_window > 0);
+        assert!(c.strategy.max_size_per_window > 0.0);
     }
 }
