@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-import sys, pathlib, time, logging
+import sys, pathlib, time, logging, re
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from data import db, polymarket_api
 from data.monitor import TARGET
@@ -99,6 +99,77 @@ def paper_pnl():
     with db.connect() as conn:
         rows = conn.execute("SELECT ts, realized, equity FROM sim_pnl ORDER BY ts").fetchall()
     return [{"ts": r[0], "realized": r[1], "equity": r[2]} for r in rows]
+
+
+_PNL_RE = re.compile(r"pnl=(-?\d+(?:\.\d+)?)")
+
+
+def _product_label(underlying: object, minutes: object) -> str:
+    """'BTC'+5 -> 'BTC·5m'. NULL/empty underlying (pre-multi-product rows) -> '—'."""
+    if not underlying:
+        return "—"
+    if minutes:
+        return f"{underlying}·{int(minutes)}m"
+    return str(underlying)
+
+
+@app.get("/api/paper/ledger")
+def paper_ledger():
+    """Sweep Ledger: recent BUY + settle rows from `signals`, newest first (~20).
+
+    Product is derived from (underlying, minutes) -> "BTC·5m"; rows written before
+    the multi-product migration have NULL underlying and fall back to "—".
+    size/price/outcome come from `sim_fills` joined by condition_id (earliest fill
+    per condition, so a re-bought window does not duplicate). Settle pnl is parsed
+    from `reason` ("pnl=2.50") — that is the per-signal settled amount, whereas
+    sim_pnl.realized is aggregated per tick and is therefore not a reliable key.
+    """
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.ts, s.side, s.book_price, s.decision, s.reason, s.underlying, s.minutes,
+                   f.size, f.price, f.outcome
+            FROM signals s
+            LEFT JOIN (
+              SELECT condition_id, MIN(ts) AS mts FROM sim_fills GROUP BY condition_id
+            ) x ON x.condition_id = s.condition_id
+            LEFT JOIN sim_fills f ON f.condition_id = s.condition_id AND f.ts = x.mts
+            WHERE s.decision IN ('WON', 'LOST', 'BUY')
+            ORDER BY s.ts DESC, s.id DESC
+            LIMIT 20
+            """
+        ).fetchall()
+    out = []
+    for r in rows:
+        ts, side, book, decision, reason, underlying, minutes, size, price, outcome = r
+        settled = decision in ("WON", "LOST")
+        m = _PNL_RE.search(reason or "")
+        out.append({
+            "ts": ts,
+            "product": _product_label(underlying, minutes),
+            "action": "SETTLE" if settled else "BUY",
+            "side": outcome or (side if not settled else None),
+            "size": size,
+            "price": price if price is not None else book,
+            "outcome": outcome or None,
+            "pnl": float(m.group(1)) if m else None,
+            "status": decision if settled else None,
+        })
+    return out
+
+
+@app.get("/api/paper/missed")
+def paper_missed():
+    """Unfilled 5-min windows (missed_windows), newest first (~20)."""
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT window_start_ts, underlying, minutes, reason, ts "
+            "FROM missed_windows ORDER BY ts DESC, id DESC LIMIT 20"
+        ).fetchall()
+    return [
+        {"window_start_ts": r[0], "underlying": r[1], "minutes": r[2], "reason": r[3], "ts": r[4]}
+        for r in rows
+    ]
 
 
 @app.get("/")

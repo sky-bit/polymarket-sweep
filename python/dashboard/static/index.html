@@ -204,6 +204,29 @@ body{
 .l-amt{font-weight:700}
 .l-amt.win{color:var(--win)}
 .l-amt.loss{color:var(--loss)}
+.l-status{font-weight:700}
+.l-status.win{color:var(--win)}
+.l-status.loss{color:var(--loss)}
+.l-status.buy{color:var(--teal); font-weight:600}
+.l-product{
+  color:var(--teal); font-weight:600;
+  border:1px solid rgba(95,212,200,.35); background:rgba(95,212,200,.07);
+  padding:1px 7px; border-radius:3px; letter-spacing:.06em;
+  text-shadow:0 0 6px var(--tealGlow);
+}
+.l-side{color:var(--muted); font-size:11px; text-transform:uppercase}
+.l-empty{color:var(--muted); text-align:center; padding:26px 10px; font-size:12px}
+.missed-row{
+  display:flex; align-items:center; gap:12px;
+  padding:6px 0; border-bottom:1px dashed var(--line); white-space:nowrap;
+}
+.missed-row:last-child{border-bottom:none}
+.missed-tag{
+  flex-shrink:0; font-size:9.5px; letter-spacing:.1em;
+  padding:2px 7px; border-radius:3px; border:1px solid rgba(232,184,75,.4);
+  color:var(--amber); background:rgba(232,184,75,.08);
+}
+.missed-reason{color:var(--muted); font-size:11px; min-width:0; overflow:hidden; text-overflow:ellipsis}
 .ledger-note{
   font-family:var(--mono); font-size:10px; color:var(--muted); opacity:.75;
   padding:0 16px 12px;
@@ -404,10 +427,19 @@ body{
   <section class="panel">
     <header class="panel-head">
       <h2>扫尾台账 · Sweep Ledger</h2>
-      <span class="tag demo" id="ledgerTag">示例</span>
+      <span class="tag live" id="ledgerTag">实时</span>
     </header>
-    <div class="ledger-body num" id="ledger" aria-live="polite" aria-label="扫尾台账,最近成交结算"></div>
-    <div class="ledger-note" id="ledgerNote">演示数据 · 非真实成交 · 模拟盘结算后自动切换为实时台账</div>
+    <div class="ledger-body num" id="ledger" aria-live="polite" aria-label="扫尾台账,最近买入与结算"></div>
+    <div class="ledger-note" id="ledgerNote">来自 signals 表 · BUY→结算全流程 · 产品为多品种 · 结算价走扫尾边缘(琥珀)</div>
+  </section>
+
+  <section class="panel">
+    <header class="panel-head">
+      <h2>未成交窗口 · Missed</h2>
+      <span class="panel-sub" id="missedSub">—</span>
+    </header>
+    <div class="ledger-body num" id="missed" aria-live="polite" aria-label="未成交窗口列表"></div>
+    <div class="ledger-note">整窗无交易的品种自动记录 · 每 5 分钟窗口一检</div>
   </section>
 </main>
 
@@ -530,16 +562,6 @@ var TOOLTIP = {
   padding:[6,10], textStyle:{color:C.ink, fontFamily:MONO, fontSize:11},
   extraCssText:'box-shadow:none;border-radius:4px;'
 };
-
-/* Inline demo ledger — clearly NOT real data. Swapped for derived rows
-   once /api/paper/pnl returns settle points (see renderLedger). */
-var DEMO_LEDGER = [
-  { time:'23:58:42', win:true,  label:'btc-up 250@', from:'0.990', to:'1.000', amount:2.50 },
-  { time:'23:53:07', win:true,  label:'eth-up 250@', from:'0.990', to:'1.000', amount:2.50 },
-  { time:'23:47:51', win:false, label:'sol-up 100@', from:'0.990', to:'0.000', amount:-99.00 },
-  { time:'23:42:19', win:true,  label:'btc-up 250@', from:'0.990', to:'1.000', amount:2.50 },
-  { time:'23:36:44', win:true,  label:'xrp-up 250@', from:'0.990', to:'1.000', amount:2.50 }
-];
 
 var bc = null, pc = null;
 var prev = {};
@@ -754,45 +776,89 @@ function renderPnl(p){
   }
 }
 
-/* ----- sweep ledger (signature: 0.990 -> 1.000 in amber) ----- */
-function rowHTML(r){
-  var tag = r.win ? '<span class="l-win">[WIN]</span>' : '<span class="l-loss">[LOSS]</span>';
-  var edge = r.from
-    ? '<span class="l-edge">' + r.from + '→' + r.to + '</span>'
-    : '<span class="l-edge">→' + r.to + '</span>';
-  var amt = (r.amount >= 0 ? '+' : '-') + Math.abs(r.amount).toFixed(2);
+/* ----- sweep ledger (real rows from /api/paper/ledger; product in teal,
+   sweep edge 0.990→1.000 kept in amber) ----- */
+function fmtSize(n){
+  var v = num(n);
+  if (!isFinite(v)) return '—';
+  if (Math.abs(v) >= 1000) return v.toLocaleString('en-US');
+  return String(parseFloat(v.toFixed(2)));
+}
+function ledgerRowHTML(r){
+  var time = fmtClock(parseTs(r.ts));
+  var prod = esc(r.product || '—');
+  var prodEl = '<span class="l-product" title="' + prod + '">' + prod + '</span>';
+  var side = r.side ? '<span class="l-side">' + esc(String(r.side)).toUpperCase() + '</span>' : '';
+  var size = r.size != null ? fmtSize(r.size) : null;
+  var price = r.price != null ? num(r.price).toFixed(3) : null;
+
+  if (r.action === 'BUY') {
+    return '<div class="ledger-row">' +
+      '<span class="l-time">' + time + '</span>' +
+      '<span class="l-status buy">[BUY]</span>' + prodEl + side +
+      (size != null && price != null ? '<span class="l-label">' + size + '@' + price + '</span>' : '') +
+      '</div>';
+  }
+  /* SETTLE */
+  var win = r.status === 'WON';
+  var tag = win ? '<span class="l-status win">[WON]</span>' : '<span class="l-status loss">[LOSS]</span>';
+  var to = win ? '1.000' : '0.000';
+  var edge = price != null
+    ? '<span class="l-edge">' + price + '→' + to + '</span>'
+    : '<span class="l-edge">→' + to + '</span>';
+  var amtCls = win ? 'win' : 'loss';
+  var amtTxt = (r.pnl != null)
+    ? ((r.pnl >= 0 ? '+' : '-') + Math.abs(r.pnl).toFixed(2))
+    : '—';
   return '<div class="ledger-row">' +
-    '<span class="l-time">' + r.time + '</span>' + tag +
-    '<span class="l-label">' + r.label + '</span>' + edge +
-    '<span class="l-amt ' + (r.win ? 'win' : 'loss') + '">' + amt + '</span>' +
+    '<span class="l-time">' + time + '</span>' + tag + prodEl + side +
+    (size != null && price != null ? '<span class="l-label">' + size + '@</span>' : '') +
+    edge +
+    '<span class="l-amt ' + amtCls + '">' + amtTxt + '</span>' +
     '</div>';
 }
 
-function renderLedger(p){
-  var has = Array.isArray(p) && p.length;
+function renderLedger(rows){
   var box = $('ledger'), tag = $('ledgerTag'), note = $('ledgerNote');
-  var rows;
-  if (has) {
-    var pts = p.map(function(x){ return { d:parseTs(x.ts), realized:num(x.realized) }; })
-               .filter(function(x){ return x.d && !isNaN(x.d.getTime()); })
-               .slice(-5);
-    if (pts.length) {
-      tag.textContent = '实时'; tag.className = 'tag live';
-      note.style.display = 'none';
-      var base = p.length - pts.length + 1;
-      rows = pts.map(function(x, i){ return {
-        time:fmtClock(x.d), win:x.realized >= 0,
-        label:'settle#' + (base + i), from:null, to:'1.000', amount:x.realized
-      }; });
-    } else { rows = null; }
-  } else { rows = null; }
-
-  if (!rows) {
-    tag.textContent = '示例'; tag.className = 'tag demo';
+  var list = Array.isArray(rows) ? rows : null;
+  if (list && list.length) {
+    tag.textContent = '实时'; tag.className = 'tag live';
     note.style.display = 'block';
-    rows = DEMO_LEDGER;
+    box.innerHTML = list.map(ledgerRowHTML).join('');
+  } else {
+    tag.textContent = '待数据'; tag.className = 'tag demo';
+    note.style.display = 'block';
+    box.innerHTML = '<div class="l-empty">暂无台账记录 · 首个信号写入后自动显示</div>';
   }
-  box.innerHTML = rows.map(rowHTML).join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+/* ----- missed windows (unfilled 5-min windows from /api/paper/missed) ----- */
+function missedRowHTML(m){
+  var d = parseTs(m.window_start_ts);
+  var time = d ? fmtClock(d).slice(0, 5) : '--:--';
+  var prod = m.underlying
+    ? esc(String(m.underlying)) + (m.minutes ? '·' + esc(String(m.minutes)) + 'm' : '')
+    : '—';
+  var reason = m.reason
+    ? '<span class="missed-reason" title="' + esc(m.reason) + '">' + esc(m.reason) + '</span>'
+    : '';
+  return '<div class="missed-row">' +
+    '<span class="l-time">' + time + '</span>' +
+    '<span class="missed-tag">未成交</span>' +
+    '<span class="l-product">' + prod + '</span>' + reason +
+    '</div>';
+}
+function renderMissed(rows){
+  var box = $('missed'), sub = $('missedSub');
+  var list = Array.isArray(rows) ? rows : null;
+  if (list && list.length) {
+    sub.textContent = list.length + ' 条';
+    box.innerHTML = list.map(missedRowHTML).join('');
+  } else {
+    sub.textContent = '0 条';
+    box.innerHTML = '<div class="l-empty">暂无未成交窗口记录<br><span style="font-size:11px;opacity:.7">窗口正常通过后自动记录</span></div>';
+  }
   box.scrollTop = box.scrollHeight;
 }
 
@@ -885,21 +951,25 @@ async function load(){
     getJSON('/api/user/overview'),
     getJSON('/api/backtest/results'),
     getJSON('/api/paper/pnl'),
-    getJSON('/api/user/activity')
+    getJSON('/api/user/activity'),
+    getJSON('/api/paper/ledger'),
+    getJSON('/api/paper/missed')
   ]);
   var errs = [];
   if (all[0].status === 'fulfilled') renderUser(all[0].value); else errs.push(humanErr('/api/user/overview', all[0].reason));
   if (all[1].status === 'fulfilled') renderBacktest(all[1].value); else errs.push(humanErr('/api/backtest/results', all[1].reason));
-  if (all[2].status === 'fulfilled') { renderPnl(all[2].value); renderLedger(all[2].value); renderStrip(all[2].value); }
+  if (all[2].status === 'fulfilled') { renderPnl(all[2].value); renderStrip(all[2].value); }
   else errs.push(humanErr('/api/paper/pnl', all[2].reason));
   if (all[3].status === 'fulfilled') renderActivity(all[3].value); else errs.push(humanErr('/api/user/activity', all[3].reason));
+  if (all[4].status === 'fulfilled') renderLedger(all[4].value); else errs.push(humanErr('/api/paper/ledger', all[4].reason));
+  if (all[5].status === 'fulfilled') renderMissed(all[5].value); else errs.push(humanErr('/api/paper/missed', all[5].reason));
 
   var log = $('log');
   var now = fmtClock(t0);
   if (errs.length) {
     log.innerHTML = '<span class="err">[' + now + ']</span> 部分接口异常 — ' + errs.join(' · ');
   } else {
-    log.innerHTML = '<span class="ok">[' + now + ']</span> 已刷新 · 4/4 接口正常 · 每 10s 自动轮询';
+    log.innerHTML = '<span class="ok">[' + now + ']</span> 已刷新 · 6/6 接口正常 · 每 10s 自动轮询';
   }
   $('lastRefresh').textContent = '上次刷新 ' + now;
 }
@@ -914,6 +984,7 @@ window.addEventListener('DOMContentLoaded', function(){
   tickCountdown();
   setInterval(tickCountdown, 1000);
   renderLedger(null); /* signature element is never blank */
+  renderMissed(null);
   load();
   setInterval(load, 10000);
   var rt;
