@@ -53,6 +53,18 @@ class FakeClobClient:
         return {"success": True, "orderID": f"mock-{token}", "status": "matched",
                 "matchedAmount": str(size), "averagePrice": str(price)}
 
+    def create_and_post_market_order(self, order_args, options=None, order_type=None, defer_exec=False):
+        token = order_args.token_id
+        amount = float(order_args.amount)
+        self.placed.append({"token": token, "amount": amount, "market": True,
+                            "order_type": getattr(order_type, "value", order_type) if order_type is not None else None})
+        if self.fill_policy == "reject":
+            raise OrderRejected("fok zero-fill (mock)")
+        # 市价单按 amount USDC 成交;假定成交价 0.5 → 股数 = amount/0.5
+        price = 0.5
+        return {"success": True, "orderID": f"mock-mkt-{token}", "status": "matched",
+                "matchedAmount": str(amount / price), "averagePrice": str(price)}
+
     def get_order_book(self, token_id):
         return {
             "market": "mock-market",
@@ -186,6 +198,31 @@ class Executor:
         if status == "MATCHED":
             status = "FILLED" if filled > 0 else "LIVE"
         return {"order_id": str(order_id), "status": status, "filled_size": filled, "avg_price": avg}
+
+    def place_buy_market(self, token_id: str, amount_usdc: float, tif: str = "FOK") -> dict:
+        """市价买入。`amount_usdc` = 要花费的 **USDC 金额**(Polymarket 的 BUY amount
+        语义是 USDC 名义额,不是股数——限价单把股数当名义额发是仓位失控的根因)。
+        返回 {"order_id","status","filled_size","avg_price"};零成交 → 非 FILLED。"""
+        from py_clob_client_v2 import MarketOrderArgs, OrderType, Side, PartialCreateOrderOptions
+        from py_clob_client_v2.exceptions import PolyException
+        if amount_usdc <= 0:
+            raise OrderRejected(f"non-positive amount: {amount_usdc}")
+        tick = self._tick(token_id)
+        order_type = OrderType.FOK if tif == "FOK" else OrderType.FAK
+        try:
+            resp = self.client.create_and_post_market_order(
+                order_args=MarketOrderArgs(
+                    token_id=token_id, amount=float(amount_usdc),
+                    side=Side.BUY, order_type=order_type,
+                ),
+                options=PartialCreateOrderOptions(tick_size=tick, neg_risk=self._neg(token_id)),
+                order_type=order_type,
+            )
+        except OrderRejected:
+            raise
+        except PolyException as exc:
+            raise OrderRejected(str(exc)) from exc
+        return self._normalize(resp)
 
     def cancel(self, order_id: str) -> dict:
         from py_clob_client_v2 import OrderPayload

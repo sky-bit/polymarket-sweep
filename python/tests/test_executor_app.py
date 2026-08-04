@@ -283,3 +283,13 @@ def test_balance_and_positions_endpoints(app):
     c = TestClient(app)
     assert c.get("/balance").json() == {"balance": "10000.0", "allowance": "10000.0"}
     assert c.get("/positions").json() == {"data": []}
+
+
+def test_order_market_flow(app):
+    c = TestClient(app)
+    r = c.post("/order", json={"condition_id": "c-mkt", "token_id": "t1", "size": 1.0,
+                               "price": 0, "tif": "FOK", "market": True, "entry_ts": 1700000000})
+    assert r.status_code == 201
+    body = r.json()
+    assert body["status"] == "FILLED"
+    assert body["filled_size"] > 0

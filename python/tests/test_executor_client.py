@@ -97,3 +97,20 @@ def test_contract_balance_and_positions_shapes():
                   positions_fetcher=lambda: {"data": [{"title": "x"}]})
     assert ex.get_balance() == {"balance": "10000.0", "allowance": "10000.0"}
     assert ex.get_positions() == {"data": [{"title": "x"}]}
+
+
+def test_place_buy_market_uses_amount_usdc():
+    fake = FakeClobClient()
+    ex = Executor(_cfg(), client=fake)
+    r = ex.place_buy_market("token-1", 1.0, tif="FOK")
+    assert r["status"] == "FILLED"
+    assert r["filled_size"] > 0
+    assert fake.placed and fake.placed[0]["market"] is True
+    assert fake.placed[0]["amount"] == 1.0  # USDC 名义额,不是股数
+
+
+def test_place_buy_market_rejects_nonpositive():
+    fake = FakeClobClient()
+    ex = Executor(_cfg(), client=fake)
+    with pytest.raises(OrderRejected):
+        ex.place_buy_market("token-1", 0.0)

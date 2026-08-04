@@ -43,6 +43,7 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
         condition_id = body.get("condition_id")
         token_id = body.get("token_id")
         tif = body.get("tif", "FOK")
+        market = bool(body.get("market", False))
         if not condition_id or not token_id:
             _reject("condition_id/token_id required", 422)
         try:  # 2️⃣ entry_ts 非数字(null/字母)→ 422,绝不在下单前炸 500
@@ -61,11 +62,17 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
         except Exception as e:
             _reject(f"book check failed: {e}", 503)
         best_ask = float(asks[0][0]) if asks else float("inf")
-        depth = sum(float(s) for p, s in asks if float(p) <= float(price))
-        if best_ask > float(price):
-            _reject(f"best ask {best_ask} > price {price} (book moved)", 400)
-        if depth < float(size):
-            _reject(f"book depth {depth} < size {size}", 400)
+        if market:
+            # 市价单无限价:只要求盘口有足够流动性(≥1 股)即可,不比对价格。
+            depth = sum(float(s) for _, s in asks)
+            if depth < 1.0:
+                _reject(f"book depth {depth} too thin for market order", 400)
+        else:
+            depth = sum(float(s) for p, s in asks if float(p) <= float(price))
+            if best_ask > float(price):
+                _reject(f"best ask {best_ask} > price {price} (book moved)", 400)
+            if depth < float(size):
+                _reject(f"book depth {depth} < size {size}", 400)
         # 5️⃣ SUBMITTED 预留行(自身锁 + partial unique index 是并发兜底;冲突 → 409 在下单前)
         try:
             rec = tracker.submit(condition_id, token_id, float(size), float(price), tif, entry_ts)
@@ -73,7 +80,11 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
             _reject(str(e), 409)
         # 6️⃣ 真实下单:任何异常先把预留行标记 FAILED(fail-closed:状态未知,绝不复买)
         try:
-            filled = executor.place_buy(token_id, float(size), float(price), tif=tif)
+            if market:
+                # 市价单:size = USDC 名义额(不是股数!)
+                filled = executor.place_buy_market(token_id, float(size), tif=tif)
+            else:
+                filled = executor.place_buy(token_id, float(size), float(price), tif=tif)
         except OrderRejected as e:
             tracker.update(rec.order_id, status="FAILED")
             _reject(str(e), 400)

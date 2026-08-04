@@ -20,15 +20,18 @@ impl SidecarBroker {
         Self { url, tif, client, cash: starting_cash }
     }
 
-    /// 经本地 sidecar 下单(FOK)。asset = CLOB token_id,condition_id 用于 sidecar 幂等。
+    /// 经本地 sidecar 下单(FOK 市价单)。asset = CLOB token_id,condition_id 用于 sidecar 幂等。
+    /// `size` 是 **USDC 名义额**(不是股数!)——Polymarket BUY amount 语义即 USDC。
+    /// market=true → sidecar 走市价单路径(无限价,按 size USDC 成交)。
     /// sidecar 不可达 / 盘口不符 / 零成交 → Err(上层 fail-closed 不建仓)。
     pub fn place_buy(&mut self, asset: &str, condition_id: &str, size: f64, price: f64) -> Result<Fill> {
         let body = serde_json::json!({
             "condition_id": condition_id,
             "token_id": asset,
             "size": size,
-            "price": price,
+            "price": price,   // 参考价(市价路径忽略)
             "tif": self.tif,
+            "market": true,
             "entry_ts": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64,
         });
         let resp = self.client.post(format!("{}/order", self.url)).json(&body).send()
