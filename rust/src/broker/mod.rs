@@ -62,4 +62,12 @@ impl AnyBroker {
             AnyBroker::Paper(_) => Ok(()),  // paper 无链上赎回
         }
     }
+
+    /// 启动对账:返回无法确认的仓位数(unresolved)。Paper 无对账(本地模拟,无不可见仓位)。
+    pub fn reconcile(&self) -> Result<u32> {
+        match self {
+            AnyBroker::Sidecar(s) => s.reconcile(),
+            AnyBroker::Paper(_) => Ok(0),
+        }
+    }
 }

@@ -47,8 +47,8 @@
 | P1B-02 | FOK 零成交确认 | FOK 未成交的最终状态确认 | 0.25d | ⬜ |
 | P1B-03 | FAK 部分成交终态 | OrderTracker PARTIAL→REDEEMED/CANCELLED | 0.5d | 🔶 |
 | P1B-04 | GTD 到期处理 | 到期订单清理 | 0.25d | ⬜ |
-| P1B-05 | 崩溃后 pending 恢复 | 重启后从 `/data/orders` 恢复未知订单状态 | 1d | ⬜ |
-| P1B-06 | 远程未知订单 | 对账未知订单(撤单/置 pending) | 0.5d | ⬜ |
+| P1B-05 | 崩溃后 pending 恢复 | ReconciliationService.reconcile_startup:get_order / get_open_orders(asset_id) 采纳真实状态;歧义无单 → REFUNDED | 1d | 🔶 骨架已建(2026-08-05) |
+| P1B-06 | 远程未知订单 | reconcile_remote 全量 open orders 告警 | 0.5d | 🔶 骨架已建,告警落库待做 |
 | P1B-07 | 取消结果确认 | cancel 的最终确认 | 0.25d | ⬜ |
 | P1B-08 | 防重复下单 | OrderTracker 幂等 + 409 | 0.5d | ✅ 骨架 |
 

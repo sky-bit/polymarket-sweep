@@ -793,6 +793,25 @@ async fn main() -> Result<()> {
             "P0-03 FAIL CLOSED: session recovery inconsistent ({e:#}); halting NEW trades until a human resolves it"
         );
     }
+    // P1B-05/06 fail-closed:sidecar 模式启动对账。存在无法确认的仓位(unresolved>0)
+    // 或对账请求失败 → 不开新仓(不可见仓位未澄清前绝不叠加风险,直到人工处理)。
+    if pb.is_live() {
+        match pb.reconcile() {
+            Ok(0) => tracing::info!("startup reconcile: clean (no unresolved positions)"),
+            Ok(n) => {
+                trading_enabled = false;
+                tracing::error!(
+                    "P1B FAIL CLOSED: startup reconcile found {n} unresolved position(s); halting NEW trades"
+                );
+            }
+            Err(e) => {
+                trading_enabled = false;
+                tracing::error!(
+                    "P1B FAIL CLOSED: startup reconcile failed ({e:#}); halting NEW trades"
+                );
+            }
+        }
+    }
     let mut ref_captured_at: HashMap<String, i64> = HashMap::new(); // asset -> 基准价捕获时刻
     // (underlying, start_ts) -> (ref_price, captured_at):同一窗口 up/down 两 asset 共享同一
     // 基准价与捕获时刻(否则各自在略有不同的时刻 capture,方向基线不一致)。见 Book 分支。

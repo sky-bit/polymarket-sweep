@@ -54,6 +54,20 @@ impl SidecarBroker {
     pub fn cash(&self) -> f64 { self.cash }
     pub fn set_cash(&mut self, c: f64) { self.cash = c; }
 
+    /// 启动对账:POST /reconcile。返回 CLOB 无法确认的仓位数(unresolved)。
+    /// unresolved > 0 或请求失败 → 上层 fail-closed 停开仓(不可见仓位未澄清前绝不新开)。
+    pub fn reconcile(&self) -> Result<u32> {
+        let resp = self.client.post(format!("{}/reconcile", self.url)).send()
+            .map_err(|e| anyhow!("reconcile request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("reconcile HTTP {}", resp.status()));
+        }
+        let v: serde_json::Value = resp.json().map_err(|e| anyhow!("bad reconcile json: {e}"))?;
+        // 响应缺 unresolved 字段视为未知(保守:按 unresolved 处理)。
+        let unresolved = v["unresolved"].as_u64().unwrap_or(1);
+        Ok(unresolved as u32)
+    }
+
     /// 结算后通知 sidecar 执行赎回链(尽力而为,失败仅告警)。
     pub fn trigger_redeem(&self, condition_id: &str, winner: &str) -> Result<()> {
         let body = serde_json::json!({ "winner": winner });
@@ -147,6 +161,26 @@ mod tests {
         // 无监听端口的地址 → connect 失败 → Err(fail-closed)。
         let mut b = SidecarBroker::new("http://127.0.0.1:1".into(), "FOK".into(), 1000.0);
         assert!(b.place_buy("t1", "c1", 100.0, 0.99).is_err());
+    }
+
+    #[test]
+    fn reconcile_posts_and_parses_unresolved() {
+        let addr = mini_server(r#"{"checked":3,"adopted":2,"resolved_refunded":1,"unresolved":0}"#);
+        let b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
+        assert_eq!(b.reconcile().unwrap(), 0);
+    }
+
+    #[test]
+    fn reconcile_unresolved_positive() {
+        let addr = mini_server(r#"{"checked":1,"adopted":0,"resolved_refunded":0,"unresolved":1}"#);
+        let b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
+        assert_eq!(b.reconcile().unwrap(), 1);
+    }
+
+    #[test]
+    fn reconcile_fails_when_sidecar_unreachable() {
+        let b = SidecarBroker::new("http://127.0.0.1:1".into(), "FOK".into(), 1000.0);
+        assert!(b.reconcile().is_err());
     }
 
     #[test]

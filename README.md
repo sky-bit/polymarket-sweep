@@ -109,6 +109,22 @@ SIDECAR_PORT=8899
 ALLOW_REAL=0
 ```
 
+## 订单对账层(`python/executor/reconcile.py` + Rust 启动 fail-closed)
+
+解决实盘最关键缺口(P1B-05/06):**丢失响应的不可见仓位** —— place_buy 网络失败时 SDK 抛
+异常 → 预留行被标 FAILED 且无真实单号,但交易所可能已成交,任何层都查不到。
+
+- `ReconciliationService.reconcile_startup()`:对每个需对账行(SUBMITTED/OPEN/PARTIAL +
+  FAILED 无单号)——
+  - 有真实单号 → `get_order` 采纳真实状态
+  - 无单号(歧义)→ `get_open_orders(asset_id=token)` 查证:查到=采纳真实仓位;查不到=
+    确定无仓位 → `REFUNDED`(终态"无仓位",条件可重试,解锁 FOK 零成交重试)
+  - 查证失败 → `unresolved`(保守保留原状态)
+- `reconcile_remote()`:全量 open orders 里 tracker 不知道的远程单(P1B-06 告警)。
+- **Rust 启动 fail-closed**:sidecar 模式启动时调 `POST /reconcile`,`unresolved>0` 或请求失败
+  → `trading_enabled=false`(不可见仓位未澄清前绝不新开)。
+- 触发:sidecar 启动自动跑 + `POST /reconcile` 手动。
+
 ## TWAP 翻转预警门(`python/executor/twap.py` + `rust/src/twap.rs`)
 
 扫尾最大的实证风险是"极端翻转":book 在收盘后把 favorite 定价到 0.99+,但 Chainlink 结算
