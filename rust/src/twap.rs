@@ -45,30 +45,32 @@ pub fn gate_allow(
 
 /// TWAP 查询客户端:GET `{url}/twap/{underlying}` → (twap30, twap60, observed_ts_ms)。
 /// 短超时(fail-closed:查询失败即跳过买入)。服务无数据(window_30 null)→ Err。
+/// **必须用 async reqwest**:blocking client 在 tokio::main 里创建/丢弃会 panic。
 pub struct TwapClient {
     url: String,
-    client: reqwest::blocking::Client,
+    client: reqwest::Client,
 }
 
 impl TwapClient {
     pub fn new(url: String) -> Self {
-        let client = reqwest::blocking::Client::builder()
+        let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_millis(600))
             .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self { url, client }
     }
 
-    pub fn get(&self, underlying: &str) -> Result<(f64, f64, i64)> {
+    pub async fn get(&self, underlying: &str) -> Result<(f64, f64, i64)> {
         let resp = self
             .client
             .get(format!("{}/twap/{}", self.url, underlying))
             .send()
+            .await
             .map_err(|e| anyhow!("twap request failed: {e}"))?;
         if !resp.status().is_success() {
             return Err(anyhow!("twap HTTP {}", resp.status()));
         }
-        let v: serde_json::Value = resp.json().map_err(|e| anyhow!("bad twap json: {e}"))?;
+        let v: serde_json::Value = resp.json().await.map_err(|e| anyhow!("bad twap json: {e}"))?;
         // Python 服务把 Decimal 序列化为字符串("64000.5"),兼容 number 与 string。
         let field = |key: &str| -> Option<f64> {
             v[key]
@@ -86,6 +88,10 @@ impl TwapClient {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Runtime::new().unwrap().block_on(f)
+    }
 
     #[test]
     fn gate_down_allows_when_trend_flat_or_falling() {
@@ -160,7 +166,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let _h = serve(listener, r#"{"symbol":"btc/usd","window_30":"64000.5","window_60":"64010.0","observed_ts_ms":1700000000000}"#);
         let c = TwapClient::new(format!("http://{}", addr));
-        let (w30, w60, ts) = c.get("btc").unwrap();
+        let (w30, w60, ts) = block_on(c.get("btc")).unwrap();
         assert_eq!(w30, 64000.5);
         assert_eq!(w60, 64010.0);
         assert_eq!(ts, 1700000000000);
@@ -172,12 +178,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let _h = serve(listener, r#"{"symbol":"btc/usd","window_30":null,"window_60":null,"observed_ts_ms":0}"#);
         let c = TwapClient::new(format!("http://{}", addr));
-        assert!(c.get("btc").is_err());
+        assert!(block_on(c.get("btc")).is_err());
     }
 
     #[test]
     fn client_get_errors_when_unreachable() {
         let c = TwapClient::new("http://127.0.0.1:1".into());
-        assert!(c.get("btc").is_err());
+        assert!(block_on(c.get("btc")).is_err());
     }
 }

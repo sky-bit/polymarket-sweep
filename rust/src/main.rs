@@ -1054,7 +1054,7 @@ async fn main() -> Result<()> {
                                 // TWAP 翻转预警门(fail-closed):book 到价,但 30s/60s TWAP 趋势
                                 // 已朝 favorite 反方向漂移(翻转前置信号)→ 跳过。服务不可达同样跳过。
                                 if cfg.twap.enabled {
-                                    match twap_client.get(&w.underlying) {
+                                    match twap_client.get(&w.underlying).await {
                                         Ok((tw30, tw60, _ts)) => {
                                             if !gate_allow(&side, tw30, tw60, ref_price,
                                                            cfg.twap.trend_eps, cfg.twap.use_ref_cross) {
