@@ -312,7 +312,7 @@ body{
     <span class="brand-en">SWEEP TERMINAL</span>
   </div>
   <div class="topbar-right">
-    <span class="chip live" role="status" tabindex="0" title="FastAPI :8000 · 每 10s 轮询"><span class="pulse"></span>模拟盘运行中</span>
+    <span class="chip live" role="status" tabindex="0" title="FastAPI :8000 · 每 10s 轮询"><span class="pulse"></span>实盘运行中</span>
     <span class="chip" id="lastRefresh">上次刷新 --:--:--</span>
   </div>
 </header>
@@ -330,10 +330,10 @@ body{
 <main class="grid">
   <section class="panel">
     <header class="panel-head">
-      <h2>模拟盘权益</h2>
+      <h2>实盘权益</h2>
       <span class="panel-sub" id="pnlSub">等待首个结算…</span>
     </header>
-    <div class="chart" id="pnlChart" role="img" aria-label="模拟盘权益曲线"></div>
+    <div class="chart" id="pnlChart" role="img" aria-label="实盘权益曲线"></div>
     <div class="stats-block">
       <div class="stat"><span class="stat-label">权益</span><span class="stat-val num kpi-val" id="kEquity">—</span></div>
       <div class="stat"><span class="stat-label">累计已实现</span><span class="stat-val num kpi-val" id="kRealized">—</span></div>
@@ -611,9 +611,9 @@ function renderPnl(p){
     ? p.map(function(x){ var d = parseTs(x.ts); return d ? { d:d, equity:num(x.equity), realized:num(x.realized) } : null; }).filter(Boolean)
     : [];
   if (!pts.length) {
-    showEmpty(pc, '等待模拟盘首个结算…');
+    showEmpty(pc, '等待实盘首个结算…');
     pnlReady = false;
-    $('pnlSub').textContent = '暂无数据 · 模拟盘写入后自动显示';
+    $('pnlSub').textContent = '暂无数据 · 实盘写入后自动显示';
     $('kEquity').textContent = '—'; $('kEquity').className = 'stat-val num kpi-val dim';
     $('kRealized').textContent = '—'; $('kRealized').className = 'stat-val num kpi-val dim';
     return;
