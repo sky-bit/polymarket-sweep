@@ -43,6 +43,8 @@ class FakeClobClient:
         price = float(order_args.price)
         size = float(order_args.size)
         self.placed.append({"token": token, "price": price, "size": size,
+                            "price_type": type(order_args.price).__name__,
+                            "size_type": type(order_args.size).__name__,
                             "order_type": getattr(order_type, "value", order_type) if order_type is not None else None})
         if self.fill_policy == "reject":
             raise OrderRejected("fok zero-fill (mock)")
@@ -137,7 +139,7 @@ class Executor:
         order_type = OrderType.FOK if tif == "FOK" else OrderType.FAK
         try:
             resp = self.client.create_and_post_order(
-                order_args=OrderArgs(token_id=token_id, price=str(q_price), size=str(q_size), side=Side.BUY),
+                order_args=OrderArgs(token_id=token_id, price=float(q_price), size=float(q_size), side=Side.BUY),
                 options=PartialCreateOrderOptions(tick_size=tick, neg_risk=self._neg(token_id)),
                 order_type=order_type,
             )

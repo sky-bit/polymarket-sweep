@@ -26,6 +26,21 @@ def test_place_buy_full_fill():
     assert fake.placed and fake.placed[0]["token"] == "token-1"
     assert fake.placed[0]["order_type"] == "FOK"
 
+def test_place_buy_passes_numeric_price_size_to_order_args():
+    # 回归:真实 py-clob-client-v2 v1.1.0 的 OrderArgs 要求数值型 price/size。
+    # wire probe 证实 OrderArgs(price="0.99", ...) 内部做 int(price*1e6) 抛 TypeError,
+    # 且 token_id 需为数值字符串。place_buy 必须传 float(量化后 Decimal→float)而非 str。
+    fake = FakeClobClient(book=[("0.99", 500.0)], tick_size="0.01", fill_policy="full")
+    ex = Executor(_cfg(), client=fake)
+    ex.place_buy("71321045", 100.0, 0.99, tif="FOK")
+    placed = fake.placed[0]
+    assert placed["price_type"] == "float"  # 非 str:SDK 内部做 int(price*1e6)
+    assert placed["size_type"] == "float"   # 非 str:同上
+    assert placed["price"] == 0.99
+    assert placed["size"] == 100.0
+    assert placed["token"] == "71321045"    # token_id 原样透传(数值字符串约束在数据层)
+
+
 def test_place_buy_rejects_nonpositive():
     fake = FakeClobClient(book=[("0.99", 500.0)])
     ex = Executor(_cfg(), client=fake)
