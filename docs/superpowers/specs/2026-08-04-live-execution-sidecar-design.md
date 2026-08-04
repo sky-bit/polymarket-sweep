@@ -111,11 +111,14 @@ ALLOW_REAL=                               # 不设 = 拒绝生产主机
 ② POST /order { token_id, size, price, tif:FOK, entry_ts }
 ③ sidecar:numeric 边界 → Executor.place_buy:
      get_order_book(token_id) 复核流动性 → 盘口价>price 或深度<size → 拒单(fail-closed,原因回写 missed_windows)
-     create_and_post_market_order / create_order+post_order(FOK)
+     主路径 = 限价单 FOK:create_order(OrderArgs{token_id, price, size, side=BUY}) + post_order(order, OrderType.FOK)
+     (市场单 create_and_post_market_order 仅作备选,扫尾策略是限价扫单,不用市场单)
 ④ 返回 { order_id, status, filled_size, avg_price } → sidecar 写 live_orders → Rust 记 fill + OPEN
 ⑤ market_resolved → Rust 触发 POST /redeem/{condition_id} → RedemptionService:
-     确认赢家(CLOB+链双源) → 确认持仓 → eligibility → redeem → 上链确认 → 刷新 USDC
-     → Rust 入账 PnL、关仓(sidecar 模式资金口径用真实余额)
+     确认赢家(骨架期=CLOB /markets/{condition_id},复用现有 fetch_resolution_winner;
+       链上双源确认 P1A-01 推迟到真实资金阶段)→ 确认持仓 → eligibility(赢家 token / neg-risk)
+     → redeem 交易构造(骨架期对 mock 记录已构造+已签名,不上链)→ 上链确认(骨架期跳过)
+     → 刷新 USDC → Rust 入账 PnL、关仓(sidecar 模式资金口径用真实/模拟余额)
 ⑥ 重启 → Rust 查 sidecar GET /open_orders → 对账未知订单 → 歧义标 OPEN 绝不重发
 ```
 
