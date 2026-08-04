@@ -12,7 +12,8 @@ def _cfg(tmp_path):
     return ExecutorConfig(host="http://127.0.0.1:18080", chain_id=137, api_key="k", api_secret="s",
                           api_passphrase="p", signer_key="0x" + "1" * 64, funder="0xfunder",
                           signature_type="0", allow_real=False, db_path=tmp_path / "t.db",
-                          sidecar_host="127.0.0.1", sidecar_port=8899)
+                          sidecar_host="127.0.0.1", sidecar_port=8899,
+                          max_order_usdc=1000.0)  # app 走 /order 的测试需要大名义额
 
 
 @pytest.fixture()
