@@ -16,6 +16,7 @@ mod signal;
 mod store;
 mod twap;
 mod comeback;
+mod recorder;
 mod ws;
 
 use anyhow::Result;

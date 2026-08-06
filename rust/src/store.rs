@@ -42,7 +42,7 @@ pub struct Fill {
 }
 
 pub struct Store {
-    conn: Connection,
+    pub conn: Connection,
 }
 
 impl Store {
