@@ -173,7 +173,41 @@ td.dim{color:var(--muted)}
 .prod{color:var(--teal); font-weight:600}
 .empty{color:var(--muted); text-align:center; padding:40px 10px; font-size:13px}
 .footnote{font-family:var(--mono); font-size:10px; color:var(--muted); opacity:.75; padding:10px 16px; border-top:1px solid var(--line)}
-@media(max-width:900px){.hero{grid-template-columns:1fr 1fr}}
+/* TWAP gate panel */
+.gate-panel{
+  border:1px solid var(--line); background:var(--panel); border-radius:8px;
+  margin-bottom:18px; overflow:hidden;
+}
+.gate-head{
+  display:flex; align-items:baseline; justify-content:space-between; gap:8px;
+  padding:12px 16px; border-bottom:1px solid var(--line);
+}
+.gate-head h2{margin:0; font-size:12px; font-weight:700; letter-spacing:.14em; text-transform:uppercase}
+.gate-sub{font-size:10.5px; color:var(--muted)}
+.gate-body{display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1px; background:var(--line)}
+.gkpi{background:var(--panel); padding:14px 16px; min-width:0}
+.gkpi-label{display:block; font-size:9.5px; letter-spacing:.14em; color:var(--muted); text-transform:uppercase; margin-bottom:5px}
+.gkpi-val{font-family:var(--mono); font-size:22px; font-weight:600; font-variant-numeric:tabular-nums}
+.gkpi-val.violet{color:var(--violet)}
+.gkpi-val.teal{color:var(--teal)}
+.gkpi-val.loss{color:var(--loss)}
+.gkpi-val.dim{color:var(--muted)}
+.gkpi-sub{font-size:10.5px; color:var(--muted); margin-top:3px}
+.gate-recent{
+  font-family:var(--mono); font-size:11.5px;
+  padding:6px 16px 10px; overflow:auto; max-height:200px; border-top:1px solid var(--line);
+}
+.gr-row{display:flex; align-items:center; gap:12px; padding:4px 0; border-bottom:1px dashed var(--line); white-space:nowrap}
+.gr-row:last-child{border-bottom:none}
+.gr-time{color:var(--muted); min-width:64px}
+.gr-prod{color:var(--teal); font-weight:600; min-width:34px}
+.gr-ask{min-width:50px; text-align:right}
+.gr-tw{color:var(--muted); min-width:0}
+.gr-reason{color:var(--loss); flex:1; text-align:right; overflow:hidden; text-overflow:ellipsis}
+.gr-reason.allow{color:var(--teal)}
+@media(max-width:900px){.hero{grid-template-columns:1fr 1fr}
+  .gate-body{grid-template-columns:1fr 1fr}
+}
 </style>
 </head>
 <body>
@@ -233,6 +267,39 @@ td.dim{color:var(--muted)}
     <span class="chart-sub" id="eqSub">USDC · 按结算时间累计</span>
   </div>
   <div id="eqChart"></div>
+</div>
+
+<!-- TWAP GATE PANEL (第二策略:反转确认门) -->
+<div class="gate-panel">
+  <div class="gate-head">
+    <h2>TWAP 反转门 · 第二策略</h2>
+    <span class="gate-sub" id="gateSub">twap30 朝下注方向走才放行 · fail-closed</span>
+  </div>
+  <div class="gate-body">
+    <div class="gkpi">
+      <span class="gkpi-label">放行 · 成交</span>
+      <span class="gkpi-val teal" id="gBuy">0</span>
+      <span class="gkpi-sub">CB_BUY</span>
+    </div>
+    <div class="gkpi">
+      <span class="gkpi-label">拦截 · 反转未确认</span>
+      <span class="gkpi-val violet" id="gSkipTwap">0</span>
+      <span class="gkpi-sub">CB_SKIP_TWAP</span>
+    </div>
+    <div class="gkpi">
+      <span class="gkpi-label">拦截 · 服务不可达</span>
+      <span class="gkpi-val loss" id="gUnavail">0</span>
+      <span class="gkpi-sub">CB_SKIP_TWAP_UNAVAIL</span>
+    </div>
+    <div class="gkpi">
+      <span class="gkpi-label">未到价 · 跳过</span>
+      <span class="gkpi-val dim" id="gSkip">0</span>
+      <span class="gkpi-sub">CB_SKIP(未跌破阈值/已触发)</span>
+    </div>
+  </div>
+  <div class="gate-recent" id="gateRecent">
+    <div class="gr-row" style="color:var(--muted);justify-content:center">读取中</div>
+  </div>
 </div>
 
 <!-- TRADES TABLE -->
@@ -371,17 +438,48 @@ function renderEq(stats){
   });
 }
 
+function renderGates(data){
+  var c = data && data.counts ? data.counts : {};
+  $('gBuy').textContent = data && data.buy!=null ? data.buy : 0;
+  $('gSkipTwap').textContent = c['CB_SKIP_TWAP'] || 0;
+  $('gUnavail').textContent = c['CB_SKIP_TWAP_UNAVAIL'] || 0;
+  $('gSkip').textContent = c['CB_SKIP'] || 0;
+  var recent = data && data.recent ? data.recent : [];
+  var total = (c['CB_SKIP_TWAP']||0)+(c['CB_SKIP_TWAP_UNAVAIL']||0)+((data&&data.buy)||0)+(c['CB_SKIP']||0);
+  $('gateSub').textContent = total + ' 次决策 · twap30 朝下注方向走才放行 · fail-closed';
+  if(!recent.length){
+    $('gateRecent').innerHTML = '<div class="gr-row" style="color:var(--muted);justify-content:center">暂无 TWAP 拦截记录</div>';
+    return;
+  }
+  var html = '';
+  for(var i=0;i<recent.length;i++){
+    var g = recent[i];
+    var tw = (g.twap30!=null && g.twap60!=null && g.twap30>0) ? ('tw30='+g.twap30.toFixed(2)+' tw60='+g.twap60.toFixed(2)) : '';
+    html += '<div class="gr-row">'
+      + '<span class="gr-time">'+fmtClock(g.ts)+'</span>'
+      + '<span class="gr-prod">'+esc(g.underlying)+'</span>'
+      + '<span class="gr-ask">'+fmtPrice(g.book_price)+'</span>'
+      + '<span class="gr-tw">'+tw+'</span>'
+      + '<span class="gr-reason">'+esc(g.reason)+'</span>'
+      + '</div>';
+  }
+  $('gateRecent').innerHTML = html;
+}
+
 async function load(){
   try{
     var results = await Promise.allSettled([
       getJSON('/api/comeback/stats'),
-      getJSON('/api/comeback/trades')
+      getJSON('/api/comeback/trades'),
+      getJSON('/api/comeback/gates')
     ]);
     var errs = [];
     if(results[0].status==='fulfilled'){ renderHero(results[0].value); renderEq(results[0].value); }
     else errs.push('stats');
     if(results[1].status==='fulfilled') renderTrades(results[1].value);
     else errs.push('trades');
+    if(results[2].status==='fulfilled') renderGates(results[2].value);
+    else errs.push('gates');
     var d = new Date();
     var ok = errs.length===0;
     $('fresh').textContent = d.toTimeString().slice(0,8) + ' · ' + (ok?'已刷新':'失败: '+errs.join(','));

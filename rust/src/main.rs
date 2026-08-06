@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store::{Fill, Store};
-use twap::{gate_allow, TwapClient};
+use twap::{gate_allow, reversal_confirmed, TwapClient};
 use ws::market::{MarketEvent, MarketFeed};
 use ws::rtds::{rtds_loop, PriceState};
 
@@ -1024,16 +1024,65 @@ async fn main() -> Result<()> {
                     };
                     let already = cb_triggered.contains(&(w.end_ts, w.underlying.clone(), side.clone()));
                     let d = comeback::decide_buy(ask, threshold, already, cb);
-                    if let comeback::ComebackDecision::Buy { size, tier } = d {
+                    // comeback 决策落库(看板统计门控)。decision 列放门控结果:
+                    //   CB_SKIP(未跌破阈值/已触发)/ CB_SKIP_TWAP(反转未确认)/
+                    //   CB_SKIP_TWAP_UNAVAIL(TWAP 服务不可达)/ CB_BUY(成交)。
+                    // side 列 "CB_T{tier}" 标记来源;chainlink_price=twap30,reference_price=twap60。
+                    if let comeback::ComebackDecision::Skip { reason } = &d {
+                        let r = if already { "已触发" } else { reason.as_str() };
+                        let _ = Store::record_signal_conn(
+                            &store.conn, now, &cond, &asset_id, "CB_SKIP",
+                            ask, 0.0, 0.0, "CB_SKIP", r, &w.underlying, w.minutes,
+                        );
+                    }
+                    if let comeback::ComebackDecision::Buy { stake_usdc, tier } = d {
+                        // comeback 第二策略:TWAP 反转确认门(fail-closed)。
+                        // 只有当 twap30 朝 comeback 下注方向走(买 up 需 twap30>twap60+ε,
+                        // 买 down 需 twap30<twap60-ε)才下单 —— 顺势,等反转启动再买。
+                        // cfg.twap.enabled=false 时跳过此门(纯 comeback,无 TWAP);enabled=true
+                        // 但服务不可达/无数据 → fail-closed 跳过买入。
+                        if cfg.twap.enabled {
+                            match twap_client.get(&w.underlying).await {
+                                Ok((tw30, tw60, _ts)) => {
+                                    if !twap::reversal_confirmed(&side, tw30, tw60, cfg.twap.trend_eps) {
+                                        let _ = Store::record_signal_conn(
+                                            &store.conn, now, &cond, &asset_id,
+                                            &format!("CB_T{}", tier), ask, tw30, tw60,
+                                            "CB_SKIP_TWAP", "反转未确认", &w.underlying, w.minutes,
+                                        );
+                                        tracing::debug!(
+                                            "comeback TWAP reversal not confirmed {side} {u} twap30={tw30:.2} twap60={tw60:.2} eps={eps} ask={ask:.3}",
+                                            u = w.underlying, eps = cfg.twap.trend_eps,
+                                        );
+                                        continue;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = Store::record_signal_conn(
+                                        &store.conn, now, &cond, &asset_id,
+                                        &format!("CB_T{}", tier), ask, 0.0, 0.0,
+                                        "CB_SKIP_TWAP_UNAVAIL", "TWAP服务不可达", &w.underlying, w.minutes,
+                                    );
+                                    tracing::warn!("comeback TWAP unavailable for {}: {e}; skipping buy (fail-closed)", w.underlying);
+                                    continue;
+                                }
+                            }
+                        }
+                        // stake_usdc 是 USDC 名义额($5/$3/$1),PaperBroker 的 size 是份数。
+                        // 换算:份数 = stake_usdc / price(成本 = 份数*price ≈ stake_usdc)。
+                        let shares = match comeback::shares_for_usdc(stake_usdc, ask) {
+                            Some(s) => s,
+                            None => { tracing::warn!("comeback: cannot price stake={stake_usdc} ask={ask:.3}"); continue; }
+                        };
                         if !trading_enabled {
-                            tracing::debug!("comeback BUY skipped (trading_enabled=false) {side} {size}@{ask:.3} tier{tier}");
+                            tracing::debug!("comeback BUY skipped (trading_enabled=false) {side} {shares:.2}sh@{ask:.3}=${stake_usdc:.0} tier{tier}");
                         } else {
-                            // 风控(daily_stop=0 不停摆;size 来自 tier_size 固定档位,需过 max_size_per_window 门)。
-                            match risk.check(&cfg.strategy, now, size) {
+                            // 风控(daily_stop=0 不停摆;份数过 max_size_per_window 门)。
+                            match risk.check(&cfg.strategy, now, shares) {
                                 GateResult::Allow => {
-                                    // pb.place_buy 签名:(asset, condition_id, size, price, available)。
+                                    // pb.place_buy 签名:(asset, condition_id, size=份数, price, available)。
                                     // available=book.best_ask_size(盘口深度封顶;空盘口已在上方拦截)。
-                                    let f = match pb.place_buy(&asset_id, &cond, size, ask, book.best_ask_size).await {
+                                    let f = match pb.place_buy(&asset_id, &cond, shares, ask, book.best_ask_size).await {
                                         Ok(f) => f,
                                         Err(e) => {
                                             tracing::warn!("comeback place_buy failed: {e}");
@@ -1065,8 +1114,8 @@ async fn main() -> Result<()> {
                                     // spec §6:comeback 持仓必须与 sweep 持仓一样结算。
                                     bought.insert(asset_id.clone(), (f.size, f.price, f.ts));
                                     tracing::info!(
-                                        "comeback BUY {side} {:.0}@{:.3} tier{tier} {} end={} thresh={:?} cash={:.2}",
-                                        f.size, f.price, w.underlying, w.end_ts, threshold, pb.cash(),
+                                        "comeback BUY {side} {:.2}sh@{:.3}=${:.0} tier{tier} {} end={} thresh={:?} cash={:.2}",
+                                        f.size, f.price, f.size*f.price, w.underlying, w.end_ts, threshold, pb.cash(),
                                     );
                                 }
                                 GateResult::Reject { reason } => {
@@ -2041,7 +2090,7 @@ mod tests {
         };
         // best_ask=0.10 < 0.15 -> tier1 $5
         let d = comeback::decide_buy(0.10, Some(0.345), false, &cb_cfg);
-        assert_eq!(d, comeback::ComebackDecision::Buy { size: 5.0, tier: 1 });
+        assert_eq!(d, comeback::ComebackDecision::Buy { stake_usdc: 5.0, tier: 1 });
         // best_ask=0.40 > 阈值 -> Skip
         let d2 = comeback::decide_buy(0.40, Some(0.345), false, &cb_cfg);
         assert!(matches!(d2, comeback::ComebackDecision::Skip{..}));

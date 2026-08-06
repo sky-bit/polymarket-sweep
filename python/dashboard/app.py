@@ -372,6 +372,46 @@ def comeback_stats():
         }
 
 
+@app.get("/api/comeback/gates")
+def comeback_gates():
+    """Comeback 决策门控统计:各决策结果的计数(看板可视化 TWAP 反转门)。
+
+    signals 表里 side 以 'CB_' 开头或 decision 以 'CB_' 开头的行是 comeback 决策记录:
+      CB_SKIP            — decide_buy Skip(未跌破阈值/已触发)
+      CB_SKIP_TWAP       — TWAP 反转未确认(主门,第二策略)
+      CB_SKIP_TWAP_UNAVAIL — TWAP 服务不可达(fail-closed)
+      CB_BUY(隐含)      — sim_fills 里 side LIKE 'CB_T%' 的成交
+    返回各门控计数 + 最近若干条 TWAP 拦截明细(含 twap30/twap60 便于复盘)。
+    """
+    try:
+        with db.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            counts = {}
+            for r in conn.execute(
+                "SELECT decision, COUNT(*) AS n FROM signals "
+                "WHERE decision LIKE 'CB_%' GROUP BY decision"
+            ):
+                counts[r["decision"]] = r["n"]
+            buy_n = conn.execute(
+                "SELECT COUNT(*) FROM sim_fills WHERE side LIKE 'CB_T%'"
+            ).fetchone()[0]
+            recent_gates = conn.execute(
+                "SELECT ts, underlying, side, book_price, chainlink_price AS twap30, "
+                "reference_price AS twap60, decision, reason "
+                "FROM signals WHERE decision LIKE 'CB_SKIP%' "
+                "ORDER BY ts DESC LIMIT 20"
+            ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return {"counts": {}, "buy": 0, "recent": []}
+        raise
+    return {
+        "counts": counts,
+        "buy": buy_n,
+        "recent": [dict(r) for r in recent_gates],
+    }
+
+
 @app.get("/")
 def index():
     return FileResponse(HERE / "static" / "index.html")

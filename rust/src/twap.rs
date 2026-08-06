@@ -1,5 +1,25 @@
 use anyhow::{anyhow, Result};
 
+/// comeback 反转确认(纯函数)。返回 `true` = TWAP 方向与 comeback 下注方向同向(已反转启动)。
+///
+/// 与扫尾的 `gate_allow`(拦截翻转前置)相反:comeback 赌反败为胜,要求趋势**已朝下注方向走**:
+/// - 买 up(twap30 > twap60 + ε):最近 30s 均价高于 60s,短周期向上 = 反转启动。
+/// - 买 down(twap30 < twap60 - ε):对称。
+/// - 无数据(twap30/twap60 <= 0)→ false(fail-closed:无法确认反转即不买)。
+/// `trend_eps_fraction` 为相对阈值(twap60 的分数,如 0.0005 = 0.05%),过滤噪声抖动。
+/// 不要求 twap30 穿越 twap60 之外的更多条件,只要方向同向。
+pub fn reversal_confirmed(side: &str, twap30: f64, twap60: f64, trend_eps_fraction: f64) -> bool {
+    if twap30 <= 0.0 || twap60 <= 0.0 {
+        return false;
+    }
+    let thr = twap60 * trend_eps_fraction.abs();
+    match side {
+        "up" => twap30 > twap60 + thr,
+        "down" => twap30 < twap60 - thr,
+        _ => false,
+    }
+}
+
 /// TWAP 翻转预警门(纯函数)。
 /// 返回 `true` = 放行买入。`side` 为 favorite("Up"/"Down")。
 /// 依据:翻转前 Chainlink 价/TWAP 会先朝反方向漂移(用户实测),盘口 99 滞后才崩。
@@ -91,6 +111,45 @@ mod tests {
 
     fn block_on<F: std::future::Future>(f: F) -> F::Output {
         tokio::runtime::Runtime::new().unwrap().block_on(f)
+    }
+
+    // --- comeback reversal_confirmed ---
+
+    #[test]
+    fn reversal_up_confirmed_when_short_above_long() {
+        let eps = 0.0005;
+        // 买 up:twap30 > twap60 + thr → 反转向上确认
+        assert!(reversal_confirmed("up", 64500.0, 64400.0, eps));
+        // twap30 == twap60(平盘,未超 ε)→ 未确认
+        assert!(!reversal_confirmed("up", 64400.0, 64400.0, eps));
+        // twap30 < twap60(向下)→ 未确认
+        assert!(!reversal_confirmed("up", 64300.0, 64400.0, eps));
+    }
+
+    #[test]
+    fn reversal_down_confirmed_when_short_below_long() {
+        let eps = 0.0005;
+        // 买 down:twap30 < twap60 - thr → 反转向下确认
+        assert!(reversal_confirmed("down", 64300.0, 64400.0, eps));
+        // 平盘 → 未确认
+        assert!(!reversal_confirmed("down", 64400.0, 64400.0, eps));
+        // 向上 → 未确认
+        assert!(!reversal_confirmed("down", 64500.0, 64400.0, eps));
+    }
+
+    #[test]
+    fn reversal_eps_filters_noise() {
+        // twap30 仅高出 twap60 的 0.05% 以下 → 视为噪声未确认
+        // twap60=64400, thr=64400*0.0005=32.2, 需 twap30 > 64432.2
+        assert!(!reversal_confirmed("up", 64410.0, 64400.0, 0.0005)); // +10 < thr
+        assert!(reversal_confirmed("up", 64450.0, 64400.0, 0.0005));  // +50 > thr
+    }
+
+    #[test]
+    fn reversal_no_data_denies() {
+        assert!(!reversal_confirmed("up", 0.0, 64400.0, 0.0005));
+        assert!(!reversal_confirmed("down", 64300.0, 0.0, 0.0005));
+        assert!(!reversal_confirmed("?", 64300.0, 64400.0, 0.0005));
     }
 
     #[test]
