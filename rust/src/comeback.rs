@@ -6,6 +6,59 @@
 use crate::store::Store;
 use anyhow::Result;
 
+/// comeback 信号决策:买(含档位/下注)或跳过(含原因)。
+#[derive(Debug, PartialEq)]
+pub enum ComebackDecision {
+    Buy { size: f64, tier: u8 },
+    Skip { reason: String },
+}
+
+/// comeback 配置(从 config.toml [comeback] 段加载,Task 4 定义)。
+#[derive(Debug, Clone)]
+pub struct ComebackCfg {
+    pub tier1_max: f64,    // 第一档上界(< 此值 -> $5)
+    pub tier1_size: f64,
+    pub tier2_max: f64,    // 第二档上界(< 此值 -> $3)
+    pub tier2_size: f64,
+    pub tier3_size: f64,   // 第三档(>=tier2_max ~ 阈值 -> $1)
+    pub window: i64,       // 滚动窗口大小(50)
+}
+
+/// 三档判定:返回 (size, tier),不触发返回 None。
+/// threshold=None(冷启动样本0)时第三档无上界 -> 不触发第三档;第一/二档仍可用。
+/// best_ask >= 1.0(零边际)或 >= 阈值(未跌破) -> 不触发。
+pub fn tier_size(best_ask: f64, threshold: Option<f64>,
+                tier1_max: f64, tier2_max: f64,
+                t1: f64, t2: f64, t3: f64) -> Option<(f64, u8)> {
+    if best_ask >= 1.0 {
+        return None;
+    }
+    if best_ask < tier1_max {
+        return Some((t1, 1));
+    }
+    if best_ask < tier2_max {
+        return Some((t2, 2));
+    }
+    // 第三档:需有阈值上界且 best_ask < 阈值
+    match threshold {
+        Some(th) if best_ask < th => Some((t3, 3)),
+        _ => None,
+    }
+}
+
+/// 完整信号决策:幂等检查 + 三档判定。
+pub fn decide_buy(best_ask: f64, threshold: Option<f64>, already_triggered: bool,
+                  cfg: &ComebackCfg) -> ComebackDecision {
+    if already_triggered {
+        return ComebackDecision::Skip { reason: "本期该方向已触发".into() };
+    }
+    match tier_size(best_ask, threshold, cfg.tier1_max, cfg.tier2_max,
+                    cfg.tier1_size, cfg.tier2_size, cfg.tier3_size) {
+        Some((size, tier)) => ComebackDecision::Buy { size, tier },
+        None => ComebackDecision::Skip { reason: "best_ask 未跌破阈值".into() },
+    }
+}
+
 /// 第 15 百分位(线性插值法,与 numpy.percentile 默认一致)。空样本返回 None。
 /// 升序排序后 index = 0.15 * (n-1),取相邻整数位线性插值。
 pub fn percentile_15(samples: &[f64]) -> Option<f64> {
@@ -112,5 +165,79 @@ mod tests {
         assert!(p.is_some());
         let (_, n) = store.load_comeback_threshold("eth").unwrap().unwrap();
         assert_eq!(n, 5);
+    }
+
+    use crate::comeback::{tier_size, decide_buy, ComebackDecision, ComebackCfg};
+
+    fn cfg() -> ComebackCfg {
+        ComebackCfg { tier1_max: 0.15, tier1_size: 5.0, tier2_max: 0.25, tier2_size: 3.0, tier3_size: 1.0, window: 50 }
+    }
+
+    #[test]
+    fn tier1_below_0_15() {
+        // best_ask=0.10 < 0.15 -> $5,tier1
+        assert_eq!(tier_size(0.10, Some(0.345), 0.15, 0.25, 5.0, 3.0, 1.0), Some((5.0, 1)));
+    }
+
+    #[test]
+    fn tier2_0_15_to_0_25() {
+        assert_eq!(tier_size(0.15, Some(0.345), 0.15, 0.25, 5.0, 3.0, 1.0), Some((3.0, 2)));
+        assert_eq!(tier_size(0.20, Some(0.345), 0.15, 0.25, 5.0, 3.0, 1.0), Some((3.0, 2)));
+        assert_eq!(tier_size(0.249, Some(0.345), 0.15, 0.25, 5.0, 3.0, 1.0), Some((3.0, 2)));
+    }
+
+    #[test]
+    fn tier3_0_25_to_threshold() {
+        assert_eq!(tier_size(0.25, Some(0.345), 0.15, 0.25, 5.0, 3.0, 1.0), Some((1.0, 3)));
+        assert_eq!(tier_size(0.34, Some(0.345), 0.15, 0.25, 5.0, 3.0, 1.0), Some((1.0, 3)));
+    }
+
+    #[test]
+    fn tier3_at_threshold_not_triggered() {
+        // best_ask == 阈值 -> 不触发(需 < 阈值)
+        assert_eq!(tier_size(0.345, Some(0.345), 0.15, 0.25, 5.0, 3.0, 1.0), None);
+    }
+
+    #[test]
+    fn above_threshold_not_triggered() {
+        // best_ask=0.40 > 阈值 0.345 -> 不触发
+        assert_eq!(tier_size(0.40, Some(0.345), 0.15, 0.25, 5.0, 3.0, 1.0), None);
+    }
+
+    #[test]
+    fn at_one_not_triggered() {
+        // best_ask=1.0 零边际,不触发
+        assert_eq!(tier_size(1.0, Some(0.345), 0.15, 0.25, 5.0, 3.0, 1.0), None);
+    }
+
+    #[test]
+    fn no_threshold_tier3_skipped() {
+        // 冷启动:阈值 None,0.30 在第三档区间但无上界 -> None
+        assert_eq!(tier_size(0.30, None, 0.15, 0.25, 5.0, 3.0, 1.0), None);
+    }
+
+    #[test]
+    fn no_threshold_tier1_2_still_work() {
+        // 冷启动:阈值 None,第一/二档仍可用(绝对分界)
+        assert_eq!(tier_size(0.10, None, 0.15, 0.25, 5.0, 3.0, 1.0), Some((5.0, 1)));
+        assert_eq!(tier_size(0.20, None, 0.15, 0.25, 5.0, 3.0, 1.0), Some((3.0, 2)));
+    }
+
+    #[test]
+    fn decide_buy_skips_when_already_triggered() {
+        let d = decide_buy(0.10, Some(0.345), true, &cfg());
+        assert!(matches!(d, ComebackDecision::Skip { reason } if reason.contains("已触发")));
+    }
+
+    #[test]
+    fn decide_buy_returns_tier1() {
+        let d = decide_buy(0.10, Some(0.345), false, &cfg());
+        assert_eq!(d, ComebackDecision::Buy { size: 5.0, tier: 1 });
+    }
+
+    #[test]
+    fn decide_buy_skips_when_above_threshold() {
+        let d = decide_buy(0.40, Some(0.345), false, &cfg());
+        assert!(matches!(d, ComebackDecision::Skip { reason } if reason.contains("未跌破")));
     }
 }
