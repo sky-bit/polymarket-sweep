@@ -71,6 +71,9 @@ impl Store {
         // 看板 missed_windows(未成交窗口):bot-owned 表,与 risk_state 同模式建表。
         Self::create_missed_windows(&conn)?;
         Self::create_comeback_tables(&conn)?;
+        // 双策略:sim_pnl 加 strategy 列 + 自增 PK(同一秒 A/B 两笔结算不再冲突)。
+        // 旧表 PK 是 ts(单策略),迁移为 id AUTOINCREMENT + strategy DEFAULT 'A'。
+        Self::migrate_sim_pnl_dual_strategy(&conn)?;
         Ok(Self { conn })
     }
 
@@ -112,6 +115,36 @@ impl Store {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// 双策略:sim_pnl 从单策略(ts PK)迁移为多策略(id AUTOINCREMENT PK + strategy 列)。
+    /// 旧表 PK=ts → 同秒两笔结算会冲突;新表用自增 id,每笔结算独立一行,strategy 标记来源。
+    /// 旧表无 strategy 列 → 重建为新 schema,历史行 strategy 默认 'A'。表不存在(测试 :memory:)
+    /// 时跳过(create_python_tables 建新 schema)。幂等:已是新 schema 则不动。
+    fn migrate_sim_pnl_dual_strategy(conn: &Connection) -> Result<()> {
+        if !Self::table_exists(conn, "sim_pnl")? {
+            return Ok(()); // 全新/测试库:由 create_python_tables 建新 schema
+        }
+        let cols = Self::column_names(conn, "sim_pnl")?;
+        if cols.iter().any(|c| c == "strategy") && cols.iter().any(|c| c == "id") {
+            return Ok(()); // 已迁移
+        }
+        // 重建:新 schema → 拷数据 → 替换。
+        conn.execute_batch(
+            "CREATE TABLE sim_pnl_new (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               ts INTEGER NOT NULL,
+               realized REAL,
+               equity REAL,
+               strategy TEXT NOT NULL DEFAULT 'A'
+             );
+             INSERT INTO sim_pnl_new (ts, realized, equity, strategy)
+               SELECT ts, realized, equity, 'A' FROM sim_pnl;
+             DROP TABLE sim_pnl;
+             ALTER TABLE sim_pnl_new RENAME TO sim_pnl;
+             CREATE INDEX IF NOT EXISTS idx_sim_pnl_ts ON sim_pnl(ts);",
+        )?;
+        Ok(())
     }
 
     /// 看板 missed_windows 表(bot-owned,幂等创建):每次滚动退役未成交窗口时记一行。
@@ -218,8 +251,9 @@ impl Store {
         }
     }
 
-    /// 读取今日 sim_fills 中 side 以 "CB_T" 开头的(comeback 触发记录),
-    /// 返回 (window_end_ts, underlying, side) 用于恢复幂等集。
+    /// 读取今日 sim_fills 中 side 以 "CM" 开头的(comeback 双策略触发记录:
+    /// CMA_T* 策略 A / CMB_T* 策略 B),返回 (window_end_ts, underlying, side)
+    /// 用于恢复幂等集。调用方按 side 前缀(CMA_/CMB_)路由到 cb_trig_a / cb_trig_b。
     /// 按 ts 降序取最近 100 条(单日不会超 100 次触发)。
     /// 注:sim_fills 表由 Python 侧在真实 sweep.db 建好;全新/空库调用前应建表。
     pub fn recent_comeback_fills_today(&self) -> Result<Vec<(i64, String, String)>> {
@@ -230,7 +264,7 @@ impl Store {
         }
         let mut stmt = self.conn.prepare(
             "SELECT window_end_ts, underlying, side FROM sim_fills
-             WHERE side LIKE 'CB_T%' ORDER BY ts DESC LIMIT 100",
+             WHERE side LIKE 'CM%' ORDER BY ts DESC LIMIT 100",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let mut out = Vec::new();
@@ -262,13 +296,13 @@ impl Store {
         Ok(())
     }
 
-    /// 写入一条结算 PnL 记录。同一秒可能有两笔结算落地(ts = PK),冲突时
-    /// upsert:realized 累加(两笔都保留),equity 取最新一笔的余额。
-    pub fn record_pnl_conn(conn: &Connection, ts: i64, realized: f64, equity: f64) -> Result<()> {
+    /// 写入一条结算 PnL 记录(双策略:每笔独立一行,自增 id PK;strategy="A"/"B")。
+    /// 旧表(ts PK + ON CONFLICT upsert)已在 Store::open 迁移为自增 id + strategy 列;
+    /// 新 schema 用 plain INSERT,同秒 A/B 两笔不再冲突。
+    pub fn record_pnl_conn(conn: &Connection, ts: i64, realized: f64, equity: f64, strategy: &str) -> Result<()> {
         conn.execute(
-            "INSERT INTO sim_pnl (ts, realized, equity) VALUES (?1,?2,?3)
-             ON CONFLICT(ts) DO UPDATE SET realized = sim_pnl.realized + ?2, equity = ?3",
-            rusqlite::params![ts, realized, equity],
+            "INSERT INTO sim_pnl (ts, realized, equity, strategy) VALUES (?1,?2,?3,?4)",
+            rusqlite::params![ts, realized, equity, strategy],
         )?;
         Ok(())
     }
@@ -301,8 +335,8 @@ impl Store {
     }
 
     #[allow(dead_code)]
-    pub fn record_pnl(&self, ts: i64, realized: f64, equity: f64) -> Result<()> {
-        Self::record_pnl_conn(&self.conn, ts, realized, equity)
+    pub fn record_pnl(&self, ts: i64, realized: f64, equity: f64, strategy: &str) -> Result<()> {
+        Self::record_pnl_conn(&self.conn, ts, realized, equity, strategy)
     }
 
     /// 记录一个未成交窗口(看板统计漏单)。调用方负责去重(每 window_start_ts+underlying 一行)。
@@ -364,7 +398,9 @@ impl Store {
     pub fn create_python_tables(&self) -> Result<()> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sim_pnl (
-               ts INTEGER PRIMARY KEY, realized REAL, equity REAL
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               ts INTEGER NOT NULL, realized REAL, equity REAL,
+               strategy TEXT NOT NULL DEFAULT 'A'
              );
              CREATE TABLE IF NOT EXISTS signals (
                ts INTEGER, condition_id TEXT, asset TEXT, side TEXT,
@@ -386,9 +422,10 @@ impl Store {
 
     /// 最近一次持久化的 equity(看板 equity 曲线的末点)。无记录时返回 None,
     /// 用于 PaperBroker 进程重启时以此续作起始现金(避免每次重置回 $10,000)。
+    /// 双策略下同秒可能两行,取 id 最大(最后插入)的那行。
     pub fn last_equity(&self) -> Result<Option<f64>> {
         match self.conn.query_row(
-            "SELECT equity FROM sim_pnl ORDER BY ts DESC LIMIT 1",
+            "SELECT equity FROM sim_pnl ORDER BY id DESC LIMIT 1",
             [], |r| r.get(0),
         ) {
             Ok(v) => Ok(Some(v)),
@@ -510,28 +547,37 @@ mod tests {
         assert_eq!(m, 5);
     }
 
-    // sim_pnl is the dashboard's equity curve (ts PK). Mirror the Python schema exactly.
+    // sim_pnl: 双策略 schema(id AUTOINCREMENT PK + strategy 列),与 Store::open 迁移后一致。
     const PNL_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sim_pnl (
-      ts INTEGER PRIMARY KEY,
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts INTEGER NOT NULL,
       realized REAL,
-      equity REAL
+      equity REAL,
+      strategy TEXT NOT NULL DEFAULT 'A'
     );";
 
     #[test]
     fn roundtrip_pnl() {
         let store = Store::open(":memory:").unwrap();
         store.conn.execute_batch(PNL_SCHEMA).unwrap();
-        store.record_pnl(1000, 5.0, 10005.0).unwrap();
-        store.record_pnl(1001, -3.0, 10002.0).unwrap();
-        // 同一秒两笔结算(ts=1001 冲突):realized 累加、equity 取最新,行数不增加。
-        store.record_pnl(1001, -1.0, 10001.0).unwrap();
+        store.record_pnl(1000, 5.0, 10005.0, "A").unwrap();
+        store.record_pnl(1001, -3.0, 10002.0, "A").unwrap();
+        // 双策略:同秒(ts=1001)A/B 各一笔 → 各自独立一行(自增 id PK,不再 upsert)。
+        store.record_pnl(1001, -1.0, 10001.0, "B").unwrap();
         let (n, sum_realized, min_equity): (i64, f64, f64) = store.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(realized),0), COALESCE(MIN(equity),0) FROM sim_pnl",
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).unwrap();
-        assert_eq!(n, 2); // 仍是 2 行:ts=1001 被 upsert 而非新增
+        assert_eq!(n, 3); // 3 行:同秒不再合并
         assert!((sum_realized - 1.0).abs() < 1e-9); // 5 + (-3) + (-1)
-        assert!((min_equity - 10001.0).abs() < 1e-9); // equity 被最新值覆盖
+        assert!((min_equity - 10001.0).abs() < 1e-9);
+        // strategy 列正确写入:同秒两行,A 在前(id 小),B 在后。
+        let mut stmt = store.conn.prepare(
+            "SELECT strategy FROM sim_pnl WHERE ts=1001 ORDER BY id",
+        ).unwrap();
+        let strs: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(strs, vec!["A", "B"]);
     }
 
     #[test]
@@ -542,7 +588,7 @@ mod tests {
         let f = fill();
         store.transaction(|conn| {
             Store::insert_fill_conn(conn, &f)?;
-            Store::record_pnl_conn(conn, 1000, 5.0, 10005.0)?;
+            Store::record_pnl_conn(conn, 1000, 5.0, 10005.0, "A")?;
             Ok(())
         }).unwrap();
         // 事务内两写均提交
@@ -573,9 +619,9 @@ mod tests {
         store.conn.execute_batch(PNL_SCHEMA).unwrap();
         // 空表 -> None(起始回退 $10,000)
         assert!(store.last_equity().unwrap().is_none());
-        store.record_pnl(1000, 5.0, 10005.0).unwrap();
-        store.record_pnl(1002, -3.0, 10002.0).unwrap();
-        // 非空 -> 取 ts 最大行的 equity(1002 -> 10002.0)
+        store.record_pnl(1000, 5.0, 10005.0, "A").unwrap();
+        store.record_pnl(1002, -3.0, 10002.0, "A").unwrap();
+        // 非空 -> 取 id 最大(最后插入)行的 equity(1002 -> 10002.0)
         assert_eq!(store.last_equity().unwrap(), Some(10002.0));
     }
 
@@ -751,15 +797,15 @@ mod tests {
     // --- Task 6:recent_comeback_fills_today(重启恢复幂等集)---
 
     #[test]
-    fn recent_comeback_fills_today_returns_only_cb_marked() {
+    fn recent_comeback_fills_today_returns_only_cm_marked() {
         let store = Store::open(":memory:").unwrap();
         store.create_python_tables().unwrap();
-        // 两笔 comeback fill(side=CB_T*) + 一笔扫尾 fill(side=BUY)。
+        // 两笔 comeback fill(side=CMA_T*/CMB_T*) + 一笔扫尾 fill(side=BUY)。
         store.insert_fill(&Fill { ts: 100, condition_id: "c1".into(), asset: "a1".into(),
-            side: "CB_T1".into(), size: 5.0, price: 0.10, outcome: "up".into(),
+            side: "CMA_T1".into(), size: 5.0, price: 0.10, outcome: "up".into(),
             window_end_ts: 1000, underlying: "btc".into(), minutes: 5 }).unwrap();
         store.insert_fill(&Fill { ts: 200, condition_id: "c2".into(), asset: "a2".into(),
-            side: "CB_T3".into(), size: 1.0, price: 0.30, outcome: "down".into(),
+            side: "CMB_T3".into(), size: 1.0, price: 0.30, outcome: "down".into(),
             window_end_ts: 2000, underlying: "eth".into(), minutes: 5 }).unwrap();
         store.insert_fill(&Fill { ts: 150, condition_id: "c3".into(), asset: "a3".into(),
             side: "BUY".into(), size: 100.0, price: 0.99, outcome: "up".into(),
@@ -768,15 +814,15 @@ mod tests {
         // 按 ts DESC 排序:ts=200 在 ts=100 之前。
         rows.sort_by(|a, b| b.0.cmp(&a.0));
         assert_eq!(rows.len(), 2);
-        // 每行 (window_end_ts, underlying, side_marker)。
+        // 每行 (window_end_ts, underlying, side_marker);side 前缀区分策略 A/B。
         let (ws1, u1, s1) = &rows[0];
         assert_eq!(*ws1, 2000);
         assert_eq!(u1, "eth");
-        assert_eq!(s1, "CB_T3");
+        assert_eq!(s1, "CMB_T3");
         let (ws2, u2, s2) = &rows[1];
         assert_eq!(*ws2, 1000);
         assert_eq!(u2, "btc");
-        assert_eq!(s2, "CB_T1");
+        assert_eq!(s2, "CMA_T1");
     }
 
     #[test]
@@ -785,5 +831,45 @@ mod tests {
         let store = Store::open(":memory:").unwrap();
         let rows = store.recent_comeback_fills_today().unwrap();
         assert!(rows.is_empty());
+    }
+
+    // --- 双策略:sim_pnl schema 迁移(ts PK → id AUTOINCREMENT + strategy) ---
+
+    #[test]
+    fn migrate_sim_pnl_rebuilds_legacy_table_with_strategy_column() {
+        // 旧 schema(ts PK,无 strategy/id 列)→ Store::open 迁移为新 schema。
+        let db = std::env::temp_dir().join(format!("sweep_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        // 手动建旧 schema 并写入历史数据(模拟生产库)。
+        {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sim_pnl (ts INTEGER PRIMARY KEY, realized REAL, equity REAL);
+                 INSERT INTO sim_pnl (ts, realized, equity) VALUES (1000, 5.0, 10005.0);
+                 INSERT INTO sim_pnl (ts, realized, equity) VALUES (1001, -3.0, 10002.0);",
+            ).unwrap();
+        }
+        // Store::open 触发迁移。
+        let store = Store::open(&db).unwrap();
+        // 历史行保留,strategy 默认 'A',id 自增。
+        let (n, has_id, has_strategy): (i64, i64, i64) = store.conn.query_row(
+            "SELECT COUNT(*),
+                    (SELECT COUNT(*) FROM pragma_table_info('sim_pnl') WHERE name='id'),
+                    (SELECT COUNT(*) FROM pragma_table_info('sim_pnl') WHERE name='strategy')
+             FROM sim_pnl", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(n, 2, "legacy rows preserved");
+        assert_eq!(has_id, 1, "id column added");
+        assert_eq!(has_strategy, 1, "strategy column added");
+        // 同秒两笔不再冲突(A/B 各一行)。
+        store.record_pnl(1001, -1.0, 10001.0, "B").unwrap();
+        let n_after: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM sim_pnl WHERE ts=1001", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(n_after, 2, "same-ts A/B rows coexist (no upsert)");
+        // 幂等:再次 open 不重复迁移。
+        drop(store);
+        let _store2 = Store::open(&db).unwrap();
+        let _ = std::fs::remove_file(&db);
     }
 }

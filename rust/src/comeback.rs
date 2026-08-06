@@ -6,27 +6,29 @@
 use crate::store::Store;
 use anyhow::Result;
 
-/// comeback 信号决策:买(含档位/下注)或跳过(含原因)。
+/// comeback 信号决策:买(含下注 USDC 额 + 档位)或跳过(含原因)。
 #[derive(Debug, PartialEq)]
 pub enum ComebackDecision {
-    Buy { size: f64, tier: u8 },
+    Buy { stake_usdc: f64, tier: u8 },
     Skip { reason: String },
 }
 
-/// comeback 配置(从 config.toml [comeback] 段加载,Task 4 定义)。
+/// comeback 配置(从 config.toml [comeback] 段加载)。
 #[derive(Debug, Clone)]
 pub struct ComebackCfg {
-    pub tier1_max: f64,    // 第一档上界(< 此值 -> $5)
-    pub tier1_size: f64,
-    pub tier2_max: f64,    // 第二档上界(< 此值 -> $3)
+    pub tier1_max: f64,    // 第一档上界(< 此值 -> tier1)
+    pub tier1_size: f64,   // 第一档下注 USDC 额
+    pub tier2_max: f64,    // 第二档上界(< 此值 -> tier2)
     pub tier2_size: f64,
-    pub tier3_size: f64,   // 第三档(>=tier2_max ~ 阈值 -> $1)
+    pub tier3_size: f64,   // 第三档(>=tier2_max ~ 阈值)
     pub window: i64,       // 滚动窗口大小(50)
 }
 
-/// 三档判定:返回 (size, tier),不触发返回 None。
+/// 三档判定:返回 (stake_usdc, tier),不触发返回 None。
 /// threshold=None(冷启动样本0)时第三档无上界 -> 不触发第三档;第一/二档仍可用。
 /// best_ask >= 1.0(零边际)或 >= 阈值(未跌破) -> 不触发。
+/// NOTE: 返回的 size 是 **USDC 名义额**(下注金额),不是份数。
+/// 调用方须用 shares_for_usdc 换算成份数再传给 PaperBroker::place_buy(size=份数)。
 pub fn tier_size(best_ask: f64, threshold: Option<f64>,
                 tier1_max: f64, tier2_max: f64,
                 t1: f64, t2: f64, t3: f64) -> Option<(f64, u8)> {
@@ -46,7 +48,16 @@ pub fn tier_size(best_ask: f64, threshold: Option<f64>,
     }
 }
 
-/// 完整信号决策:幂等检查 + 三档判定。
+/// USDC 名义额 -> 份数(股数)。price<=0 时返回 None(无法定价)。
+/// PaperBroker 的 place_buy size 参数是份数,cost = 份数*price ≈ stake_usdc。
+pub fn shares_for_usdc(stake_usdc: f64, price: f64) -> Option<f64> {
+    if price <= 0.0 || !price.is_finite() {
+        return None;
+    }
+    Some(stake_usdc / price)
+}
+
+/// 完整信号决策:幂等检查 + 三档判定。返回 stake_usdc(USDC 名义额)。
 pub fn decide_buy(best_ask: f64, threshold: Option<f64>, already_triggered: bool,
                   cfg: &ComebackCfg) -> ComebackDecision {
     if already_triggered {
@@ -54,7 +65,7 @@ pub fn decide_buy(best_ask: f64, threshold: Option<f64>, already_triggered: bool
     }
     match tier_size(best_ask, threshold, cfg.tier1_max, cfg.tier2_max,
                     cfg.tier1_size, cfg.tier2_size, cfg.tier3_size) {
-        Some((size, tier)) => ComebackDecision::Buy { size, tier },
+        Some((stake_usdc, tier)) => ComebackDecision::Buy { stake_usdc, tier },
         None => ComebackDecision::Skip { reason: "best_ask 未跌破阈值".into() },
     }
 }
@@ -232,7 +243,7 @@ mod tests {
     #[test]
     fn decide_buy_returns_tier1() {
         let d = decide_buy(0.10, Some(0.345), false, &cfg());
-        assert_eq!(d, ComebackDecision::Buy { size: 5.0, tier: 1 });
+        assert_eq!(d, ComebackDecision::Buy { stake_usdc: 5.0, tier: 1 });
     }
 
     #[test]
