@@ -915,7 +915,7 @@ function cbFillRowHTML(r){
     '</div>';
 }
 function renderCbFills(data){
-  var box = $('cbFills'), sub = $('cbFillsSub);
+  var box = $('cbFills'), sub = $('cbFillsSub');
   var list = data && Array.isArray(data.fills) ? data.fills : [];
   if (list.length) {
     sub.textContent = list.length + ' 笔';
