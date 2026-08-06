@@ -9,6 +9,8 @@ pub struct Config {
     pub broker: Broker,
     #[serde(default)]
     pub twap: Twap,
+    #[serde(default)]
+    pub comeback: Comeback,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -37,6 +39,51 @@ impl Default for Twap {
             url: default_twap_url(),
             trend_eps: default_twap_eps(),
             use_ref_cross: default_twap_use_ref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Comeback {
+    #[serde(default = "default_cb_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_cb_percentile")]
+    pub percentile: f64,
+    #[serde(default = "default_cb_window")]
+    pub window: i64,
+    #[serde(default = "default_cb_tier1_max")]
+    pub tier1_max: f64,
+    #[serde(default = "default_cb_tier1_size")]
+    pub tier1_size: f64,
+    #[serde(default = "default_cb_tier2_max")]
+    pub tier2_max: f64,
+    #[serde(default = "default_cb_tier2_size")]
+    pub tier2_size: f64,
+    #[serde(default = "default_cb_tier3_size")]
+    pub tier3_size: f64,
+}
+
+fn default_cb_enabled() -> bool { false }
+fn default_cb_percentile() -> f64 { 15.0 }
+fn default_cb_window() -> i64 { 50 }
+fn default_cb_tier1_max() -> f64 { 0.15 }
+fn default_cb_tier1_size() -> f64 { 5.0 }
+fn default_cb_tier2_max() -> f64 { 0.25 }
+fn default_cb_tier2_size() -> f64 { 3.0 }
+fn default_cb_tier3_size() -> f64 { 1.0 }
+
+/// `#[serde(default)]` 于 `Config.comeback` 需要 `Comeback: Default`(缺 `[comeback]` 段时整段取默认)。
+impl Default for Comeback {
+    fn default() -> Self {
+        Self {
+            enabled: default_cb_enabled(),
+            percentile: default_cb_percentile(),
+            window: default_cb_window(),
+            tier1_max: default_cb_tier1_max(),
+            tier1_size: default_cb_tier1_size(),
+            tier2_max: default_cb_tier2_max(),
+            tier2_size: default_cb_tier2_size(),
+            tier3_size: default_cb_tier3_size(),
         }
     }
 }
@@ -93,5 +140,41 @@ mod tests {
         assert!(c.strategy.price_min > 0.9);
         assert!(c.strategy.entry_window_s > 0);
         assert!(c.strategy.max_size_per_window > 0.0);
+    }
+
+    #[test]
+    fn parse_comeback_section() {
+        let cfg_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/strategy.toml");
+        let c = Config::load(cfg_path).expect("load config");
+        assert!(c.comeback.enabled, "comeback should be enabled in strategy.toml");
+        assert!((c.comeback.tier1_max - 0.15).abs() < 1e-9);
+        assert!((c.comeback.tier1_size - 5.0).abs() < 1e-9);
+        assert!((c.comeback.tier2_max - 0.25).abs() < 1e-9);
+        assert!((c.comeback.tier2_size - 3.0).abs() < 1e-9);
+        assert!((c.comeback.tier3_size - 1.0).abs() < 1e-9);
+        assert_eq!(c.comeback.window, 50);
+        assert!((c.comeback.percentile - 15.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn comeback_default_when_section_absent() {
+        let toml = r#"
+[market]
+underlyings = ["eth"]
+windows = ["5m"]
+[strategy]
+price_min = 0.99
+entry_window_s = 10
+max_size_per_window = 1.0
+daily_stop = 0.0
+cooldown_after_loss = 1
+only_5m = true
+[broker]
+mode = "paper"
+"#;
+        let c: Config = toml::from_str(toml).unwrap();
+        assert!(!c.comeback.enabled);
+        assert!((c.comeback.tier1_max - 0.15).abs() < 1e-9);
+        assert_eq!(c.comeback.window, 50);
     }
 }

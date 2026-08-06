@@ -13,7 +13,7 @@ cooldown_after_loss = 0
 only_5m = true
 
 [broker]
-mode = "sidecar"
+mode = "paper"
 
 [twap]
 # TWAP 翻转预警门:book 到价但 30s/60s TWAP 趋势朝 favorite 反方向漂移(翻转前置)时跳过。
@@ -25,3 +25,13 @@ enabled = true
 url = "http://127.0.0.1:8901"
 trend_eps = 0.0005
 use_ref_cross = false
+
+[comeback]
+enabled = true
+percentile = 15.0
+window = 50
+tier1_max = 0.15
+tier1_size = 5.0
+tier2_max = 0.25
+tier2_size = 3.0
+tier3_size = 1.0
