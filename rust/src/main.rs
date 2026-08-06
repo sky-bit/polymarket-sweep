@@ -1059,6 +1059,11 @@ async fn main() -> Result<()> {
                                     }) {
                                         tracing::warn!("comeback buy writes failed (rolled back): {e}");
                                     }
+                                    // 把 comeback 成交插入 bought HashMap,使下方 MarketResolved
+                                    // 分支的扫尾结算循环统一实现 PnL(与 sweep Buy 路径同口径:
+                                    // 赢 +size*(1-price) / 败 -size*price,现金按赎回值入账)。
+                                    // spec §6:comeback 持仓必须与 sweep 持仓一样结算。
+                                    bought.insert(asset_id.clone(), (f.size, f.price, f.ts));
                                     tracing::info!(
                                         "comeback BUY {side} {:.0}@{:.3} tier{tier} {} end={} thresh={:?} cash={:.2}",
                                         f.size, f.price, w.underlying, w.end_ts, threshold, pb.cash(),
@@ -1565,6 +1570,35 @@ mod tests {
         assert!((cash_after_win - (10000.0 + pnl_win)).abs() < 1e-6); // 10001.0
         // 结算阶段只入账赎回价值:现金增量 = size(而非 pnl=1)。
         assert!((cash_after_win - b.cash()).abs() - f.size < 1e-6); // 10001 - 9901 = 100
+    }
+
+    #[test]
+    fn settle_cash_comeback_buy_low_price_win() {
+        // comeback 低价买入场景(spec §6):5 股 @0.10 → 赢 +0.90/股 = 4.5 净利。
+        // settle_cash 以买入前现金(此处 10000)为输入,胜者入账赎回值 size(=5)。
+        // 结算后现金 = 10000 + 5 = 10005;净利 = size*(1-price) = 5*0.9 = 4.5。
+        let cash_before = 10000.0;
+        let size = 5.0;
+        let price = 0.10;
+        // 模拟 place_buy 已扣成本:cash_after_buy = cash_before - size*price。
+        let cash_after_buy = cash_before - size * price;
+        // settle_cash 入参 = cash_after_buy + size*price(加回成本,以买入前余额为基准)。
+        let won_cash = settle_cash(cash_after_buy + size * price, size, price, true);
+        assert!((won_cash - (cash_before + size * (1.0 - price))).abs() < 1e-6); // 10004.5
+        assert!((won_cash - cash_after_buy).abs() - size < 1e-6); // 增量 = size = 5
+    }
+
+    #[test]
+    fn settle_cash_comeback_buy_low_price_loss() {
+        // comeback 低价买入败者:5 股 @0.10 → 全损 -0.10/股 = -0.5 净损。
+        // 败者赎回 0,结算后现金 = 买入后现金(已扣成本)= 9999.5。
+        let cash_before = 10000.0;
+        let size = 5.0;
+        let price = 0.10;
+        let cash_after_buy = cash_before - size * price;
+        let lost_cash = settle_cash(cash_after_buy + size * price, size, price, false);
+        assert!((lost_cash - cash_after_buy).abs() < 1e-6); // 9999.5
+        assert!((lost_cash - (cash_before - size * price)).abs() < 1e-6);
     }
 
     // --- 单侧守卫(per-condition):一窗只买一侧 favorite,禁止两侧同时买 ---
