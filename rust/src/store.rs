@@ -218,6 +218,26 @@ impl Store {
         }
     }
 
+    /// 读取今日 sim_fills 中 side 以 "CB_T" 开头的(comeback 触发记录),
+    /// 返回 (window_end_ts, underlying, side) 用于恢复幂等集。
+    /// 按 ts 降序取最近 100 条(单日不会超 100 次触发)。
+    /// 注:sim_fills 表由 Python 侧在真实 sweep.db 建好;全新/空库调用前应建表。
+    pub fn recent_comeback_fills_today(&self) -> Result<Vec<(i64, String, String)>> {
+        // sim_fills 表可能不存在(:memory: 测试 / 全新库)。表不存在时返回空 vec,
+        // 调用方据此安全跳过(冷启动无历史触发记录)。
+        if !Self::table_exists(&self.conn, "sim_fills")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT window_end_ts, underlying, side FROM sim_fills
+             WHERE side LIKE 'CB_T%' ORDER BY ts DESC LIMIT 100",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows { out.push(row?); }
+        Ok(out)
+    }
+
     // --- &Connection 级写入(供事务内复用;单写方法委托到它们,SQL 单一来源) ---
 
     pub fn insert_fill_conn(conn: &Connection, f: &Fill) -> Result<()> {
@@ -726,5 +746,44 @@ mod tests {
         assert_eq!(v.len(), 50);
         assert!((v[0] - 0.110).abs() < 1e-9);
         assert!((v[49] - 0.159).abs() < 1e-9);
+    }
+
+    // --- Task 6:recent_comeback_fills_today(重启恢复幂等集)---
+
+    #[test]
+    fn recent_comeback_fills_today_returns_only_cb_marked() {
+        let store = Store::open(":memory:").unwrap();
+        store.create_python_tables().unwrap();
+        // 两笔 comeback fill(side=CB_T*) + 一笔扫尾 fill(side=BUY)。
+        store.insert_fill(&Fill { ts: 100, condition_id: "c1".into(), asset: "a1".into(),
+            side: "CB_T1".into(), size: 5.0, price: 0.10, outcome: "up".into(),
+            window_end_ts: 1000, underlying: "btc".into(), minutes: 5 }).unwrap();
+        store.insert_fill(&Fill { ts: 200, condition_id: "c2".into(), asset: "a2".into(),
+            side: "CB_T3".into(), size: 1.0, price: 0.30, outcome: "down".into(),
+            window_end_ts: 2000, underlying: "eth".into(), minutes: 5 }).unwrap();
+        store.insert_fill(&Fill { ts: 150, condition_id: "c3".into(), asset: "a3".into(),
+            side: "BUY".into(), size: 100.0, price: 0.99, outcome: "up".into(),
+            window_end_ts: 1500, underlying: "btc".into(), minutes: 5 }).unwrap();
+        let mut rows = store.recent_comeback_fills_today().unwrap();
+        // 按 ts DESC 排序:ts=200 在 ts=100 之前。
+        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        assert_eq!(rows.len(), 2);
+        // 每行 (window_end_ts, underlying, side_marker)。
+        let (ws1, u1, s1) = &rows[0];
+        assert_eq!(*ws1, 2000);
+        assert_eq!(u1, "eth");
+        assert_eq!(s1, "CB_T3");
+        let (ws2, u2, s2) = &rows[1];
+        assert_eq!(*ws2, 1000);
+        assert_eq!(u2, "btc");
+        assert_eq!(s2, "CB_T1");
+    }
+
+    #[test]
+    fn recent_comeback_fills_today_empty_when_table_absent() {
+        // 全新 :memory: 库无 sim_fills 表 → 返回空 vec(不报错,冷启动安全跳过)。
+        let store = Store::open(":memory:").unwrap();
+        let rows = store.recent_comeback_fills_today().unwrap();
+        assert!(rows.is_empty());
     }
 }

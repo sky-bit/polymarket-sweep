@@ -837,6 +837,39 @@ async fn main() -> Result<()> {
             }
         }
     }
+    // --- comeback 双模块装配(扫尾策略停用时启用)---
+    // cb_enabled=true 时主循环 Book 分支跳过扫尾信号链路(compute_signal/entry_gate/TWAP 门),
+    // 只跑 comeback 路径(recorder 跟最低价 + trader 三档判定 + 幂等下单)。扫尾相关 use 语句
+    // 保留(不删扫尾代码,YAGNI 重组大循环风险高),标 #[allow(unused)] 抑制 dead-code 警告。
+    let cb_enabled = cfg.comeback.enabled;
+    let cb_cfg = if cb_enabled {
+        Some(comeback::ComebackCfg {
+            tier1_max: cfg.comeback.tier1_max, tier1_size: cfg.comeback.tier1_size,
+            tier2_max: cfg.comeback.tier2_max, tier2_size: cfg.comeback.tier2_size,
+            tier3_size: cfg.comeback.tier3_size, window: cfg.comeback.window,
+        })
+    } else { None };
+    let mut recorder = recorder::Recorder::new();
+    // 幂等触发记录:HashSet<(window_end_ts, underlying, side)> 重启从 sim_fills 恢复。
+    // 同一期同一方向只触发一次 comeback 买入(无论 tier);重启时从 DB 恢复本期已触发的组合,
+    // 避免重启重复下单。key 与 Fill 的 (window_end_ts, underlying, outcome) 对齐。
+    let mut cb_triggered: HashSet<(i64, String, String)> = HashSet::new();
+    // 启动时从 sim_fills 恢复本期已触发的组合(避免重启重复下单)。
+    // DB 可能冷启动(空库 / sim_fills 表不存在)→ recent_comeback_fills_today 返回空 vec 安全跳过。
+    match store.recent_comeback_fills_today() {
+        Ok(rows) => {
+            for fill in rows {
+                cb_triggered.insert((fill.0, fill.1, fill.2));
+            }
+            tracing::info!("comeback: restored {} triggered combo(s) from DB", cb_triggered.len());
+        }
+        Err(e) => {
+            // 恢复失败不应阻断启动:空 cb_triggered 走冷启动(最坏情况:本期重复下单一次,
+            // 由 risk.check / place_buy 的现金门兜底)。记 WARN 供人工排查。
+            tracing::warn!("comeback: restore triggered set failed ({e}); starting cold");
+        }
+    }
+
     let mut ref_captured_at: HashMap<String, i64> = HashMap::new(); // asset -> 基准价捕获时刻
     // (underlying, start_ts) -> (ref_price, captured_at):同一窗口 up/down 两 asset 共享同一
     // 基准价与捕获时刻(否则各自在略有不同的时刻 capture,方向基线不一致)。见 Book 分支。
@@ -972,6 +1005,76 @@ async fn main() -> Result<()> {
                     set_miss_reason(&mut asset_to_ctx, &asset_id, MR_BOOK_FLOOR);
                     continue;
                 };
+
+                // --- comeback 双模块路径(cb_enabled=true 时走此分支,跳过扫尾信号链路)---
+                // recorder 跟踪每期每方向盘中最低 best_ask(数据积累,无论是否交易都跑);
+                // trader 读取动态阈值 + 三档判定 + 幂等下单。trading_enabled=false 时跳过下单
+                // 但仍更新 recorder(数据积累不停)。daily_stop=0 → risk.check 不停摆。
+                if let Some(ref cb) = cb_cfg {
+                    // (1) 数据积累:recorder 跟踪最低 best_ask(best_ask=None 已在上方拦截)。
+                    recorder.update_lowest(&w.underlying, w.end_ts, &side, Some(ask));
+                    // (2) 实盘模拟:阈值读取 + 三档判定 + 幂等
+                    //     阈值来自 comeback_dist 的 p15(冷启动 None → 第三档不触发,一/二档仍可用)。
+                    let threshold = match store.load_comeback_threshold(&w.underlying) {
+                        Ok(opt) => opt.map(|(p, _)| p),
+                        Err(e) => {
+                            tracing::warn!("comeback: load threshold {} failed ({e}); skipping", w.underlying);
+                            continue;
+                        }
+                    };
+                    let already = cb_triggered.contains(&(w.end_ts, w.underlying.clone(), side.clone()));
+                    let d = comeback::decide_buy(ask, threshold, already, cb);
+                    if let comeback::ComebackDecision::Buy { size, tier } = d {
+                        if !trading_enabled {
+                            tracing::debug!("comeback BUY skipped (trading_enabled=false) {side} {size}@{ask:.3} tier{tier}");
+                        } else {
+                            // 风控(daily_stop=0 不停摆;size 来自 tier_size 固定档位,需过 max_size_per_window 门)。
+                            match risk.check(&cfg.strategy, now, size) {
+                                GateResult::Allow => {
+                                    // pb.place_buy 签名:(asset, condition_id, size, price, available)。
+                                    // available=book.best_ask_size(盘口深度封顶;空盘口已在上方拦截)。
+                                    let f = match pb.place_buy(&asset_id, &cond, size, ask, book.best_ask_size).await {
+                                        Ok(f) => f,
+                                        Err(e) => {
+                                            tracing::warn!("comeback place_buy failed: {e}");
+                                            continue;
+                                        }
+                                    };
+                                    cb_triggered.insert((w.end_ts, w.underlying.clone(), side.clone()));
+                                    // 落库 sim_fills + sim_positions(原子事务;失败回滚不留半写)。
+                                    // Fill.side = "CB_T{tier}" 标记 comeback 来源(recent_comeback_fills_today
+                                    //   靠 side LIKE 'CB_T%' 恢复幂等集);Fill.outcome = side(up/down,实际方向)。
+                                    let fill = Fill {
+                                        ts: f.ts, condition_id: cond.clone(), asset: asset_id.clone(),
+                                        side: format!("CB_T{}", tier), size: f.size, price: f.price,
+                                        outcome: side.clone(), window_end_ts: w.end_ts,
+                                        underlying: w.underlying.clone(), minutes: w.minutes,
+                                    };
+                                    if let Err(e) = store.transaction(|conn| {
+                                        Store::insert_fill_conn(conn, &fill)?;
+                                        // P0-03: 写 OPEN 持仓行(重启恢复的持久化来源)。
+                                        Store::upsert_position_conn(conn, &cond, &asset_id, &side,
+                                                                    f.size, f.price, "OPEN", f.ts, 0)?;
+                                        Ok(())
+                                    }) {
+                                        tracing::warn!("comeback buy writes failed (rolled back): {e}");
+                                    }
+                                    tracing::info!(
+                                        "comeback BUY {side} {:.0}@{:.3} tier{tier} {} end={} thresh={:?} cash={:.2}",
+                                        f.size, f.price, w.underlying, w.end_ts, threshold, pb.cash(),
+                                    );
+                                }
+                                GateResult::Reject { reason } => {
+                                    tracing::debug!("comeback risk reject: {reason}");
+                                }
+                            }
+                        }
+                    }
+                    // comeback 路径到此结束;不 fallthrough 到扫尾信号链路。
+                    continue;
+                }
+
+                // --- 以下为扫尾策略路径(cb_enabled=false 时走;comeback 启用时不可达)---
                 let entry_ok = (w.end_ts - now) <= cfg.strategy.entry_window_s
                     && (now - w.end_ts) <= SETTLE_LAG_S;
 
@@ -1171,6 +1274,29 @@ async fn main() -> Result<()> {
                     "resolved #{resolutions}: winning {winning_asset_id} assets={}",
                     assets_ids.join(","),
                 );
+                // --- comeback 结算(cb_enabled=true 时:写 comeback_dist + 更新动态阈值)---
+                // 找到 winning_asset_id 对应的 ctx(asset_to_ctx 的 side 字段即 winner 方向:
+                // up token 赢 = "up" 方向赢;down token 赢 = "down" 方向赢)。recorder 用 winner_side
+                // 取该方向盘中最低 best_ask,写入 comeback_dist;update_threshold 重算 p15。
+                if let Some(ref cb) = cb_cfg {
+                    if let Some((_cond, w, side)) = asset_to_ctx.get(&winning_asset_id) {
+                        let winner_side = side.clone();
+                        let yes_final = if winner_side == "up" { 1.0 } else { 0.0 };
+                        if let Err(e) = recorder.settle(
+                            &store, &w.underlying, w.end_ts, &winner_side, yes_final, now, cb.window,
+                        ) {
+                            tracing::warn!(
+                                "comeback settle failed {} end={}: {e}", w.underlying, w.end_ts,
+                            );
+                        } else {
+                            tracing::info!(
+                                "comeback settle {} end={} winner={}", w.underlying, w.end_ts, winner_side,
+                            );
+                        }
+                        // 结算后退役旧窗口 tracker(释放内存:该期已结算,tracker 不再需要)。
+                        recorder.evict(w.end_ts);
+                    }
+                }
                 // 一个 market_resolved 覆盖窗口内全部 token(up/down);逐个结算 bought 中命中的
                 // 持仓。历史 bug:旧解析读单个 `asset_id`(事件里没有该字段 → 空串),导致
                 // bought.remove 永不命中、sim_pnl 始终为空 —— 现已改用 `assets_ids` 数组。
@@ -1864,5 +1990,26 @@ mod tests {
         assert_eq!(cls.missed.len(), 1);
         assert_eq!(cls.missed[0].3, MR_CHAINLINK_CONTRADICT);
         assert_eq!(cls.missed[0], (100, "btc".to_string(), 5, MR_CHAINLINK_CONTRADICT.to_string(), 0.0, "".to_string(), true));
+    }
+
+    // --- Task 6 装配 smoke:comeback 配置加载 + decide_buy 实盘阈值判定 ---
+
+    #[test]
+    fn comeback_config_loads_and_decides() {
+        // 装配 smoke:config [comeback] 加载 + decide_buy 在实盘阈值下产生 Buy
+        let cfg_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/strategy.toml");
+        let cfg = Config::load(cfg_path).expect("load config");
+        assert!(cfg.comeback.enabled);
+        let cb_cfg = comeback::ComebackCfg {
+            tier1_max: cfg.comeback.tier1_max, tier1_size: cfg.comeback.tier1_size,
+            tier2_max: cfg.comeback.tier2_max, tier2_size: cfg.comeback.tier2_size,
+            tier3_size: cfg.comeback.tier3_size, window: cfg.comeback.window,
+        };
+        // best_ask=0.10 < 0.15 -> tier1 $5
+        let d = comeback::decide_buy(0.10, Some(0.345), false, &cb_cfg);
+        assert_eq!(d, comeback::ComebackDecision::Buy { size: 5.0, tier: 1 });
+        // best_ask=0.40 > 阈值 -> Skip
+        let d2 = comeback::decide_buy(0.40, Some(0.345), false, &cb_cfg);
+        assert!(matches!(d2, comeback::ComebackDecision::Skip{..}));
     }
 }
