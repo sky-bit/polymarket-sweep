@@ -70,6 +70,7 @@ impl Store {
         Self::migrate_legacy_columns(&conn)?;
         // 看板 missed_windows(未成交窗口):bot-owned 表,与 risk_state 同模式建表。
         Self::create_missed_windows(&conn)?;
+        Self::create_comeback_tables(&conn)?;
         Ok(Self { conn })
     }
 
@@ -141,6 +142,80 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    /// comeback 策略两表(bot-owned,幂等创建):
+    ///   comeback_dist:每期结算一行,永久累积(无上限),记录获胜方盘中最低 best_ask;
+    ///   comeback_threshold:每 underlying 一行,动态阈值缓存(最近 N 期第 15 百分位)。
+    fn create_comeback_tables(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS comeback_dist (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               window_end_ts INTEGER NOT NULL,
+               underlying TEXT NOT NULL,
+               winner_side TEXT NOT NULL,
+               winner_lowest_ask REAL NOT NULL,
+               yes_final REAL,
+               ts INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_cbd_underlying_end
+               ON comeback_dist(underlying, window_end_ts);
+             CREATE TABLE IF NOT EXISTS comeback_threshold (
+               underlying TEXT PRIMARY KEY,
+               percentile_15 REAL,
+               sample_size INTEGER,
+               updated_ts INTEGER
+             );",
+        )?;
+        Ok(())
+    }
+
+    /// 写入一条 comeback_dist 记录(每期结算后调用,永久累积)。
+    pub fn insert_comeback_dist(&self, window_end_ts: i64, underlying: &str, winner_side: &str,
+                                winner_lowest_ask: f64, yes_final: f64, ts: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO comeback_dist (window_end_ts, underlying, winner_side, winner_lowest_ask, yes_final, ts)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![window_end_ts, underlying, winner_side, winner_lowest_ask, yes_final, ts],
+        )?;
+        Ok(())
+    }
+
+    /// 读取某 underlying 最近 N 期(按 window_end_ts 升序)的 winner_lowest_ask。
+    /// 样本不足 N 时返回全部;无记录返回空 vec。用于动态阈值 percentile_15 计算。
+    pub fn recent_winner_lowests(&self, underlying: &str, window: i64) -> Result<Vec<f64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT winner_lowest_ask FROM comeback_dist
+             WHERE underlying = ?1 ORDER BY window_end_ts DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![underlying, window], |r| r.get::<_, f64>(0))?;
+        let mut out: Vec<f64> = rows.collect::<Result<_, _>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// upsert 动态阈值缓存(每 underlying 一行)。
+    pub fn upsert_comeback_threshold(&self, underlying: &str, percentile_15: f64,
+                                     sample_size: i64, updated_ts: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO comeback_threshold (underlying, percentile_15, sample_size, updated_ts)
+             VALUES (?1,?2,?3,?4)
+             ON CONFLICT(underlying) DO UPDATE SET percentile_15=?2, sample_size=?3, updated_ts=?4",
+            rusqlite::params![underlying, percentile_15, sample_size, updated_ts],
+        )?;
+        Ok(())
+    }
+
+    /// 读取某 underlying 的动态阈值缓存。无记录返回 None(冷启动)。
+    pub fn load_comeback_threshold(&self, underlying: &str) -> Result<Option<(f64, i64)>> {
+        match self.conn.query_row(
+            "SELECT percentile_15, sample_size FROM comeback_threshold WHERE underlying = ?1",
+            [underlying], |r| Ok((r.get(0)?, r.get(1)?)),
+        ) {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     // --- &Connection 级写入(供事务内复用;单写方法委托到它们,SQL 单一来源) ---
@@ -601,5 +676,55 @@ mod tests {
         assert_eq!(ma, 0.95);
         assert_eq!(sd, "down");
         assert_eq!(pe, 1);
+    }
+
+    // --- comeback 策略:comeback_dist 写入 + 最近 N 期读取 + threshold upsert ---
+
+    #[test]
+    fn comeback_dist_roundtrip() {
+        let store = Store::open(":memory:").unwrap();
+        store.insert_comeback_dist(1000, "eth", "up", 0.30, 1.0, 1500).unwrap();
+        store.insert_comeback_dist(1300, "eth", "down", 0.25, 0.0, 1600).unwrap();
+        store.insert_comeback_dist(1600, "btc", "up", 0.20, 1.0, 1700).unwrap();
+        let eth = store.recent_winner_lowests("eth", 50).unwrap();
+        assert_eq!(eth.len(), 2);
+        assert!((eth[0] - 0.30).abs() < 1e-9);
+        assert!((eth[1] - 0.25).abs() < 1e-9);
+        let btc = store.recent_winner_lowests("btc", 50).unwrap();
+        assert_eq!(btc.len(), 1);
+        assert!((btc[0] - 0.20).abs() < 1e-9);
+        assert!(store.recent_winner_lowests("sol", 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn comeback_threshold_upsert_and_load() {
+        let store = Store::open(":memory:").unwrap();
+        assert!(store.load_comeback_threshold("eth").unwrap().is_none());
+        store.upsert_comeback_threshold("eth", 0.345, 50, 1700).unwrap();
+        let (p, n) = store.load_comeback_threshold("eth").unwrap().unwrap();
+        assert!((p - 0.345).abs() < 1e-9);
+        assert_eq!(n, 50);
+        store.upsert_comeback_threshold("eth", 0.340, 51, 1800).unwrap();
+        let (p2, n2) = store.load_comeback_threshold("eth").unwrap().unwrap();
+        assert!((p2 - 0.340).abs() < 1e-9);
+        assert_eq!(n2, 51);
+        let cnt: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM comeback_threshold WHERE underlying='eth'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(cnt, 1);
+    }
+
+    #[test]
+    fn recent_winner_lowests_caps_at_window() {
+        let store = Store::open(":memory:").unwrap();
+        for i in 0..60 {
+            let end_ts = 1000 + i * 300;
+            let lowest = 0.10 + i as f64 * 0.001;
+            store.insert_comeback_dist(end_ts, "eth", "up", lowest, 1.0, end_ts + 100).unwrap();
+        }
+        let v = store.recent_winner_lowests("eth", 50).unwrap();
+        assert_eq!(v.len(), 50);
+        assert!((v[0] - 0.110).abs() < 1e-9);
+        assert!((v[49] - 0.159).abs() < 1e-9);
     }
 }
