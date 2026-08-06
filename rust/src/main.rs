@@ -1113,6 +1113,21 @@ async fn main() -> Result<()> {
                                         continue;
                                     }
                                 };
+                                // 最小下注额 $1:盘口深度不足导致实际成交 cost < $1 → 视为未成交,
+                                // 回滚现金(撤单),不计入幂等(下个 book 事件可重试)。
+                                if f.size * f.price < 1.0 {
+                                    pb.set_cash(pb.cash() + f.size * f.price);
+                                    tracing::debug!(
+                                        "comeback A 撤单 {u} {sh:.2}sh@{p:.3}=${c:.3} < $1 最小下注额",
+                                        u = w.underlying, sh = f.size, p = f.price, c = f.size * f.price,
+                                    );
+                                    let _ = Store::record_signal_conn(
+                                        &store.conn, now, &cond, &asset_id, &format!("CMA_T{}", tier),
+                                        f.price, 0.0, 0.0, "CMA_SKIP", &format!("成交<${:.2}(深度不足)", f.size*f.price),
+                                        &w.underlying, w.minutes,
+                                    );
+                                    continue;
+                                }
                                 cb_trig_a.insert(combo.clone());
                                 let marker = format!("CMA_T{}", tier);
                                 let fill = Fill {
@@ -1182,6 +1197,20 @@ async fn main() -> Result<()> {
                                                     continue;
                                                 }
                                             };
+                                            // 最小下注额 $1(同策略 A):深度不足 → 撤单回滚现金,不计幂等。
+                                            if f.size * f.price < 1.0 {
+                                                pb.set_cash(pb.cash() + f.size * f.price);
+                                                tracing::debug!(
+                                                    "comeback B 撤单 {u} {sh:.2}sh@{p:.3}=${c:.3} < $1 最小下注额",
+                                                    u = w.underlying, sh = f.size, p = f.price, c = f.size * f.price,
+                                                );
+                                                let _ = Store::record_signal_conn(
+                                                    &store.conn, now, &cond, &asset_id, &format!("CMB_T{}", tier),
+                                                    f.price, tw30, tw60, "CMB_SKIP", &format!("成交<${:.2}(深度不足)", f.size*f.price),
+                                                    &w.underlying, w.minutes,
+                                                );
+                                                continue;
+                                            }
                                             cb_trig_b.insert(combo.clone());
                                             let marker = format!("CMB_T{}", tier);
                                             let fill = Fill {
@@ -1483,11 +1512,16 @@ async fn main() -> Result<()> {
                             match asset_to_ctx.get(asset_id) {
                                 Some((cond, w, side)) => {
                                     let status = if pnl >= 0.0 { "WON" } else { "LOST" };
-                                    let marker = if tag == "B" { "CMB" } else if tag == "A" { "CMA" } else { "SWEEP" };
+                                    // settle signal 的 side 写策略 marker(CMA_T/CMB_T),
+                                    // 与 BUY fill 的 side 前缀一致 —— 看板按 asset+side-prefix join 结算。
+                                    // sim_positions 的 side 同样写 marker(便于重启恢复路由 A/B)。
+                                    let marker = if tag == "B" { "CMB_T" }
+                                                 else if tag == "A" { "CMA_T" }
+                                                 else { "SWEEP" };
                                     Store::record_signal_conn(conn, now, cond, asset_id, marker,
                                                               price, 0.0, 0.0, status,
                                                               &format!("pnl={pnl:.2}"), &w.underlying, w.minutes)?;
-                                    Store::upsert_position_conn(conn, cond, asset_id, side, size, price,
+                                    Store::upsert_position_conn(conn, cond, asset_id, marker, size, price,
                                                                 status, opened_ts, now)?;
                                     tracing::info!("settle {cond} [{tag}] status={status} pnl={pnl:.2} cash={equity:.2}");
                                 }

@@ -254,12 +254,13 @@ def comeback_trades():
             pass
         out = []
         for b in buys:
-            # 按 asset + side(CMA/CMB 标记)匹配本策略的 SETTLE
+            # 按 asset + side 前缀匹配本策略的 SETTLE(BUY 是 CMA_T3,SETTLE 是 CMA_T)
+            prefix = b["tier"].split("_T")[0] + "_T"  # CMA_T / CMB_T
             settle = conn.execute(
                 "SELECT decision, reason, ts FROM signals "
-                "WHERE asset = ? AND side = ? AND decision IN ('WON','LOST') "
+                "WHERE asset = ? AND side LIKE ? AND decision IN ('WON','LOST') "
                 "ORDER BY ts DESC LIMIT 1",
-                [b["asset"], b["tier"]],
+                [b["asset"], prefix + "%"],
             ).fetchone()
             status = "OPEN"
             pnl = None
@@ -327,11 +328,12 @@ def comeback_stats():
             best = worst = 0.0
             settled = []
             for f in fills:
+                prefix = (f["side"] or "").split("_T")[0] + "_T"
                 s = conn.execute(
                     "SELECT reason, ts FROM signals "
-                    "WHERE asset = ? AND side = ? AND decision IN ('WON','LOST') "
+                    "WHERE asset = ? AND side LIKE ? AND decision IN ('WON','LOST') "
                     "ORDER BY ts LIMIT 1",
-                    [f["asset"], f["side"]],
+                    [f["asset"], prefix + "%"],
                 ).fetchone()
                 if not s:
                     open_n += 1
