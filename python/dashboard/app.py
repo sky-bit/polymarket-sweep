@@ -217,7 +217,7 @@ def comeback_dist(limit: int = 100):
 
 @app.get("/api/comeback/fills")
 def comeback_fills():
-    """Comeback 触发成交(sim_fills 中 side LIKE 'CB_T%' 的行,最新在前,最多 100)。
+    """Comeback 触发成交(sim_fills 中 side LIKE 'CM%' 的行,含 CMA_/CMB_ 两策略)。
 
     复用既有 sim_fills 表(随主 schema 创建),不需要 try/except —— 表始终存在。
     """
@@ -225,31 +225,25 @@ def comeback_fills():
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             "SELECT ts, underlying, side, size, price, window_end_ts "
-            "FROM sim_fills WHERE side LIKE 'CB_T%' ORDER BY ts DESC LIMIT 100"
+            "FROM sim_fills WHERE side LIKE 'CM%' ORDER BY ts DESC LIMIT 100"
         ).fetchall()
     return {"fills": [dict(r) for r in rows]}
 
 
 @app.get("/api/comeback/trades")
 def comeback_trades():
-    """Comeback 交易台账:每笔 BUY fill 关联其按 asset-token 的结算结果。
+    """Comeback 交易台账(双策略):每笔 BUY fill 关联其按 asset-token+strategy 的结算。
 
-    列:信号时间/入场价/阈值/下注额/份数/方向/获胜方/盈亏(USDC)/收益率/状态。
-    - 阈值:当前 comeback_threshold 的 percentile_15(bot 未存储触发时的阈值快照,
-      此处展示当前值,近似)。N=sample_size 一并返回供前端展示。
-    - 获胜方:结算时该 asset token 是否赢(decision=WON => 该方向即获胜方)。
-    - 盈亏:从 SETTLE signal 的 reason="pnl=…" 解析;OPEN 时为 null。
-    - 收益率:pnl / (price*size),即相对本金的收益率。
-    - 状态:OPEN / WON / LOST。
+    列:信号时间/策略/入场价/阈值/下注额/份数/方向/获胜方/盈亏(USDC)/收益率/状态。
+    strategy:A=纯 comeback(CMA_T*),B=+TWAP反转(CMB_T*)。
     """
     with db.connect() as conn:
         conn.row_factory = sqlite3.Row
         buys = conn.execute(
             "SELECT ts, condition_id, asset, side AS tier, size, price, outcome AS direction, "
             "window_end_ts, underlying, minutes "
-            "FROM sim_fills WHERE side LIKE 'CB_T%' ORDER BY ts DESC LIMIT 200"
+            "FROM sim_fills WHERE side LIKE 'CM%' ORDER BY ts DESC LIMIT 200"
         ).fetchall()
-        # 当前阈值(按 underlying)
         thr = {}
         try:
             for r in conn.execute(
@@ -260,11 +254,12 @@ def comeback_trades():
             pass
         out = []
         for b in buys:
+            # 按 asset + side(CMA/CMB 标记)匹配本策略的 SETTLE
             settle = conn.execute(
                 "SELECT decision, reason, ts FROM signals "
-                "WHERE asset = ? AND decision IN ('WON','LOST') "
+                "WHERE asset = ? AND side = ? AND decision IN ('WON','LOST') "
                 "ORDER BY ts DESC LIMIT 1",
-                [b["asset"]],
+                [b["asset"], b["tier"]],
             ).fetchone()
             status = "OPEN"
             pnl = None
@@ -275,15 +270,16 @@ def comeback_trades():
                 settle_ts = settle["ts"]
                 m = _PNL_RE.search(settle["reason"] or "")
                 pnl = float(m.group(1)) if m else None
-                # decision=WON => 我们买的 direction 就是获胜方;LOST => 反向是赢家
                 won_side = b["direction"] if status == "WON" else (
                     "down" if b["direction"] == "up" else "up"
                 )
             cost = (b["price"] or 0.0) * (b["size"] or 0.0)
             ret = (pnl / cost) if (pnl is not None and cost > 0) else None
             tp = thr.get(b["underlying"], (None, None))
+            strategy = "A" if b["tier"].startswith("CMA") else "B"
             out.append({
                 "signal_ts": b["ts"],
+                "strategy": strategy,
                 "underlying": b["underlying"],
                 "tier": b["tier"],
                 "entry_price": b["price"],
@@ -304,50 +300,13 @@ def comeback_trades():
 
 @app.get("/api/comeback/stats")
 def comeback_stats():
-    """Comeback 顶部 KPI:累计盈亏(USDC)/胜率/笔数/最佳最差/当前阈值均值。
+    """Comeback 顶部 KPI:双策略 A/B 分项。
 
-    盈亏汇总自 comeback trades 的 settle pnl(与 /api/comeback/trades 同源,口径一致)。
+    A = 纯 comeback(CMA_T* fills),B = comeback+TWAP(CMB_T* fills)。
+    各自累计盈亏/胜率/笔数/最佳最差 + 权益曲线(按策略分)。
     """
     with db.connect() as conn:
         conn.row_factory = sqlite3.Row
-        buys = conn.execute(
-            "SELECT asset, price, size, underlying FROM sim_fills WHERE side LIKE 'CB_T%'"
-        ).fetchall()
-        settled_pnl = 0.0
-        wins = 0
-        losses = 0
-        open_n = 0
-        best = 0.0
-        worst = 0.0
-        equity_ts = []  # (ts, cumulative)
-        cum = 0.0
-        # 按结算时间排序的已结算笔
-        settled = []
-        for b in buys:
-            s = conn.execute(
-                "SELECT decision, reason, ts FROM signals "
-                "WHERE asset = ? AND decision IN ('WON','LOST') ORDER BY ts LIMIT 1",
-                [b["asset"]],
-            ).fetchone()
-            if not s:
-                open_n += 1
-                continue
-            m = _PNL_RE.search(s["reason"] or "")
-            pnl = float(m.group(1)) if m else 0.0
-            settled.append((s["ts"], pnl))
-            settled_pnl += pnl
-            if pnl >= 0:
-                wins += 1
-                best = max(best, pnl)
-            else:
-                losses += 1
-                worst = min(worst, pnl)
-        settled.sort(key=lambda x: x[0])
-        for ts, pnl in settled:
-            cum += pnl
-            equity_ts.append({"ts": ts, "cumulative": round(cum, 4)})
-        total = wins + losses
-        win_rate = (wins / total) if total else 0.0
         avg_thr = None
         try:
             row = conn.execute(
@@ -357,31 +316,73 @@ def comeback_stats():
                 avg_thr = (row["a"], int(row["n"]))
         except sqlite3.OperationalError:
             pass
+
+        def strat_stats(prefix: str):
+            fills = conn.execute(
+                "SELECT asset, price, size, underlying, side FROM sim_fills "
+                "WHERE side LIKE ?", [prefix + "_T%"],
+            ).fetchall()
+            settled_pnl = 0.0
+            wins = losses = open_n = 0
+            best = worst = 0.0
+            settled = []
+            for f in fills:
+                s = conn.execute(
+                    "SELECT reason, ts FROM signals "
+                    "WHERE asset = ? AND side = ? AND decision IN ('WON','LOST') "
+                    "ORDER BY ts LIMIT 1",
+                    [f["asset"], f["side"]],
+                ).fetchone()
+                if not s:
+                    open_n += 1
+                    continue
+                m = _PNL_RE.search(s["reason"] or "")
+                pnl = float(m.group(1)) if m else 0.0
+                settled.append((s["ts"], pnl))
+                settled_pnl += pnl
+                if pnl >= 0:
+                    wins += 1
+                    best = max(best, pnl)
+                else:
+                    losses += 1
+                    worst = min(worst, pnl)
+            settled.sort(key=lambda x: x[0])
+            cum = 0.0
+            curve = []
+            for ts, pnl in settled:
+                cum += pnl
+                curve.append({"ts": ts, "cumulative": round(cum, 4)})
+            total = wins + losses
+            return {
+                "cumulative_pnl": round(settled_pnl, 4),
+                "win_rate": round(wins / total, 4) if total else 0.0,
+                "settled": total,
+                "open": open_n,
+                "wins": wins,
+                "losses": losses,
+                "best_pnl": round(best, 4),
+                "worst_pnl": round(worst, 4),
+                "equity_curve": curve,
+            }
+
         return {
-            "cumulative_pnl": round(settled_pnl, 4),
-            "win_rate": round(win_rate, 4),
-            "settled": total,
-            "open": open_n,
-            "wins": wins,
-            "losses": losses,
-            "best_pnl": round(best, 4),
-            "worst_pnl": round(worst, 4),
+            "A": strat_stats("CMA"),
+            "B": strat_stats("CMB"),
             "avg_threshold": avg_thr[0] if avg_thr else None,
             "avg_sample_size": avg_thr[1] if avg_thr else None,
-            "equity_curve": equity_ts,
         }
 
 
 @app.get("/api/comeback/gates")
 def comeback_gates():
-    """Comeback 决策门控统计:各决策结果的计数(看板可视化 TWAP 反转门)。
+    """Comeback 决策门控统计(双策略 A/B 分项)。
 
-    signals 表里 side 以 'CB_' 开头或 decision 以 'CB_' 开头的行是 comeback 决策记录:
-      CB_SKIP            — decide_buy Skip(未跌破阈值/已触发)
-      CB_SKIP_TWAP       — TWAP 反转未确认(主门,第二策略)
-      CB_SKIP_TWAP_UNAVAIL — TWAP 服务不可达(fail-closed)
-      CB_BUY(隐含)      — sim_fills 里 side LIKE 'CB_T%' 的成交
-    返回各门控计数 + 最近若干条 TWAP 拦截明细(含 twap30/twap60 便于复盘)。
+    decision 前缀:CMA_ = 策略A(纯),CMB_ = 策略B(+TWAP);CM_ = 共享(未跌破阈值)。
+      CM_SKIP            — decide_buy Skip(两策略共享,未跌破阈值/已触发)
+      CMA_BUY/CMB_BUY    — 各策略成交
+      CMB_SKIP_TWAP      — 策略B TWAP 反转未确认
+      CMB_SKIP_TWAP_UNAVAIL — 策略B TWAP 服务不可达
+    返回 A/B 各自成交数 + 门控计数 + 最近 TWAP 拦截明细。
     """
     try:
         with db.connect() as conn:
@@ -389,25 +390,29 @@ def comeback_gates():
             counts = {}
             for r in conn.execute(
                 "SELECT decision, COUNT(*) AS n FROM signals "
-                "WHERE decision LIKE 'CB_%' GROUP BY decision"
+                "WHERE decision LIKE 'CM%' GROUP BY decision"
             ):
                 counts[r["decision"]] = r["n"]
-            buy_n = conn.execute(
-                "SELECT COUNT(*) FROM sim_fills WHERE side LIKE 'CB_T%'"
+            buy_a = conn.execute(
+                "SELECT COUNT(*) FROM sim_fills WHERE side LIKE 'CMA_T%'"
+            ).fetchone()[0]
+            buy_b = conn.execute(
+                "SELECT COUNT(*) FROM sim_fills WHERE side LIKE 'CMB_T%'"
             ).fetchone()[0]
             recent_gates = conn.execute(
                 "SELECT ts, underlying, side, book_price, chainlink_price AS twap30, "
                 "reference_price AS twap60, decision, reason "
-                "FROM signals WHERE decision LIKE 'CB_SKIP%' "
+                "FROM signals WHERE decision LIKE 'CM%SKIP%' "
                 "ORDER BY ts DESC LIMIT 20"
             ).fetchall()
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc).lower():
-            return {"counts": {}, "buy": 0, "recent": []}
+            return {"counts": {}, "buy_a": 0, "buy_b": 0, "recent": []}
         raise
     return {
         "counts": counts,
-        "buy": buy_n,
+        "buy_a": buy_a,
+        "buy_b": buy_b,
         "recent": [dict(r) for r in recent_gates],
     }
 

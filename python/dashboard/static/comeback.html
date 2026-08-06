@@ -85,40 +85,25 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
 .pulse{width:7px; height:7px; border-radius:50%; background:var(--teal); display:inline-block; box-shadow:0 0 8px var(--tealGlow); animation:pulse 2.4s ease-in-out infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
 
-/* hero KPI strip — the thesis */
-.hero{
-  display:grid; grid-template-columns:1.6fr 1fr 1fr 1fr 1fr;
-  gap:1px; background:var(--line);
-  border:1px solid var(--line); border-radius:10px; overflow:hidden;
-  margin-bottom:18px;
+/* A/B comparison table */
+.cmp{
+  border:1px solid var(--line); background:var(--line);
+  border-radius:10px; overflow:hidden; margin-bottom:18px;
+  display:flex; flex-direction:column; gap:1px;
 }
-.hkpi{background:var(--panel); padding:18px 20px; min-width:0; position:relative}
-.hkpi::before{content:''; position:absolute; left:0; top:0; bottom:0; width:2px; background:var(--violet); opacity:0; transition:opacity .3s}
-.hkpi.lead::before{opacity:.9}
-.hkpi-label{display:block; font-size:10px; letter-spacing:.18em; color:var(--muted); text-transform:uppercase; margin-bottom:8px; white-space:nowrap}
-.hkpi-val{
-  font-family:var(--mono); font-weight:600; font-variant-numeric:tabular-nums;
-  line-height:1.1; white-space:nowrap;
-}
-.hkpi-val.big{font-size:34px}
-.hkpi-val.med{font-size:22px}
-.hkpi-val.pos{color:var(--win); text-shadow:0 0 12px var(--winGlow)}
-.hkpi-val.neg{color:var(--loss); text-shadow:0 0 12px var(--lossGlow)}
-.hkpi-val.violet{color:var(--violet); text-shadow:0 0 10px var(--violetGlow)}
-.hkpi-val.dim{color:var(--muted)}
-.hkpi-sub{font-size:11px; color:var(--muted); margin-top:5px; letter-spacing:.04em}
-.hkpi-sub .pos{color:var(--win)}
-.hkpi-sub .neg{color:var(--loss)}
-
-/* threshold mini-table inline */
-.thr-inline{display:flex; gap:14px; flex-wrap:wrap; margin-top:8px}
-.thr-pill{
-  font-family:var(--mono); font-size:11px;
-  border:1px solid var(--line); background:var(--panel2); border-radius:4px;
-  padding:3px 8px; color:var(--ink);
-}
-.thr-pill b{color:var(--violet); font-weight:600}
-.thr-pill span{color:var(--muted); margin-left:4px}
+.cmp-row{display:grid; grid-template-columns:1.2fr 1fr 1fr; gap:1px; background:var(--line)}
+.cmp-cell{background:var(--panel); padding:13px 18px; min-width:0; font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:18px; font-weight:600; white-space:nowrap}
+.cmp-cell.label, .cmp-cell .cmp-label{text-align:left}
+.cmp-row .cmp-label{font-family:var(--sans); font-size:10px; letter-spacing:.16em; color:var(--muted); text-transform:uppercase; font-weight:600}
+.cmp-head .cmp-cell{font-family:var(--sans); font-size:11px; letter-spacing:.14em; color:var(--muted); text-transform:uppercase; font-weight:700; background:var(--panel2)}
+.cmp-head .cmp-cell:nth-child(2){color:var(--teal)}
+.cmp-head .cmp-cell:nth-child(3){color:var(--violet)}
+.cmp-cell.pos{color:var(--win); text-shadow:0 0 10px var(--winGlow)}
+.cmp-cell.neg{color:var(--loss); text-shadow:0 0 10px var(--lossGlow)}
+.cmp-cell.dim{color:var(--muted)}
+.cmp-cell.violet{color:var(--violet); text-shadow:0 0 10px var(--violetGlow)}
+.cmp-cell.cmp-span{grid-column:span 2; text-align:left; color:var(--violet); text-shadow:0 0 10px var(--violetGlow); font-size:16px}
+.cmp-sub{font-size:11px; color:var(--muted); font-weight:400; margin-top:3px; font-family:var(--sans); letter-spacing:.04em}
 
 /* chart panel */
 .chart-panel{
@@ -230,33 +215,36 @@ td.dim{color:var(--muted)}
   </div>
 </div>
 
-<!-- HERO KPI -->
-<div class="hero" id="hero">
-  <div class="hkpi lead">
-    <span class="hkpi-label">累计盈亏 · USDC</span>
-    <span class="hkpi-val big dim" id="kPnl">—</span>
-    <span class="hkpi-sub" id="kPnlSub">读取中</span>
+<!-- HERO KPI:双策略 A/B 对比 -->
+<div class="cmp">
+  <div class="cmp-row cmp-head">
+    <div class="cmp-cell cmp-label">策略对比</div>
+    <div class="cmp-cell">A · 纯 comeback</div>
+    <div class="cmp-cell">B · +TWAP 反转</div>
   </div>
-  <div class="hkpi">
-    <span class="hkpi-label">阈值 · P15 / N50</span>
-    <span class="hkpi-val med violet" id="kThr">—</span>
-    <span class="hkpi-sub">动态 · 最近 50 期第 15 百分位</span>
-    <div class="thr-inline" id="kThrInline"></div>
+  <div class="cmp-row">
+    <div class="cmp-cell cmp-label">累计盈亏 USDC</div>
+    <div class="cmp-cell" id="kPnlA">—</div>
+    <div class="cmp-cell" id="kPnlB">—</div>
   </div>
-  <div class="hkpi">
-    <span class="hkpi-label">胜率</span>
-    <span class="hkpi-val med dim" id="kWin">—</span>
-    <span class="hkpi-sub" id="kWinSub">—</span>
+  <div class="cmp-row">
+    <div class="cmp-cell cmp-label">胜率</div>
+    <div class="cmp-cell" id="kWinA">—</div>
+    <div class="cmp-cell" id="kWinB">—</div>
   </div>
-  <div class="hkpi">
-    <span class="hkpi-label">已结算 / 持仓</span>
-    <span class="hkpi-val med" id="kSettled">—</span>
-    <span class="hkpi-sub" id="kSettledSub">—</span>
+  <div class="cmp-row">
+    <div class="cmp-cell cmp-label">已结算 / 持仓</div>
+    <div class="cmp-cell" id="kSetA">—</div>
+    <div class="cmp-cell" id="kSetB">—</div>
   </div>
-  <div class="hkpi">
-    <span class="hkpi-label">最佳 / 最差</span>
-    <span class="hkpi-val med" id="kBest">—</span>
-    <span class="hkpi-sub" id="kWorst">—</span>
+  <div class="cmp-row">
+    <div class="cmp-cell cmp-label">最佳 / 最差</div>
+    <div class="cmp-cell" id="kBestA">—</div>
+    <div class="cmp-cell" id="kBestB">—</div>
+  </div>
+  <div class="cmp-row">
+    <div class="cmp-cell cmp-label">阈值 · P15/N50</div>
+    <div class="cmp-cell cmp-span" id="kThr" colspan="2">—</div>
   </div>
 </div>
 
@@ -277,24 +265,24 @@ td.dim{color:var(--muted)}
   </div>
   <div class="gate-body">
     <div class="gkpi">
-      <span class="gkpi-label">放行 · 成交</span>
+      <span class="gkpi-label">成交 A / B</span>
       <span class="gkpi-val teal" id="gBuy">0</span>
-      <span class="gkpi-sub">CB_BUY</span>
+      <span class="gkpi-sub">CMA_BUY / CMB_BUY</span>
     </div>
     <div class="gkpi">
-      <span class="gkpi-label">拦截 · 反转未确认</span>
+      <span class="gkpi-label">B 拦截 · 反转未确认</span>
       <span class="gkpi-val violet" id="gSkipTwap">0</span>
-      <span class="gkpi-sub">CB_SKIP_TWAP</span>
+      <span class="gkpi-sub">CMB_SKIP_TWAP</span>
     </div>
     <div class="gkpi">
-      <span class="gkpi-label">拦截 · 服务不可达</span>
+      <span class="gkpi-label">B 拦截 · 服务不可达</span>
       <span class="gkpi-val loss" id="gUnavail">0</span>
-      <span class="gkpi-sub">CB_SKIP_TWAP_UNAVAIL</span>
+      <span class="gkpi-sub">CMB_SKIP_TWAP_UNAVAIL</span>
     </div>
     <div class="gkpi">
       <span class="gkpi-label">未到价 · 跳过</span>
       <span class="gkpi-val dim" id="gSkip">0</span>
-      <span class="gkpi-sub">CB_SKIP(未跌破阈值/已触发)</span>
+      <span class="gkpi-sub">CM_SKIP(两策略共享)</span>
     </div>
   </div>
   <div class="gate-recent" id="gateRecent">
@@ -306,11 +294,12 @@ td.dim{color:var(--muted)}
 <div class="tbl-panel">
   <div class="tbl-head">
     <h2>交易台账</h2>
-    <span class="tbl-sub" id="tblSub">信号时间 / 入场价 / 阈值 / 下注额 / 份数 / 方向 / 获胜方 / 盈亏 / 收益率 / 状态</span>
+    <span class="tbl-sub" id="tblSub">策略 / 信号时间 / 入场价 / 阈值 / 下注额 / 份数 / 方向 / 获胜方 / 盈亏 / 收益率 / 状态</span>
   </div>
   <div class="tbl-wrap">
     <table>
       <thead><tr>
+        <th>策略</th>
         <th>信号时间</th>
         <th>品种</th>
         <th>入场价</th>
@@ -324,7 +313,7 @@ td.dim{color:var(--muted)}
         <th>状态</th>
       </tr></thead>
       <tbody id="tbody">
-        <tr><td colspan="11" class="empty">读取中</td></tr>
+        <tr><td colspan="12" class="empty">读取中</td></tr>
       </tbody>
     </table>
   </div>
@@ -348,38 +337,30 @@ async function getJSON(url){
 }
 
 function renderHero(stats){
-  var pnl = stats.cumulative_pnl;
-  var el = $('kPnl'), sub = $('kPnlSub');
-  el.textContent = (pnl>=0?'+':'') + pnl.toFixed(2);
-  el.className = 'hkpi-val big ' + (pnl>0?'pos':(pnl<0?'neg':'dim'));
-  sub.innerHTML = stats.settled + ' 笔已结算 · ' + stats.open + ' 笔持仓中';
-  sub.className = 'hkpi-sub';
-
-  $('kThr').textContent = stats.avg_threshold!=null ? fmtPrice(stats.avg_threshold) : '—';
-  $('kThr').className = 'hkpi-val med ' + (stats.avg_threshold!=null?'violet':'dim');
-
-  var wr = stats.win_rate;
-  $('kWin').textContent = (wr*100).toFixed(1)+'%';
-  $('kWin').className = 'hkpi-val med ' + (wr>=0.5?'pos':(wr>0?'dim':'neg'));
-  $('kWinSub').innerHTML = '<span class="'+(stats.wins>=stats.losses?'pos':'neg')+'">'+stats.wins+'胜</span> / '+stats.losses+'负';
-
-  $('kSettled').textContent = stats.settled;
-  $('kSettledSub').textContent = stats.open + ' 笔未结算';
-
-  $('kBest').textContent = '+' + stats.best_pnl.toFixed(2);
-  $('kBest').className = 'hkpi-val med pos';
-  $('kWorst').textContent = stats.worst_pnl.toFixed(2);
-  $('kWorst').className = 'hkpi-sub neg';
-}
-
-function renderThrInline(stats){
-  // fetch threshold table separately for per-coin pills
+  // stats = {A:{...}, B:{...}, avg_threshold, avg_sample_size}
+  function fill(tag, s){
+    var pnl = s.cumulative_pnl;
+    var e = $('kPnl'+tag); e.textContent = (pnl>=0?'+':'') + pnl.toFixed(2);
+    e.className = 'cmp-cell ' + (pnl>0?'pos':(pnl<0?'neg':'dim'));
+    var wr = s.win_rate;
+    var w = $('kWin'+tag); w.textContent = (wr*100).toFixed(1)+'%';
+    w.className = 'cmp-cell ' + (wr>=0.5?'pos':(wr>0?'dim':'neg'));
+    var st = $('kSet'+tag); st.textContent = s.settled + ' / ' + s.open;
+    st.className = 'cmp-cell dim';
+    var be = $('kBest'+tag); be.textContent = '+' + s.best_pnl.toFixed(2) + ' / ' + s.worst_pnl.toFixed(2);
+    be.className = 'cmp-cell ' + (s.best_pnl>0?'pos':'dim');
+  }
+  fill('A', stats.A || {});
+  fill('B', stats.B || {});
+  var thr = stats.avg_threshold!=null ? fmtPrice(stats.avg_threshold) : '—';
+  $('kThr').textContent = thr + ' · N=' + (stats.avg_sample_size||0);
+  $('kThr').className = 'cmp-cell cmp-span' + (stats.avg_threshold!=null?' violet':' dim');
 }
 
 function renderTrades(data){
   var list = data && Array.isArray(data.trades) ? data.trades : [];
-  $('tblSub').textContent = list.length + ' 笔 · 信号时间 / 入场价 / 阈值 / 下注额 / 份数 / 方向 / 获胜方 / 盈亏 / 收益率 / 状态';
-  if(!list.length){ $('tbody').innerHTML = '<tr><td colspan="11" class="empty">暂无 comeback 触发 — best_ask 跌破阈值后写入</td></tr>'; return; }
+  $('tblSub').textContent = list.length + ' 笔 · 策略 / 信号时间 / 入场价 / 阈值 / 下注额 / 份数 / 方向 / 获胜方 / 盈亏 / 收益率 / 状态';
+  if(!list.length){ $('tbody').innerHTML = '<tr><td colspan="12" class="empty">暂无 comeback 触发 — best_ask 跌破阈值后写入</td></tr>'; return; }
   var html = '';
   for(var i=0;i<list.length;i++){
     var t = list[i];
@@ -390,7 +371,9 @@ function renderTrades(data){
     var dirTxt = (t.direction||'—').toUpperCase();
     var statusCls = t.status==='WON'?'won':(t.status==='LOST'?'lost':'open');
     var winnerTxt = t.winner_side ? t.winner_side.toUpperCase() : '—';
+    var stratCls = t.strategy==='A' ? 'tag open' : 'tag won';
     html += '<tr>'
+      + '<td><span class="'+stratCls+'">'+esc(t.strategy)+'</span></td>'
       + '<td>' + fmtClock(t.signal_ts) + '</td>'
       + '<td class="prod">' + esc(t.underlying) + '</td>'
       + '<td>' + fmtPrice(t.entry_price) + '</td>'
@@ -409,44 +392,47 @@ function renderTrades(data){
 
 var eqChart = null;
 function renderEq(stats){
-  var pts = stats.equity_curve || [];
+  // 双策略权益曲线:A(teal) vs B(violet)
+  var pa = (stats.A && stats.A.equity_curve) || [];
+  var pb = (stats.B && stats.B.equity_curve) || [];
   if(!eqChart){
     eqChart = echarts.init($('eqChart'));
     window.addEventListener('resize', function(){ eqChart && eqChart.resize(); });
   }
-  var xs = pts.map(function(p){ return p.ts; });
-  var ys = pts.map(function(p){ return p.cumulative; });
+  var xs = [], set = {};
+  pa.forEach(function(p){ xs.push(p.ts); set[p.ts]=1; });
+  pb.forEach(function(p){ if(!set[p.ts]){ xs.push(p.ts); set[p.ts]=1; } });
+  xs.sort(function(a,b){return a-b;});
+  function series(pts, color, name){
+    var m = {}; pts.forEach(function(p){ m[p.ts]=p.cumulative; });
+    var prev = null;
+    var data = xs.map(function(t){ if(m[t]!=null) prev=m[t]; return prev; });
+    return { name:name, type:'line', data:data, smooth:true, showSymbol:false,
+      lineStyle:{color:color, width:2, shadowColor:color, shadowBlur:8},
+      areaStyle:{color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:color.replace('rgb','rgba').replace(')',',0.22)')},{offset:1,color:color.replace('rgb','rgba').replace(')',',0)')}])}
+    };
+  }
   eqChart.setOption({
-    grid:{left:54, right:20, top:16, bottom:30},
+    color:['#5FD4C8','#A78BFA'],
+    grid:{left:54, right:20, top:30, bottom:30},
+    legend:{data:['A · 纯comeback','B · +TWAP'], textStyle:{color:'#8B93A7', fontSize:11}, top:4},
     tooltip:{trigger:'axis', backgroundColor:'#1B2330', borderColor:'#232C3C', textStyle:{color:'#E7EAF2', fontFamily:'SF Mono,monospace'}},
-    xAxis:{
-      type:'category', data:xs,
-      axisLabel:{color:'#8B93A7', fontSize:10, formatter:function(v){ return fmtClock(v); }},
-      axisLine:{lineStyle:{color:'#232C3C'}}, axisTick:{show:false}, splitLine:{show:false}
-    },
-    yAxis:{
-      type:'value',
-      axisLabel:{color:'#8B93A7', fontSize:10, formatter:function(v){ return v.toFixed(2); }},
-      axisLine:{show:false}, splitLine:{lineStyle:{color:'#232C3C', type:'dashed'}}
-    },
-    series:[{
-      type:'line', data:ys, smooth:true, showSymbol:false,
-      lineStyle:{color:'#A78BFA', width:2, shadowColor:'rgba(167,139,250,.5)', shadowBlur:10},
-      areaStyle:{color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:'rgba(167,139,250,.28)'},{offset:1,color:'rgba(167,139,250,0)'}])},
-      markLine:{symbol:'none', silent:true, lineStyle:{color:'#8B93A7', type:'dashed', width:1}, data:[{yAxis:0}]}
-    }]
+    xAxis:{type:'category', data:xs, axisLabel:{color:'#8B93A7', fontSize:10, formatter:function(v){return fmtClock(v);}}, axisLine:{lineStyle:{color:'#232C3C'}}, axisTick:{show:false}, splitLine:{show:false}},
+    yAxis:{type:'value', axisLabel:{color:'#8B93A7', fontSize:10, formatter:function(v){return v.toFixed(2);}}, axisLine:{show:false}, splitLine:{lineStyle:{color:'#232C3C', type:'dashed'}}},
+    series:[series(pa,'#5FD4C8','A · 纯comeback'), series(pb,'#A78BFA','B · +TWAP'),
+      {type:'line', data:[], markLine:{symbol:'none', silent:true, lineStyle:{color:'#8B93A7', type:'dashed', width:1}, data:[{yAxis:0}]}}]
   });
 }
 
 function renderGates(data){
   var c = data && data.counts ? data.counts : {};
-  $('gBuy').textContent = data && data.buy!=null ? data.buy : 0;
-  $('gSkipTwap').textContent = c['CB_SKIP_TWAP'] || 0;
-  $('gUnavail').textContent = c['CB_SKIP_TWAP_UNAVAIL'] || 0;
-  $('gSkip').textContent = c['CB_SKIP'] || 0;
+  $('gBuy').textContent = ((data&&data.buy_a)||0) + ' / ' + ((data&&data.buy_b)||0);
+  $('gSkipTwap').textContent = c['CMB_SKIP_TWAP'] || 0;
+  $('gUnavail').textContent = c['CMB_SKIP_TWAP_UNAVAIL'] || 0;
+  $('gSkip').textContent = c['CM_SKIP'] || 0;
   var recent = data && data.recent ? data.recent : [];
-  var total = (c['CB_SKIP_TWAP']||0)+(c['CB_SKIP_TWAP_UNAVAIL']||0)+((data&&data.buy)||0)+(c['CB_SKIP']||0);
-  $('gateSub').textContent = total + ' 次决策 · twap30 朝下注方向走才放行 · fail-closed';
+  var total = (c['CM_SKIP']||0)+(c['CMB_SKIP_TWAP']||0)+(c['CMB_SKIP_TWAP_UNAVAIL']||0)+((data&&data.buy_a)||0)+((data&&data.buy_b)||0);
+  $('gateSub').textContent = total + ' 次决策 · A/B 成交 ' + ((data&&data.buy_a)||0) + '/' + ((data&&data.buy_b)||0) + ' · fail-closed';
   if(!recent.length){
     $('gateRecent').innerHTML = '<div class="gr-row" style="color:var(--muted);justify-content:center">暂无 TWAP 拦截记录</div>';
     return;
