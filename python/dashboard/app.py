@@ -230,9 +230,156 @@ def comeback_fills():
     return {"fills": [dict(r) for r in rows]}
 
 
+@app.get("/api/comeback/trades")
+def comeback_trades():
+    """Comeback 交易台账:每笔 BUY fill 关联其按 asset-token 的结算结果。
+
+    列:信号时间/入场价/阈值/下注额/份数/方向/获胜方/盈亏(USDC)/收益率/状态。
+    - 阈值:当前 comeback_threshold 的 percentile_15(bot 未存储触发时的阈值快照,
+      此处展示当前值,近似)。N=sample_size 一并返回供前端展示。
+    - 获胜方:结算时该 asset token 是否赢(decision=WON => 该方向即获胜方)。
+    - 盈亏:从 SETTLE signal 的 reason="pnl=…" 解析;OPEN 时为 null。
+    - 收益率:pnl / (price*size),即相对本金的收益率。
+    - 状态:OPEN / WON / LOST。
+    """
+    with db.connect() as conn:
+        conn.row_factory = sqlite3.Row
+        buys = conn.execute(
+            "SELECT ts, condition_id, asset, side AS tier, size, price, outcome AS direction, "
+            "window_end_ts, underlying, minutes "
+            "FROM sim_fills WHERE side LIKE 'CB_T%' ORDER BY ts DESC LIMIT 200"
+        ).fetchall()
+        # 当前阈值(按 underlying)
+        thr = {}
+        try:
+            for r in conn.execute(
+                "SELECT underlying, percentile_15, sample_size FROM comeback_threshold"
+            ):
+                thr[r["underlying"]] = (r["percentile_15"], r["sample_size"])
+        except sqlite3.OperationalError:
+            pass
+        out = []
+        for b in buys:
+            settle = conn.execute(
+                "SELECT decision, reason, ts FROM signals "
+                "WHERE asset = ? AND decision IN ('WON','LOST') "
+                "ORDER BY ts DESC LIMIT 1",
+                [b["asset"]],
+            ).fetchone()
+            status = "OPEN"
+            pnl = None
+            settle_ts = None
+            won_side = None
+            if settle:
+                status = settle["decision"]
+                settle_ts = settle["ts"]
+                m = _PNL_RE.search(settle["reason"] or "")
+                pnl = float(m.group(1)) if m else None
+                # decision=WON => 我们买的 direction 就是获胜方;LOST => 反向是赢家
+                won_side = b["direction"] if status == "WON" else (
+                    "down" if b["direction"] == "up" else "up"
+                )
+            cost = (b["price"] or 0.0) * (b["size"] or 0.0)
+            ret = (pnl / cost) if (pnl is not None and cost > 0) else None
+            tp = thr.get(b["underlying"], (None, None))
+            out.append({
+                "signal_ts": b["ts"],
+                "underlying": b["underlying"],
+                "tier": b["tier"],
+                "entry_price": b["price"],
+                "threshold": tp[0],
+                "sample_size": tp[1],
+                "stake_usdc": cost,
+                "size": b["size"],
+                "direction": b["direction"],
+                "winner_side": won_side,
+                "window_end_ts": b["window_end_ts"],
+                "settle_ts": settle_ts,
+                "pnl": pnl,
+                "return_pct": ret,
+                "status": status,
+            })
+    return {"trades": out}
+
+
+@app.get("/api/comeback/stats")
+def comeback_stats():
+    """Comeback 顶部 KPI:累计盈亏(USDC)/胜率/笔数/最佳最差/当前阈值均值。
+
+    盈亏汇总自 comeback trades 的 settle pnl(与 /api/comeback/trades 同源,口径一致)。
+    """
+    with db.connect() as conn:
+        conn.row_factory = sqlite3.Row
+        buys = conn.execute(
+            "SELECT asset, price, size, underlying FROM sim_fills WHERE side LIKE 'CB_T%'"
+        ).fetchall()
+        settled_pnl = 0.0
+        wins = 0
+        losses = 0
+        open_n = 0
+        best = 0.0
+        worst = 0.0
+        equity_ts = []  # (ts, cumulative)
+        cum = 0.0
+        # 按结算时间排序的已结算笔
+        settled = []
+        for b in buys:
+            s = conn.execute(
+                "SELECT decision, reason, ts FROM signals "
+                "WHERE asset = ? AND decision IN ('WON','LOST') ORDER BY ts LIMIT 1",
+                [b["asset"]],
+            ).fetchone()
+            if not s:
+                open_n += 1
+                continue
+            m = _PNL_RE.search(s["reason"] or "")
+            pnl = float(m.group(1)) if m else 0.0
+            settled.append((s["ts"], pnl))
+            settled_pnl += pnl
+            if pnl >= 0:
+                wins += 1
+                best = max(best, pnl)
+            else:
+                losses += 1
+                worst = min(worst, pnl)
+        settled.sort(key=lambda x: x[0])
+        for ts, pnl in settled:
+            cum += pnl
+            equity_ts.append({"ts": ts, "cumulative": round(cum, 4)})
+        total = wins + losses
+        win_rate = (wins / total) if total else 0.0
+        avg_thr = None
+        try:
+            row = conn.execute(
+                "SELECT AVG(percentile_15) AS a, AVG(sample_size) AS n FROM comeback_threshold"
+            ).fetchone()
+            if row and row["a"] is not None:
+                avg_thr = (row["a"], int(row["n"]))
+        except sqlite3.OperationalError:
+            pass
+        return {
+            "cumulative_pnl": round(settled_pnl, 4),
+            "win_rate": round(win_rate, 4),
+            "settled": total,
+            "open": open_n,
+            "wins": wins,
+            "losses": losses,
+            "best_pnl": round(best, 4),
+            "worst_pnl": round(worst, 4),
+            "avg_threshold": avg_thr[0] if avg_thr else None,
+            "avg_sample_size": avg_thr[1] if avg_thr else None,
+            "equity_curve": equity_ts,
+        }
+
+
 @app.get("/")
 def index():
     return FileResponse(HERE / "static" / "index.html")
+
+
+@app.get("/comeback")
+def comeback_page():
+    return FileResponse(HERE / "static" / "comeback.html")
 
 
 app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")

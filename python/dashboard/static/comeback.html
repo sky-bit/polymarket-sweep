@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>COMEBACK · 反败为胜终端</title>
+<script src="/static/echarts.min.js"></script>
+<style>
+:root{
+  --bg:#0B0E14;
+  --panel:#141922;
+  --panel2:#1B2330;
+  --line:#232C3C;
+  --ink:#E7EAF2;
+  --muted:#8B93A7;
+  --violet:#A78BFA;
+  --teal:#5FD4C8;
+  --win:#3DDC84;
+  --loss:#FF5D6C;
+  --violetGlow:rgba(167,139,250,.5);
+  --tealGlow:rgba(95,212,200,.45);
+  --winGlow:rgba(61,220,132,.35);
+  --lossGlow:rgba(255,93,108,.45);
+  --mono:"SF Mono","Cascadia Code",Consolas,"Courier New",monospace;
+  --sans:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+}
+*{box-sizing:border-box}
+html{color-scheme:dark}
+body{
+  margin:0; background:var(--bg); color:var(--ink);
+  font-family:var(--sans); font-size:14px; line-height:1.5;
+  padding:18px 20px 28px; overflow-x:hidden;
+}
+::selection{background:rgba(167,139,250,.25)}
+:focus-visible{outline:2px solid var(--violet); outline-offset:2px; border-radius:3px}
+.num{font-family:var(--mono); font-variant-numeric:tabular-nums; letter-spacing:.02em}
+
+/* ambient background */
+.bg{position:fixed; inset:0; z-index:-1; overflow:hidden; pointer-events:none}
+.bg-grid{
+  position:absolute; inset:-60px;
+  background-image:
+    linear-gradient(rgba(35,44,60,.22) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(35,44,60,.22) 1px, transparent 1px);
+  background-size:44px 44px;
+  animation:gridScroll 24s linear infinite;
+  mask-image:radial-gradient(1200px 760px at 50% -5%, #000 35%, transparent 82%);
+  -webkit-mask-image:radial-gradient(1200px 760px at 50% -5%, #000 35%, transparent 82%);
+}
+@keyframes gridScroll{from{transform:translateY(0)}to{transform:translateY(44px)}}
+.bg-glow{position:absolute; border-radius:50%; filter:blur(90px); opacity:.5; animation:glowFloat 15s ease-in-out infinite alternate}
+.glow-a{width:520px; height:520px; top:-160px; left:-120px; background:radial-gradient(circle, rgba(167,139,250,.18), transparent 65%)}
+.glow-b{width:640px; height:640px; bottom:-220px; right:-160px; background:radial-gradient(circle, rgba(95,212,200,.13), transparent 65%); animation-delay:4s}
+@keyframes glowFloat{from{transform:translate(0,0) scale(1)}to{transform:translate(30px,22px) scale(1.08)}}
+.scanline{
+  position:absolute; left:0; right:0; height:150px;
+  background:linear-gradient(to bottom, transparent, rgba(231,234,242,.035), transparent);
+  animation:scanMove 9s linear infinite;
+}
+@keyframes scanMove{from{transform:translateY(-170px)}to{transform:translateY(100vh)}}
+
+/* top bar */
+.topbar{
+  display:flex; align-items:center; justify-content:space-between;
+  gap:14px; flex-wrap:wrap;
+  padding-bottom:14px; margin-bottom:16px;
+  border-bottom:1px solid var(--line);
+}
+.brand{display:flex; align-items:baseline; gap:10px; flex-wrap:wrap}
+.brand-kicker{font-size:9.5px; letter-spacing:.32em; color:var(--muted); opacity:.8}
+.brand-cn{font-size:20px; font-weight:700; letter-spacing:.1em}
+.cb-dot{color:var(--violet); font-weight:800; text-shadow:0 0 10px var(--violetGlow)}
+.brand-en{font-size:11px; font-weight:600; letter-spacing:.34em; color:var(--muted); text-transform:uppercase}
+.topbar-right{display:flex; align-items:center; gap:10px; flex-wrap:wrap}
+.chip{
+  display:inline-flex; align-items:center; gap:8px;
+  font-family:var(--mono); font-size:11.5px; color:var(--muted);
+  border:1px solid var(--line); background:var(--panel);
+  padding:6px 12px; border-radius:999px; white-space:nowrap;
+}
+.chip.live{color:var(--teal); border-color:rgba(95,212,200,.38)}
+a.nav{color:var(--muted); text-decoration:none; font-size:11.5px; letter-spacing:.08em; border:1px solid var(--line); background:var(--panel); padding:6px 12px; border-radius:999px}
+a.nav:hover{color:var(--ink); border-color:#2E3A50}
+.pulse{width:7px; height:7px; border-radius:50%; background:var(--teal); display:inline-block; box-shadow:0 0 8px var(--tealGlow); animation:pulse 2.4s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
+
+/* hero KPI strip — the thesis */
+.hero{
+  display:grid; grid-template-columns:1.6fr 1fr 1fr 1fr 1fr;
+  gap:1px; background:var(--line);
+  border:1px solid var(--line); border-radius:10px; overflow:hidden;
+  margin-bottom:18px;
+}
+.hkpi{background:var(--panel); padding:18px 20px; min-width:0; position:relative}
+.hkpi::before{content:''; position:absolute; left:0; top:0; bottom:0; width:2px; background:var(--violet); opacity:0; transition:opacity .3s}
+.hkpi.lead::before{opacity:.9}
+.hkpi-label{display:block; font-size:10px; letter-spacing:.18em; color:var(--muted); text-transform:uppercase; margin-bottom:8px; white-space:nowrap}
+.hkpi-val{
+  font-family:var(--mono); font-weight:600; font-variant-numeric:tabular-nums;
+  line-height:1.1; white-space:nowrap;
+}
+.hkpi-val.big{font-size:34px}
+.hkpi-val.med{font-size:22px}
+.hkpi-val.pos{color:var(--win); text-shadow:0 0 12px var(--winGlow)}
+.hkpi-val.neg{color:var(--loss); text-shadow:0 0 12px var(--lossGlow)}
+.hkpi-val.violet{color:var(--violet); text-shadow:0 0 10px var(--violetGlow)}
+.hkpi-val.dim{color:var(--muted)}
+.hkpi-sub{font-size:11px; color:var(--muted); margin-top:5px; letter-spacing:.04em}
+.hkpi-sub .pos{color:var(--win)}
+.hkpi-sub .neg{color:var(--loss)}
+
+/* threshold mini-table inline */
+.thr-inline{display:flex; gap:14px; flex-wrap:wrap; margin-top:8px}
+.thr-pill{
+  font-family:var(--mono); font-size:11px;
+  border:1px solid var(--line); background:var(--panel2); border-radius:4px;
+  padding:3px 8px; color:var(--ink);
+}
+.thr-pill b{color:var(--violet); font-weight:600}
+.thr-pill span{color:var(--muted); margin-left:4px}
+
+/* chart panel */
+.chart-panel{
+  border:1px solid var(--line); background:var(--panel); border-radius:8px;
+  margin-bottom:18px;
+}
+.chart-head{
+  display:flex; align-items:baseline; justify-content:space-between; gap:8px;
+  padding:12px 16px; border-bottom:1px solid var(--line);
+}
+.chart-head h2{margin:0; font-size:12px; font-weight:700; letter-spacing:.14em; text-transform:uppercase}
+.chart-sub{font-size:10.5px; color:var(--muted); letter-spacing:.04em}
+#eqChart{height:260px; min-height:220px}
+
+/* trades table */
+.tbl-panel{
+  border:1px solid var(--line); background:var(--panel); border-radius:8px;
+  overflow:hidden;
+}
+.tbl-head{
+  display:flex; align-items:baseline; justify-content:space-between; gap:8px;
+  padding:12px 16px; border-bottom:1px solid var(--line);
+}
+.tbl-head h2{margin:0; font-size:12px; font-weight:700; letter-spacing:.14em; text-transform:uppercase}
+.tbl-sub{font-size:10.5px; color:var(--muted)}
+.tbl-wrap{overflow:auto; max-height:560px}
+table{border-collapse:collapse; width:100%; font-family:var(--mono); font-size:12px}
+thead th{
+  position:sticky; top:0; z-index:1;
+  background:var(--panel2); color:var(--muted);
+  font-size:10px; letter-spacing:.1em; text-transform:uppercase; font-weight:600;
+  padding:9px 10px; text-align:right; white-space:nowrap;
+  border-bottom:1px solid var(--line);
+}
+thead th:first-child{text-align:left}
+tbody td{padding:7px 10px; text-align:right; white-space:nowrap; border-bottom:1px dashed var(--line)}
+tbody td:first-child{text-align:left; color:var(--muted)}
+tbody tr:hover{background:rgba(167,139,250,.04)}
+td.r-pos{color:var(--win); font-weight:600}
+td.r-neg{color:var(--loss); font-weight:600}
+td.dim{color:var(--muted)}
+.stk{display:inline-flex; align-items:center; gap:5px; font-weight:600}
+.stk.up{color:var(--win)}
+.stk.down{color:var(--loss)}
+.dir{font-size:10px; padding:1px 6px; border-radius:3px; border:1px solid; letter-spacing:.06em}
+.dir.up{color:var(--win); border-color:rgba(61,220,132,.4); background:rgba(61,220,132,.08)}
+.dir.down{color:var(--loss); border-color:rgba(255,93,108,.4); background:rgba(255,93,108,.08)}
+.tag{font-size:10px; padding:2px 8px; border-radius:3px; border:1px solid; letter-spacing:.1em; font-weight:600}
+.tag.won{color:var(--win); border-color:rgba(61,220,132,.45); background:rgba(61,220,132,.09)}
+.tag.lost{color:var(--loss); border-color:rgba(255,93,108,.45); background:rgba(255,93,108,.09)}
+.tag.open{color:var(--violet); border-color:rgba(167,139,250,.45); background:rgba(167,139,250,.09)}
+.prod{color:var(--teal); font-weight:600}
+.empty{color:var(--muted); text-align:center; padding:40px 10px; font-size:13px}
+.footnote{font-family:var(--mono); font-size:10px; color:var(--muted); opacity:.75; padding:10px 16px; border-top:1px solid var(--line)}
+@media(max-width:900px){.hero{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<div class="bg">
+  <div class="bg-grid"></div>
+  <div class="bg-glow glow-a"></div>
+  <div class="bg-glow glow-b"></div>
+  <div class="scanline"></div>
+</div>
+
+<div class="topbar">
+  <div class="brand">
+    <span class="brand-kicker">POLYMARKET // COMEBACK ENGINE</span>
+    <span class="brand-cn">反败为胜<span class="cb-dot">·</span>终端</span>
+    <span class="brand-en">comeback terminal</span>
+  </div>
+  <div class="topbar-right">
+    <a class="nav" href="/">← 扫尾看板</a>
+    <span class="chip live"><span class="pulse"></span><span id="fresh">--:--:-- · 待刷新</span></span>
+  </div>
+</div>
+
+<!-- HERO KPI -->
+<div class="hero" id="hero">
+  <div class="hkpi lead">
+    <span class="hkpi-label">累计盈亏 · USDC</span>
+    <span class="hkpi-val big dim" id="kPnl">—</span>
+    <span class="hkpi-sub" id="kPnlSub">读取中</span>
+  </div>
+  <div class="hkpi">
+    <span class="hkpi-label">阈值 · P15 / N50</span>
+    <span class="hkpi-val med violet" id="kThr">—</span>
+    <span class="hkpi-sub">动态 · 最近 50 期第 15 百分位</span>
+    <div class="thr-inline" id="kThrInline"></div>
+  </div>
+  <div class="hkpi">
+    <span class="hkpi-label">胜率</span>
+    <span class="hkpi-val med dim" id="kWin">—</span>
+    <span class="hkpi-sub" id="kWinSub">—</span>
+  </div>
+  <div class="hkpi">
+    <span class="hkpi-label">已结算 / 持仓</span>
+    <span class="hkpi-val med" id="kSettled">—</span>
+    <span class="hkpi-sub" id="kSettledSub">—</span>
+  </div>
+  <div class="hkpi">
+    <span class="hkpi-label">最佳 / 最差</span>
+    <span class="hkpi-val med" id="kBest">—</span>
+    <span class="hkpi-sub" id="kWorst">—</span>
+  </div>
+</div>
+
+<!-- EQUITY CURVE -->
+<div class="chart-panel">
+  <div class="chart-head">
+    <h2>累计收益曲线</h2>
+    <span class="chart-sub" id="eqSub">USDC · 按结算时间累计</span>
+  </div>
+  <div id="eqChart"></div>
+</div>
+
+<!-- TRADES TABLE -->
+<div class="tbl-panel">
+  <div class="tbl-head">
+    <h2>交易台账</h2>
+    <span class="tbl-sub" id="tblSub">信号时间 / 入场价 / 阈值 / 下注额 / 份数 / 方向 / 获胜方 / 盈亏 / 收益率 / 状态</span>
+  </div>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr>
+        <th>信号时间</th>
+        <th>品种</th>
+        <th>入场价</th>
+        <th>阈值</th>
+        <th>下注额 USDC</th>
+        <th>份数</th>
+        <th>方向</th>
+        <th>获胜方</th>
+        <th>盈亏 USDC</th>
+        <th>收益率</th>
+        <th>状态</th>
+      </tr></thead>
+      <tbody id="tbody">
+        <tr><td colspan="11" class="empty">读取中</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="footnote">阈值列为当前 comeback_threshold 值(bot 未存储触发时的阈值快照,展示当前近似值)·每 10s 自动刷新</div>
+</div>
+
+<script>
+(function(){
+'use strict';
+var $ = function(id){ return document.getElementById(id); };
+function fmtUsd(n){ if(n==null||isNaN(n)) return '—'; var s = Math.abs(n).toFixed(2); return (n<0?'-':'+')+s; }
+function fmtPct(n){ if(n==null||isNaN(n)) return '—'; return (n*100).toFixed(1)+'%'; }
+function fmtPrice(n){ if(n==null||isNaN(n)) return '—'; return n.toFixed(3); }
+function fmtClock(ts){ if(!ts) return '—'; var d=new Date(ts*1000); return d.toTimeString().slice(0,8); }
+function esc(s){ return String(s==null?'':s).replace(/[&<>]/g,function(c){return c=='&'?'&amp;':'<';}); }
+
+async function getJSON(url){
+  var res = await fetch(url, {cache:'no-store'});
+  if(!res.ok) throw new Error('HTTP '+res.status);
+  return await res.json();
+}
+
+function renderHero(stats){
+  var pnl = stats.cumulative_pnl;
+  var el = $('kPnl'), sub = $('kPnlSub');
+  el.textContent = (pnl>=0?'+':'') + pnl.toFixed(2);
+  el.className = 'hkpi-val big ' + (pnl>0?'pos':(pnl<0?'neg':'dim'));
+  sub.innerHTML = stats.settled + ' 笔已结算 · ' + stats.open + ' 笔持仓中';
+  sub.className = 'hkpi-sub';
+
+  $('kThr').textContent = stats.avg_threshold!=null ? fmtPrice(stats.avg_threshold) : '—';
+  $('kThr').className = 'hkpi-val med ' + (stats.avg_threshold!=null?'violet':'dim');
+
+  var wr = stats.win_rate;
+  $('kWin').textContent = (wr*100).toFixed(1)+'%';
+  $('kWin').className = 'hkpi-val med ' + (wr>=0.5?'pos':(wr>0?'dim':'neg'));
+  $('kWinSub').innerHTML = '<span class="'+(stats.wins>=stats.losses?'pos':'neg')+'">'+stats.wins+'胜</span> / '+stats.losses+'负';
+
+  $('kSettled').textContent = stats.settled;
+  $('kSettledSub').textContent = stats.open + ' 笔未结算';
+
+  $('kBest').textContent = '+' + stats.best_pnl.toFixed(2);
+  $('kBest').className = 'hkpi-val med pos';
+  $('kWorst').textContent = stats.worst_pnl.toFixed(2);
+  $('kWorst').className = 'hkpi-sub neg';
+}
+
+function renderThrInline(stats){
+  // fetch threshold table separately for per-coin pills
+}
+
+function renderTrades(data){
+  var list = data && Array.isArray(data.trades) ? data.trades : [];
+  $('tblSub').textContent = list.length + ' 笔 · 信号时间 / 入场价 / 阈值 / 下注额 / 份数 / 方向 / 获胜方 / 盈亏 / 收益率 / 状态';
+  if(!list.length){ $('tbody').innerHTML = '<tr><td colspan="11" class="empty">暂无 comeback 触发 — best_ask 跌破阈值后写入</td></tr>'; return; }
+  var html = '';
+  for(var i=0;i<list.length;i++){
+    var t = list[i];
+    var pnlCls = t.pnl==null ? 'dim' : (t.pnl>=0?'r-pos':'r-neg');
+    var pnlTxt = t.pnl==null ? '—' : ((t.pnl>=0?'+':'')+t.pnl.toFixed(2));
+    var retTxt = t.return_pct==null ? '—' : fmtPct(t.return_pct);
+    var dirCls = 'dir ' + (t.direction||'').toLowerCase();
+    var dirTxt = (t.direction||'—').toUpperCase();
+    var statusCls = t.status==='WON'?'won':(t.status==='LOST'?'lost':'open');
+    var winnerTxt = t.winner_side ? t.winner_side.toUpperCase() : '—';
+    html += '<tr>'
+      + '<td>' + fmtClock(t.signal_ts) + '</td>'
+      + '<td class="prod">' + esc(t.underlying) + '</td>'
+      + '<td>' + fmtPrice(t.entry_price) + '</td>'
+      + '<td class="dim">' + fmtPrice(t.threshold) + '</td>'
+      + '<td>' + (t.stake_usdc!=null ? t.stake_usdc.toFixed(2) : '—') + '</td>'
+      + '<td>' + (t.size!=null ? t.size : '—') + '</td>'
+      + '<td><span class="'+dirCls+'">'+dirTxt+'</span></td>'
+      + '<td class="dim">' + winnerTxt + '</td>'
+      + '<td class="'+pnlCls+'">'+pnlTxt+'</td>'
+      + '<td class="'+pnlCls+'">'+retTxt+'</td>'
+      + '<td><span class="tag '+statusCls+'">'+esc(t.status)+'</span></td>'
+      + '</tr>';
+  }
+  $('tbody').innerHTML = html;
+}
+
+var eqChart = null;
+function renderEq(stats){
+  var pts = stats.equity_curve || [];
+  if(!eqChart){
+    eqChart = echarts.init($('eqChart'));
+    window.addEventListener('resize', function(){ eqChart && eqChart.resize(); });
+  }
+  var xs = pts.map(function(p){ return p.ts; });
+  var ys = pts.map(function(p){ return p.cumulative; });
+  eqChart.setOption({
+    grid:{left:54, right:20, top:16, bottom:30},
+    tooltip:{trigger:'axis', backgroundColor:'#1B2330', borderColor:'#232C3C', textStyle:{color:'#E7EAF2', fontFamily:'SF Mono,monospace'}},
+    xAxis:{
+      type:'category', data:xs,
+      axisLabel:{color:'#8B93A7', fontSize:10, formatter:function(v){ return fmtClock(v); }},
+      axisLine:{lineStyle:{color:'#232C3C'}}, axisTick:{show:false}, splitLine:{show:false}
+    },
+    yAxis:{
+      type:'value',
+      axisLabel:{color:'#8B93A7', fontSize:10, formatter:function(v){ return v.toFixed(2); }},
+      axisLine:{show:false}, splitLine:{lineStyle:{color:'#232C3C', type:'dashed'}}
+    },
+    series:[{
+      type:'line', data:ys, smooth:true, showSymbol:false,
+      lineStyle:{color:'#A78BFA', width:2, shadowColor:'rgba(167,139,250,.5)', shadowBlur:10},
+      areaStyle:{color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:'rgba(167,139,250,.28)'},{offset:1,color:'rgba(167,139,250,0)'}])},
+      markLine:{symbol:'none', silent:true, lineStyle:{color:'#8B93A7', type:'dashed', width:1}, data:[{yAxis:0}]}
+    }]
+  });
+}
+
+async function load(){
+  try{
+    var results = await Promise.allSettled([
+      getJSON('/api/comeback/stats'),
+      getJSON('/api/comeback/trades')
+    ]);
+    var errs = [];
+    if(results[0].status==='fulfilled'){ renderHero(results[0].value); renderEq(results[0].value); }
+    else errs.push('stats');
+    if(results[1].status==='fulfilled') renderTrades(results[1].value);
+    else errs.push('trades');
+    var d = new Date();
+    var ok = errs.length===0;
+    $('fresh').textContent = d.toTimeString().slice(0,8) + ' · ' + (ok?'已刷新':'失败: '+errs.join(','));
+    $('fresh').parentElement.className = 'chip ' + (ok?'live':'');
+  }catch(e){ $('fresh').textContent = '刷新失败: '+e.message; }
+}
+
+load();
+setInterval(load, 10000);
+})();
+</script>
+</body>
+</html>
