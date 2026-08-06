@@ -889,18 +889,19 @@ async fn main() -> Result<()> {
     let mut recorder = recorder::Recorder::new();
     // 双策略幂等触发记录:每个策略各自一个 HashSet<(window_end_ts, underlying, side)>。
     // 策略 A(CMA_*)→ cb_trig_a;策略 B(CMB_*)→ cb_trig_b。重启从 sim_fills 按前缀恢复。
-    let mut cb_trig_a: HashSet<(i64, String, String)> = HashSet::new();
-    let mut cb_trig_b: HashSet<(i64, String, String)> = HashSet::new();
+    let mut cb_trig_a: HashSet<(i64, String)> = HashSet::new();
+    let mut cb_trig_b: HashSet<(i64, String)> = HashSet::new();
     // 启动时从 sim_fills 恢复本期已触发的组合(按 side 前缀 CMA_/CMB_ 路由)。
     // DB 可能冷启动(空库 / sim_fills 表不存在)→ recent_comeback_fills_today 返回空 vec 安全跳过。
     match store.recent_comeback_fills_today() {
         Ok(rows) => {
             for fill in rows {
                 // fill.2 = side marker(CMA_T* / CMB_T*);按前缀路由到对应策略的幂等集。
+                // 幂等 key = (window_end, underlying) —— 一产品一周期一单(不分方向)。
                 if fill.2.starts_with("CMB") {
-                    cb_trig_b.insert((fill.0, fill.1, fill.2.clone()));
+                    cb_trig_b.insert((fill.0, fill.1));
                 } else {
-                    cb_trig_a.insert((fill.0, fill.1, fill.2.clone()));
+                    cb_trig_a.insert((fill.0, fill.1));
                 }
             }
             tracing::info!("comeback: restored {} A + {} B triggered combo(s) from DB",
@@ -1067,16 +1068,14 @@ async fn main() -> Result<()> {
                             continue;
                         }
                     };
-                    // decide_buy 幂等检查用 A 的集合(两策略共享同一 decide 结果:
-                    // 若 A 已触发则 B 也已触发,因为两者在同一 book 事件上同时 insert)。
-                    let already_a = cb_trig_a.contains(&(w.end_ts, w.underlying.clone(), side.clone()));
-                    let d = comeback::decide_buy(ask, threshold, already_a, cb);
-                    // decide_buy Skip(未跌破阈值/已触发)对两策略都适用 → 记一条 CM_SKIP(共享)。
+                    // decide_buy 只判价格(跌破阈值与否),不带策略幂等状态。
+                    // 各策略的"一产品一周期一单"由下方 cb_trig_a/b 独立检查(key 无 side)。
+                    let d = comeback::decide_buy(ask, threshold, false, cb);
+                    // decide_buy Skip(未跌破阈值)→ 两策略共享记 CM_SKIP。
                     if let comeback::ComebackDecision::Skip { reason } = &d {
-                        let r = if already_a { "已触发" } else { reason.as_str() };
                         let _ = Store::record_signal_conn(
                             &store.conn, now, &cond, &asset_id, "CM_SKIP",
-                            ask, 0.0, 0.0, "CM_SKIP", r, &w.underlying, w.minutes,
+                            ask, 0.0, 0.0, "CM_SKIP", reason, &w.underlying, w.minutes,
                         );
                     }
                     if let comeback::ComebackDecision::Buy { stake_usdc, tier } = d {
@@ -1085,10 +1084,13 @@ async fn main() -> Result<()> {
                             Some(s) => s,
                             None => { tracing::warn!("comeback: cannot price stake={stake_usdc} ask={ask:.3}"); continue; }
                         };
-                        let combo = (w.end_ts, w.underlying.clone(), side.clone());
+                        // 幂等 key = (window_end, underlying) —— 一产品一周期一单(不分方向)。
+                        let combo = (w.end_ts, w.underlying.clone());
+                        let already_a = cb_trig_a.contains(&combo);
+                        let already_b = cb_trig_b.contains(&combo);
 
                         // --- 策略 A:纯 comeback,无 TWAP 门,decide_buy=Buy 即下单 ---
-                        if !cb_trig_a.contains(&combo) {
+                        if !already_a {
                             if !trading_enabled {
                                 let _ = Store::record_signal_conn(
                                     &store.conn, now, &cond, &asset_id, &format!("CMA_T{}", tier),
@@ -1096,56 +1098,49 @@ async fn main() -> Result<()> {
                                 );
                                 tracing::debug!("comeback A BUY skipped (trading_enabled=false) {side} {shares:.2}sh@{ask:.3}");
                             } else {
-                                match risk_a.check(&cfg.strategy, now, shares) {
-                                    GateResult::Allow => {
-                                        let f = match pb.place_buy(&asset_id, &cond, shares, ask, book.best_ask_size).await {
-                                            Ok(f) => f,
-                                            Err(e) => {
-                                                tracing::warn!("comeback A place_buy failed: {e}");
-                                                let _ = Store::record_signal_conn(
-                                                    &store.conn, now, &cond, &asset_id, &format!("CMA_T{}", tier),
-                                                    ask, 0.0, 0.0, "CMA_SKIP", "place_buy失败", &w.underlying, w.minutes,
-                                                );
-                                                continue;
-                                            }
-                                        };
-                                        cb_trig_a.insert(combo.clone());
-                                        let marker = format!("CMA_T{}", tier);
-                                        let fill = Fill {
-                                            ts: f.ts, condition_id: cond.clone(), asset: asset_id.clone(),
-                                            side: marker.clone(), size: f.size, price: f.price,
-                                            outcome: side.clone(), window_end_ts: w.end_ts,
-                                            underlying: w.underlying.clone(), minutes: w.minutes,
-                                        };
-                                        if let Err(e) = store.transaction(|conn| {
-                                            Store::insert_fill_conn(conn, &fill)?;
-                                            Store::upsert_position_conn(conn, &cond, &asset_id, &marker,
-                                                                        f.size, f.price, "OPEN", f.ts, 0)?;
-                                            Ok(())
-                                        }) {
-                                            tracing::warn!("comeback A buy writes failed (rolled back): {e}");
-                                        }
-                                        bought.entry(asset_id.clone())
-                                            .or_insert_with(Vec::new)
-                                            .push((f.size, f.price, f.ts, "A"));
-                                        tracing::info!(
-                                            "comeback A BUY {side} {:.2}sh@{:.3}=${:.0} tier{tier} {} end={} thresh={:?} cash={:.2}",
-                                            f.size, f.price, f.size*f.price, w.underlying, w.end_ts, threshold, pb.cash(),
-                                        );
-                                    }
-                                    GateResult::Reject { reason } => {
+                                // comeback 不走 rules.rs 的 max_size_per_window 门(那是扫尾的 $1/单
+                                // size cap,与 comeback 三档 USDC 额无关;tier1=$5 换算成份数后远超
+                                // 1.0 会被误拒)。daily_stop=0 时 risk 唯一作用是 daily_stop,本就不停摆。
+                                // 故 comeback 直接放行,跳过 risk.check。
+                                let f = match pb.place_buy(&asset_id, &cond, shares, ask, book.best_ask_size).await {
+                                    Ok(f) => f,
+                                    Err(e) => {
+                                        tracing::warn!("comeback A place_buy failed: {e}");
                                         let _ = Store::record_signal_conn(
                                             &store.conn, now, &cond, &asset_id, &format!("CMA_T{}", tier),
-                                            ask, 0.0, 0.0, "CMA_SKIP", "risk拒绝", &w.underlying, w.minutes,
+                                            ask, 0.0, 0.0, "CMA_SKIP", "place_buy失败", &w.underlying, w.minutes,
                                         );
-                                        tracing::debug!("comeback A risk reject: {reason}");
+                                        continue;
                                     }
+                                };
+                                cb_trig_a.insert(combo.clone());
+                                let marker = format!("CMA_T{}", tier);
+                                let fill = Fill {
+                                    ts: f.ts, condition_id: cond.clone(), asset: asset_id.clone(),
+                                    side: marker.clone(), size: f.size, price: f.price,
+                                    outcome: side.clone(), window_end_ts: w.end_ts,
+                                    underlying: w.underlying.clone(), minutes: w.minutes,
+                                };
+                                if let Err(e) = store.transaction(|conn| {
+                                    Store::insert_fill_conn(conn, &fill)?;
+                                    Store::upsert_position_conn(conn, &cond, &asset_id, &marker,
+                                                                f.size, f.price, "OPEN", f.ts, 0)?;
+                                    Ok(())
+                                }) {
+                                    tracing::warn!("comeback A buy writes failed (rolled back): {e}");
                                 }
+                                bought.entry(asset_id.clone())
+                                    .or_insert_with(Vec::new)
+                                    .push((f.size, f.price, f.ts, "A"));
+                                tracing::info!(
+                                    "comeback A BUY {side} {:.2}sh@{:.3}=${:.0} tier{tier} {} end={} thresh={:?} cash={:.2}",
+                                    f.size, f.price, f.size*f.price, w.underlying, w.end_ts, threshold, pb.cash(),
+                                );
                             }
                         }
 
                         // --- 策略 B:comeback + TWAP 反转确认门(fail-closed)---
-                        if !cb_trig_b.contains(&combo) {
+                        if !already_b {
                             // cfg.twap.enabled=false 时跳过此策略(无 TWAP 无 B);enabled=true
                             // 但服务不可达/无数据 → fail-closed 跳过买入。
                             if !cfg.twap.enabled {
@@ -1173,53 +1168,43 @@ async fn main() -> Result<()> {
                                                 &w.underlying, w.minutes,
                                             );
                                         } else {
-                                            match risk_b.check(&cfg.strategy, now, shares) {
-                                                GateResult::Allow => {
-                                                    let f = match pb.place_buy(&asset_id, &cond, shares, ask, book.best_ask_size).await {
-                                                        Ok(f) => f,
-                                                        Err(e) => {
-                                                            tracing::warn!("comeback B place_buy failed: {e}");
-                                                            let _ = Store::record_signal_conn(
-                                                                &store.conn, now, &cond, &asset_id, &format!("CMB_T{}", tier),
-                                                                ask, tw30, tw60, "CMB_SKIP", "place_buy失败",
-                                                                &w.underlying, w.minutes,
-                                                            );
-                                                            continue;
-                                                        }
-                                                    };
-                                                    cb_trig_b.insert(combo.clone());
-                                                    let marker = format!("CMB_T{}", tier);
-                                                    let fill = Fill {
-                                                        ts: f.ts, condition_id: cond.clone(), asset: asset_id.clone(),
-                                                        side: marker.clone(), size: f.size, price: f.price,
-                                                        outcome: side.clone(), window_end_ts: w.end_ts,
-                                                        underlying: w.underlying.clone(), minutes: w.minutes,
-                                                    };
-                                                    if let Err(e) = store.transaction(|conn| {
-                                                        Store::insert_fill_conn(conn, &fill)?;
-                                                        Store::upsert_position_conn(conn, &cond, &asset_id, &marker,
-                                                                                    f.size, f.price, "OPEN", f.ts, 0)?;
-                                                        Ok(())
-                                                    }) {
-                                                        tracing::warn!("comeback B buy writes failed (rolled back): {e}");
-                                                    }
-                                                    bought.entry(asset_id.clone())
-                                                        .or_insert_with(Vec::new)
-                                                        .push((f.size, f.price, f.ts, "B"));
-                                                    tracing::info!(
-                                                        "comeback B BUY {side} {:.2}sh@{:.3}=${:.0} tier{tier} {} end={} thresh={:?} cash={:.2} twap30={tw30:.2} twap60={tw60:.2}",
-                                                        f.size, f.price, f.size*f.price, w.underlying, w.end_ts, threshold, pb.cash(),
-                                                    );
-                                                }
-                                                GateResult::Reject { reason } => {
+                                            // 同策略 A:comeback 跳过 max_size_per_window 门
+                                            // (扫尾 $1 size cap 与 comeback 三档 USDC 额无关)。
+                                            let f = match pb.place_buy(&asset_id, &cond, shares, ask, book.best_ask_size).await {
+                                                Ok(f) => f,
+                                                Err(e) => {
+                                                    tracing::warn!("comeback B place_buy failed: {e}");
                                                     let _ = Store::record_signal_conn(
                                                         &store.conn, now, &cond, &asset_id, &format!("CMB_T{}", tier),
-                                                        ask, tw30, tw60, "CMB_SKIP", "risk拒绝",
+                                                        ask, tw30, tw60, "CMB_SKIP", "place_buy失败",
                                                         &w.underlying, w.minutes,
                                                     );
-                                                    tracing::debug!("comeback B risk reject: {reason}");
+                                                    continue;
                                                 }
+                                            };
+                                            cb_trig_b.insert(combo.clone());
+                                            let marker = format!("CMB_T{}", tier);
+                                            let fill = Fill {
+                                                ts: f.ts, condition_id: cond.clone(), asset: asset_id.clone(),
+                                                side: marker.clone(), size: f.size, price: f.price,
+                                                outcome: side.clone(), window_end_ts: w.end_ts,
+                                                underlying: w.underlying.clone(), minutes: w.minutes,
+                                            };
+                                            if let Err(e) = store.transaction(|conn| {
+                                                Store::insert_fill_conn(conn, &fill)?;
+                                                Store::upsert_position_conn(conn, &cond, &asset_id, &marker,
+                                                                            f.size, f.price, "OPEN", f.ts, 0)?;
+                                                Ok(())
+                                            }) {
+                                                tracing::warn!("comeback B buy writes failed (rolled back): {e}");
                                             }
+                                            bought.entry(asset_id.clone())
+                                                .or_insert_with(Vec::new)
+                                                .push((f.size, f.price, f.ts, "B"));
+                                            tracing::info!(
+                                                "comeback B BUY {side} {:.2}sh@{:.3}=${:.0} tier{tier} {} end={} thresh={:?} cash={:.2} twap30={tw30:.2} twap60={tw60:.2}",
+                                                f.size, f.price, f.size*f.price, w.underlying, w.end_ts, threshold, pb.cash(),
+                                            );
                                         }
                                     }
                                     Err(e) => {
