@@ -265,3 +265,180 @@ def test_paper_missed_empty(monkeypatch):
     r = TestClient(app).get("/api/live/missed")
     assert r.status_code == 200
     assert r.json() == []
+
+
+# ---------------- comeback endpoints ----------------
+
+def _mem_conn_no_comeback():
+    """In-memory sqlite with the base SCHEMA but WITHOUT comeback tables.
+
+    Simulates a fresh DB where the bot has never run (Store::open never created
+    comeback_dist/comeback_threshold). Used to verify the fail-safe path.
+    """
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.executescript(db.SCHEMA)
+    return conn
+
+
+def _mem_conn_with_comeback():
+    """In-memory sqlite with base SCHEMA + comeback tables populated."""
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.executescript(db.SCHEMA)
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS comeback_threshold (
+          underlying TEXT PRIMARY KEY,
+          percentile_15 REAL,
+          sample_size INTEGER,
+          updated_ts INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS comeback_dist (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          window_end_ts INTEGER,
+          underlying TEXT,
+          winner_side TEXT,
+          winner_lowest_ask REAL,
+          yes_final REAL
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO comeback_threshold (underlying, percentile_15, sample_size, updated_ts) "
+        "VALUES (?,?,?,?)",
+        ("BTC", 0.0350, 120, 1785839400),
+    )
+    conn.execute(
+        "INSERT INTO comeback_threshold (underlying, percentile_15, sample_size, updated_ts) "
+        "VALUES (?,?,?,?)",
+        ("ETH", 0.0410, 118, 1785839400),
+    )
+    conn.execute(
+        "INSERT INTO comeback_dist (window_end_ts, underlying, winner_side, winner_lowest_ask, yes_final) "
+        "VALUES (?,?,?,?,?)",
+        (1785839400, "BTC", "YES", 0.030, 0.970),
+    )
+    conn.execute(
+        "INSERT INTO sim_fills (ts, condition_id, asset, side, size, price, outcome, window_end_ts, underlying, minutes) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (1785839500, "cb1", "a1", "CB_T_BTC", 250.0, 0.035, "up", 1785839400, "BTC", 5),
+    )
+    conn.commit()
+    return conn
+
+
+def test_comeback_threshold_shape(monkeypatch):
+    conn = _mem_conn_with_comeback()
+    monkeypatch.setattr(db, "connect", lambda: conn)
+    r = TestClient(app).get("/api/comeback/threshold")
+    assert r.status_code == 200
+    data = r.json()
+    assert "thresholds" in data
+    assert len(data["thresholds"]) == 2
+    # ORDER BY underlying -> BTC first, ETH second
+    assert data["thresholds"][0]["underlying"] == "BTC"
+    assert data["thresholds"][0]["percentile_15"] == 0.0350
+    assert data["thresholds"][1]["underlying"] == "ETH"
+    assert data["thresholds"][1]["sample_size"] == 118
+
+
+def test_comeback_threshold_missing_table_fail_safe(monkeypatch):
+    """If comeback_threshold doesn't exist, endpoint returns empty list, not 500."""
+    conn = _mem_conn_no_comeback()
+    monkeypatch.setattr(db, "connect", lambda: conn)
+    r = TestClient(app).get("/api/comeback/threshold")
+    assert r.status_code == 200
+    assert r.json() == {"thresholds": []}
+
+
+def test_comeback_dist_shape(monkeypatch):
+    conn = _mem_conn_with_comeback()
+    monkeypatch.setattr(db, "connect", lambda: conn)
+    r = TestClient(app).get("/api/comeback/dist")
+    assert r.status_code == 200
+    data = r.json()
+    assert "dist" in data
+    assert len(data["dist"]) == 1
+    row = data["dist"][0]
+    assert row["underlying"] == "BTC"
+    assert row["winner_side"] == "YES"
+    assert row["winner_lowest_ask"] == 0.030
+    assert row["yes_final"] == 0.970
+
+
+def test_comeback_dist_limit_param(monkeypatch):
+    conn = _mem_conn_with_comeback()
+    # add more rows to verify LIMIT
+    for i in range(5):
+        conn.execute(
+            "INSERT INTO comeback_dist (window_end_ts, underlying, winner_side, winner_lowest_ask, yes_final) "
+            "VALUES (?,?,?,?,?)",
+            (1785839400 + i, "BTC", "YES", 0.030, 0.970),
+        )
+    conn.commit()
+    monkeypatch.setattr(db, "connect", lambda: conn)
+    r = TestClient(app).get("/api/comeback/dist?limit=3")
+    assert r.status_code == 200
+    assert len(r.json()["dist"]) == 3
+    # newest first
+    assert r.json()["dist"][0]["window_end_ts"] == 1785839404
+
+
+def test_comeback_dist_default_limit(monkeypatch):
+    conn = _mem_conn_with_comeback()
+    monkeypatch.setattr(db, "connect", lambda: conn)
+    r = TestClient(app).get("/api/comeback/dist")
+    assert r.status_code == 200
+    # default limit=100, only 1 row seeded -> 1 returned
+    assert len(r.json()["dist"]) == 1
+
+
+def test_comeback_dist_missing_table_fail_safe(monkeypatch):
+    conn = _mem_conn_no_comeback()
+    monkeypatch.setattr(db, "connect", lambda: conn)
+    r = TestClient(app).get("/api/comeback/dist")
+    assert r.status_code == 200
+    assert r.json() == {"dist": []}
+
+
+def test_comeback_fills_shape(monkeypatch):
+    conn = _mem_conn_with_comeback()
+    monkeypatch.setattr(db, "connect", lambda: conn)
+    r = TestClient(app).get("/api/comeback/fills")
+    assert r.status_code == 200
+    data = r.json()
+    assert "fills" in data
+    assert len(data["fills"]) == 1
+    row = data["fills"][0]
+    assert row["underlying"] == "BTC"
+    assert row["side"] == "CB_T_BTC"
+    assert row["size"] == 250.0
+    assert row["price"] == 0.035
+    assert row["window_end_ts"] == 1785839400
+
+
+def test_comeback_fills_filters_non_comeback(monkeypatch):
+    """Only rows with side LIKE 'CB_T%' are returned; regular BUY fills excluded."""
+    conn = _mem_conn_with_comeback()
+    # add a non-comeback fill that should NOT appear
+    conn.execute(
+        "INSERT INTO sim_fills (ts, condition_id, asset, side, size, price, outcome, window_end_ts, underlying, minutes) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (1785839600, "reg1", "a2", "BUY", 100.0, 0.99, "up", 1785839500, "ETH", 5),
+    )
+    conn.commit()
+    monkeypatch.setattr(db, "connect", lambda: conn)
+    r = TestClient(app).get("/api/comeback/fills")
+    assert r.status_code == 200
+    fills = r.json()["fills"]
+    assert len(fills) == 1
+    assert fills[0]["side"].startswith("CB_T")
+
+
+def test_comeback_fills_empty(monkeypatch):
+    """No CB_T_* rows -> empty fills list (sim_fills always exists)."""
+    conn = _mem_conn_no_comeback()
+    monkeypatch.setattr(db, "connect", lambda: conn)
+    r = TestClient(app).get("/api/comeback/fills")
+    assert r.status_code == 200
+    assert r.json() == {"fills": []}
+

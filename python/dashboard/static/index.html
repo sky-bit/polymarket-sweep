@@ -419,6 +419,30 @@ body{
   <code class="rail-log" id="log" aria-live="polite">就绪 · 连接 :8000</code>
 </footer>
 
+<section class="target" aria-label="Comeback 阈值与触发">
+  <div class="target-rule">
+    <span class="target-label num">COMEBACK // 阈值 + 最近触发</span>
+    <span class="panel-sub" id="cbSub">-</span>
+    <span class="pulse" aria-hidden="true"></span>
+  </div>
+  <div class="target-grid">
+    <section class="panel tpanel act-panel">
+      <header class="panel-head">
+        <h2>阈值表 · p15 触发线</h2>
+        <span class="panel-sub" id="cbThreshSub">-</span>
+      </header>
+      <div class="act-body num" id="cbThresh" aria-live="polite" aria-label="Comeback 阈值表,各币种 p15 触发线"></div>
+    </section>
+    <section class="panel tpanel act-panel">
+      <header class="panel-head">
+        <h2>最近触发 · sim_fills</h2>
+        <span class="panel-sub" id="cbFillsSub">-</span>
+      </header>
+      <div class="act-body num" id="cbFills" aria-live="polite" aria-label="Comeback 最近触发成交"></div>
+    </section>
+  </div>
+</section>
+
 <script>
 (function(){
 'use strict';
@@ -828,6 +852,80 @@ function renderActivity(data){
   }).join('');
 }
 
+/* ----- comeback: threshold table + recent fills/dist ----- */
+function cbThreshRowHTML(t){
+  var p = t.percentile_15 != null ? num(t.percentile_15).toFixed(4) : '—';
+  var n = t.sample_size != null ? fmtInt(t.sample_size) : '—';
+  var d = parseTs(t.updated_ts);
+  var when = d ? fmtClock(d) : '—';
+  return '<div class="act-row">' +
+    '<span class="l-product">' + esc(t.underlying || '—') + '</span>' +
+    '<span class="l-label">p15</span><span class="l-amt">' + p + '</span>' +
+    '<span class="l-side">n=' + n + '</span>' +
+    '<span class="l-time">' + when + '</span>' +
+    '</div>';
+}
+function renderCbThreshold(data){
+  var box = $('cbThresh'), sub = $('cbThreshSub'), top = $('cbSub');
+  var list = data && Array.isArray(data.thresholds) ? data.thresholds : [];
+  if (list.length) {
+    sub.textContent = list.length + ' 币种';
+    box.innerHTML = list.map(cbThreshRowHTML).join('');
+  } else {
+    sub.textContent = '0 币种';
+    box.innerHTML = '<div class="act-empty"><span class="num">暂无阈值</span><span class="act-empty-sub">bot 启动后写入 comeback_threshold</span></div>';
+  }
+  top.textContent = list.length ? '阈值 ' + list.length : '阈值待写入';
+}
+function cbDistRowHTML(r){
+  var d = parseTs(r.window_end_ts);
+  var when = d ? fmtClock(d) : '—';
+  var ask = r.winner_lowest_ask != null ? num(r.winner_lowest_ask).toFixed(3) : '—';
+  var yf = r.yes_final != null ? num(r.yes_final).toFixed(3) : '—';
+  var side = r.winner_side ? esc(String(r.winner_side)) : '—';
+  return '<div class="act-row">' +
+    '<span class="l-time">' + when + '</span>' +
+    '<span class="l-product">' + esc(r.underlying || '—') + '</span>' +
+    '<span class="l-side">' + side + '</span>' +
+    '<span class="l-label">ask</span><span class="l-amt">' + ask + '</span>' +
+    '<span class="l-label">yes</span><span class="l-amt">' + yf + '</span>' +
+    '</div>';
+}
+function renderCbDist(data){
+  /* dist 暂未单列面板;复用 fills 面板的 sub 显示计数,阈值面板独立。
+     此处仅在数据存在时把计数合并到 cbSub。 */
+  var list = data && Array.isArray(data.dist) ? data.dist : [];
+  if (list.length) {
+    $('cbSub').textContent = ($('cbSub').textContent || '') + ' · dist ' + list.length;
+  }
+}
+function cbFillRowHTML(r){
+  var d = parseTs(r.ts);
+  var when = d ? fmtClock(d) : '—';
+  var size = r.size != null ? fmtSize(r.size) : '—';
+  var price = r.price != null ? num(r.price).toFixed(3) : '—';
+  var wend = parseTs(r.window_end_ts);
+  var wtxt = wend ? fmtClock(wend) : '—';
+  return '<div class="act-row">' +
+    '<span class="l-time">' + when + '</span>' +
+    '<span class="l-product">' + esc(r.underlying || '—') + '</span>' +
+    '<span class="l-status buy">' + esc(r.side || '—') + '</span>' +
+    '<span class="l-label">' + size + '@' + price + '</span>' +
+    '<span class="l-side">窗终 ' + wtxt + '</span>' +
+    '</div>';
+}
+function renderCbFills(data){
+  var box = $('cbFills'), sub = $('cbFillsSub);
+  var list = data && Array.isArray(data.fills) ? data.fills : [];
+  if (list.length) {
+    sub.textContent = list.length + ' 笔';
+    box.innerHTML = list.map(cbFillRowHTML).join('');
+  } else {
+    sub.textContent = '0 笔';
+    box.innerHTML = '<div class="act-empty"><span class="num">暂无触发</span><span class="act-empty-sub">comeback 信号触发后写入 sim_fills</span></div>';
+  }
+}
+
 async function getJSON(url){
   var res = await fetch(url, { cache:'no-store' });
   if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -842,7 +940,10 @@ async function load(){
     getJSON('/api/live/pnl'),
     getJSON('/api/user/activity'),
     getJSON('/api/live/ledger'),
-    getJSON('/api/live/missed')
+    getJSON('/api/live/missed'),
+    getJSON('/api/comeback/threshold'),
+    getJSON('/api/comeback/dist'),
+    getJSON('/api/comeback/fills')
   ]);
   var errs = [];
   if (all[0].status === 'fulfilled') renderUser(all[0].value); else errs.push(humanErr('/api/user/overview', all[0].reason));
@@ -852,13 +953,16 @@ async function load(){
   if (all[3].status === 'fulfilled') renderActivity(all[3].value); else errs.push(humanErr('/api/user/activity', all[3].reason));
   if (all[4].status === 'fulfilled') renderLedger(all[4].value); else errs.push(humanErr('/api/live/ledger', all[4].reason));
   if (all[5].status === 'fulfilled') renderMissed(all[5].value); else errs.push(humanErr('/api/live/missed', all[5].reason));
+  if (all[6].status === 'fulfilled') renderCbThreshold(all[6].value); else errs.push(humanErr('/api/comeback/threshold', all[6].reason));
+  if (all[7].status === 'fulfilled') renderCbDist(all[7].value); else errs.push(humanErr('/api/comeback/dist', all[7].reason));
+  if (all[8].status === 'fulfilled') renderCbFills(all[8].value); else errs.push(humanErr('/api/comeback/fills', all[8].reason));
 
   var log = $('log');
   var now = fmtClock(t0);
   if (errs.length) {
     log.innerHTML = '<span class="err">[' + now + ']</span> 部分接口异常 — ' + errs.join(' · ');
   } else {
-    log.innerHTML = '<span class="ok">[' + now + ']</span> 已刷新 · 6/6 接口正常 · 每 10s 自动轮询';
+    log.innerHTML = '<span class="ok">[' + now + ']</span> 已刷新 · 9/9 接口正常 · 每 10s 自动轮询';
   }
   $('lastRefresh').textContent = '上次刷新 ' + now;
 }
@@ -872,6 +976,8 @@ window.addEventListener('DOMContentLoaded', function(){
   pc = echarts.init($('pnlChart'));
   renderLedger(null); /* signature element is never blank */
   renderMissed(null);
+  renderCbThreshold(null);
+  renderCbFills(null);
   load();
   setInterval(load, 10000);
   var rt;

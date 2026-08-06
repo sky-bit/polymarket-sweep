@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-import sys, pathlib, time, logging, re
+import sys, pathlib, time, logging, re, sqlite3
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from data import db, polymarket_api
 from data.monitor import TARGET
@@ -171,6 +171,63 @@ def live_missed():
          "max_ask": r[5] or 0.0, "side": r[6] or "", "post_end": bool(r[7])}
         for r in rows
     ]
+
+
+@app.get("/api/comeback/threshold")
+def comeback_threshold():
+    """Comeback 阈值表(各币种的 p15 起触发线)。
+
+    comeback_threshold 由 Rust 的 Store::open 在 bot 启动时创建。
+    若 dashboard 先于 bot 启动(fresh DB),表不存在 -> 返回空列表(fail-safe)。
+    """
+    try:
+        with db.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT underlying, percentile_15, sample_size, updated_ts "
+                "FROM comeback_threshold ORDER BY underlying"
+            ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return {"thresholds": []}
+        raise
+    return {"thresholds": [dict(r) for r in rows]}
+
+
+@app.get("/api/comeback/dist")
+def comeback_dist(limit: int = 100):
+    """Comeback 分布表(窗口结算记录,最新在前)。
+
+    comeback_dist 由 Rust 的 Store::open 创建;表缺失时返回空列表。
+    """
+    try:
+        with db.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT window_end_ts, underlying, winner_side, winner_lowest_ask, yes_final "
+                "FROM comeback_dist ORDER BY window_end_ts DESC LIMIT ?",
+                [limit],
+            ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return {"dist": []}
+        raise
+    return {"dist": [dict(r) for r in rows]}
+
+
+@app.get("/api/comeback/fills")
+def comeback_fills():
+    """Comeback 触发成交(sim_fills 中 side LIKE 'CB_T%' 的行,最新在前,最多 100)。
+
+    复用既有 sim_fills 表(随主 schema 创建),不需要 try/except —— 表始终存在。
+    """
+    with db.connect() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT ts, underlying, side, size, price, window_end_ts "
+            "FROM sim_fills WHERE side LIKE 'CB_T%' ORDER BY ts DESC LIMIT 100"
+        ).fetchall()
+    return {"fills": [dict(r) for r in rows]}
 
 
 @app.get("/")
