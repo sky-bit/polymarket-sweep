@@ -31,7 +31,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store::{Fill, Store};
-use twap::{gate_allow, reversal_confirmed, TwapClient};
 use ws::market::{MarketEvent, MarketFeed};
 use ws::rtds::{rtds_loop, PriceState};
 
@@ -159,10 +158,24 @@ fn settle_cash(cash: f64, size: f64, price: f64, won: bool) -> f64 {
     }
 }
 
-/// 双策略持仓:同一 asset 可能有策略 A 和策略 B 各一笔(Vec),每笔带策略标签。
-/// (size, price, opened_ts, strategy_tag) —— tag="A"(纯 comeback)/ "B"(comeback+TWAP)。
-/// sweep 路径(cb_enabled=false)也用此结构,tag 固定 "A"(单策略时 A 即代表该路径)。
-type Positions = Vec<(f64, f64, i64, &'static str)>;
+/// 从 sim_fills.side 列(如 "CMA_T2" / "CMCBS_T1" / "A" / "SWEEP")提取 matrix marker 前缀。
+/// 用于重启恢复:把 side 前缀映射回 TriggerState 的 marker 位(CMA/CMAS/CMCB/CMCE/CMCBS/CMCES)。
+/// 非 CM 前缀(sweep 路径 "A"/恢复兜底)→ "CMA" 占位(仅影响 matrix 幂等位,默认即不重复)。
+/// T7 会扩展 store.rs 返回精确 marker;此函数是 main.rs 侧的适配层。
+fn marker_prefix(side: &str) -> &str {
+    // 优先匹配长前缀(CMCBS/CMCES),避免被 CMCB/CMCE 截断。
+    for m in ["CMCBS", "CMCES", "CMAS", "CMCB", "CMCE", "CMA"] {
+        if side.starts_with(m) {
+            return m;
+        }
+    }
+    "CMA" // sweep/恢复兜底:默认归 CMA 位(不影响其他路)
+}
+
+/// 多路持仓:同一 asset 可能被 6 路 marker 各买一笔(Vec),每笔带 marker 标签。
+/// (size, price, opened_ts, marker) —— marker="CMA"/"CMAS"/"CMCB"/"CMCE"/"CMCBS"/"CMCES",
+/// 或 "A"(sweep 路径/恢复兜底)。tag 是运行时 String(matrix marker 非 'static)。
+type Positions = Vec<(f64, f64, i64, String)>;
 
 /// 从 CLOB `/markets/{condition_id}`(或 gamma)响应中解析获胜 token id(纯函数)。
 /// `tokens_json` 是响应体 JSON;`outcomes` 是市场结果名数组(["Up","Down"]),用作
@@ -321,7 +334,7 @@ struct OrphanPosition {
     end_ts: i64,
     underlying: String,
     minutes: i64,
-    strategy: &'static str,
+    strategy: String,
 }
 
 /// 滚动时 stale 旧窗口资产的分类结果。
@@ -400,7 +413,7 @@ fn classify_stale(
                             end_ts: w.end_ts,
                             underlying: w.underlying.clone(),
                             minutes: w.minutes,
-                            strategy: tag,
+                            strategy: tag.clone(),
                         });
                     }
                 }
@@ -481,19 +494,25 @@ fn settle_orphan_commit(
     realized: f64,
 ) -> Result<()> {
     let equity = pb.cash() + cash_credit;
-    let risk = if op.strategy == "B" { risk_b } else { risk_a };
+    // risk 全归 risk_a(daily_stop=0,risk 仅 cosmetic;6 路矩阵共享单 PaperBroker,
+    // 不再按策略路由 risk)。risk_b 形参保留以维持签名稳定(调用方仍传),本函数不再使用。
+    let risk = risk_a;
+    let _ = risk_b;
     // record_result 的纯计算镜像:目标快照(day 跨日重置 / daily_pnl 累加 / 亏损冷却)。
     let day = now / 86400;
     let day_reset = day != risk.day;
     let rday = if day_reset { day } else { risk.day };
     let rpnl = if day_reset { realized } else { risk.daily_pnl + realized };
     let rcool = if realized < 0.0 { now + cfg.cooldown_after_loss as i64 * 300 } else { risk.cooldown_until };
-    // sim_positions side 列:策略标记(CMA_*/CMB_*);OUTCOME 字段仍为方向(up/down)。
-    // 孤儿来源(sweep 路径 strategy="A"):marker 用 "SWEEP"(sweep 单策略,无 CM 前缀)。
-    let marker = if op.strategy == "A" { "SWEEP" } else if op.strategy == "B" { "CMB" } else { "CMA" };
+    // sim_positions side 列:策略 marker(CMA/CMAS/CMCB/CMCE/CMCBS/CMCES);OUTCOME 字段仍为方向(up/down)。
+    // 孤儿来源:sweep 路径(strategy="A")→ "SWEEP";6 路 marker 直接用 op.strategy;
+    // 恢复兜底(strategy 未知)→ "CMA"。
+    let marker: &str = if op.strategy == "A" { "SWEEP" }
+                       else if matrix::ALL_MARKERS.contains(&op.strategy.as_str()) { op.strategy.as_str() }
+                       else { "CMA" };
     store.transaction(|conn| {
-        Store::record_pnl_conn(conn, now, realized, equity, op.strategy)?;
-        // risk 快照仅存 risk_a(双策略下 risk_b 不持久化;daily_stop=0,非阻塞)。
+        Store::record_pnl_conn(conn, now, realized, equity, marker)?;
+        // risk 快照仅存 risk_a(daily_stop=0,非阻塞)。
         Store::save_risk_conn(conn, rday, rpnl, rcool)?;
         Store::record_signal_conn(conn, now, &op.condition_id, &op.asset, marker,
                                   op.price, 0.0, 0.0, status, reason, &op.underlying, op.minutes)?;
@@ -732,12 +751,19 @@ async fn recover_session(
 
     let mut to_subscribe: Vec<String> = Vec::new();
     for op in open_positions {
+        // 恢复的 OPEN 持仓:op.side(simb_positions.side)在 comeback 路径写入的是 marker_tier
+        // (如 "CMA_T2"),提取 marker 前缀作为 bought tag;非 CM 前缀(sweep 路径 "up"/"down")→ "A"。
+        // cb_trig 的幂等位恢复在 main() 的 recent_comeback_fills_today 块统一处理(此处不涉及)。
+        let tag = if op.side.starts_with("CM") {
+            marker_prefix(&op.side).to_string()
+        } else {
+            "A".to_string()
+        };
         if position_still_settleable(now, op.window_end_ts, SETTLE_LAG_S) {
-            // 恢复的 OPEN 持仓无策略标签(重启前可能是 A 或 B);默认归 "A"。
-            // daily_stop=0 非阻塞,settle 时 risk_a 记账(cosmetic)。
+            // daily_stop=0 非阻塞,settle 时 risk_a 记账(cosmetic);tag 用于 settle 路由归因。
             bought.entry(op.asset.clone())
                 .or_insert_with(Vec::new)
-                .push((op.size, op.avg_price, op.opened_ts, "A"));
+                .push((op.size, op.avg_price, op.opened_ts, tag.clone()));
             bought_conditions.insert(op.condition_id.clone());
             asset_to_ctx.insert(
                 op.asset.clone(),
@@ -745,8 +771,8 @@ async fn recover_session(
             );
             to_subscribe.push(op.asset.clone());
             tracing::info!(
-                "recover: resumed OPEN position {} size={} price={:.3} opened_ts={} (settleable until {})",
-                op.asset, op.size, op.avg_price, op.opened_ts, op.window_end_ts + SETTLE_LAG_S,
+                "recover: resumed OPEN position {} [{}] size={} price={:.3} opened_ts={} (settleable until {})",
+                op.asset, tag, op.size, op.avg_price, op.opened_ts, op.window_end_ts + SETTLE_LAG_S,
             );
         } else {
             tracing::warn!(
@@ -763,7 +789,7 @@ async fn recover_session(
                 end_ts: op.window_end_ts,
                 underlying: "recovered".into(),
                 minutes: 5,
-                strategy: "A",
+                strategy: tag,
             })
             .await;
         }
@@ -831,13 +857,6 @@ async fn main() -> Result<()> {
     } else {
         tracing::info!("paper broker seeded cash={starting_cash:.2}");
     }
-    let twap_client = TwapClient::new(cfg.twap.url.clone());
-    if cfg.twap.enabled {
-        tracing::info!(
-            "TWAP flip gate ENABLED (url={} eps={} ref_cross={}); twap service must be running",
-            cfg.twap.url, cfg.twap.trend_eps, cfg.twap.use_ref_cross,
-        );
-    }
     // 双策略:同一 asset 可能有 A 和 B 两笔持仓(Vec);每笔 (size, price, opened_ts, tag)。
     let mut bought: HashMap<String, Positions> = HashMap::new(); // asset -> Vec<(size, price, opened_ts, strategy)>
     // 单侧守卫:已有一笔活跃买入的 condition_id(up/down 两 asset 共享同一 condition_id)。
@@ -890,29 +909,31 @@ async fn main() -> Result<()> {
         })
     } else { None };
     let mut recorder = recorder::Recorder::new();
-    // 双策略幂等触发记录:每个策略各自一个 HashSet<(window_end_ts, underlying, side)>。
-    // 策略 A(CMA_*)→ cb_trig_a;策略 B(CMB_*)→ cb_trig_b。重启从 sim_fills 按前缀恢复。
-    let mut cb_trig_a: HashSet<(i64, String)> = HashSet::new();
-    let mut cb_trig_b: HashSet<(i64, String)> = HashSet::new();
-    // 启动时从 sim_fills 恢复本期已触发的组合(按 side 前缀 CMA_/CMB_ 路由)。
+    // 6 路幂等触发状态:key = (window_end, underlying),value = TriggerState(6 位 marker)。
+    // 一产品一周期内,每路 marker 各最多一单(mark_triggered 在成交后置位)。
+    // 重启从 sim_fills 恢复:side 列前缀(如 CMA_T2 / CMCBS_T1)→ 对应 marker 位。
+    let mut cb_trig: HashMap<(i64, String), matrix::TriggerState> = HashMap::new();
+    // 每 asset 的中间价时序 ring buffer(订单流反转门用),cap = orderflow.mid_window。
+    let mut mid_bufs: HashMap<String, orderflow::MidRingBuffer> = HashMap::new();
+    // 启动时从 sim_fills 恢复本期已触发的 marker(side 列前缀含 marker)。
     // DB 可能冷启动(空库 / sim_fills 表不存在)→ recent_comeback_fills_today 返回空 vec 安全跳过。
     match store.recent_comeback_fills_today() {
         Ok(rows) => {
             for fill in rows {
-                // fill.2 = side marker(CMA_T* / CMB_T*);按前缀路由到对应策略的幂等集。
-                // 幂等 key = (window_end, underlying) —— 一产品一周期一单(不分方向)。
-                if fill.2.starts_with("CMB") {
-                    cb_trig_b.insert((fill.0, fill.1));
-                } else {
-                    cb_trig_a.insert((fill.0, fill.1));
-                }
+                // fill.2 = side marker(CMA_T* / CMCBS_T* 等);映射到 TriggerState 对应位。
+                // 幂等 key = (window_end, underlying) —— 一产品一周期一单(6 路共享 key,各自位独立)。
+                let trig = cb_trig.entry((fill.0, fill.1)).or_default();
+                matrix::mark_triggered(trig, marker_prefix(&fill.2));
             }
-            tracing::info!("comeback: restored {} A + {} B triggered combo(s) from DB",
-                           cb_trig_a.len(), cb_trig_b.len());
+            let restored = cb_trig.values().map(|t| {
+                [t.a, t.as_, t.cb, t.ce, t.cbs, t.ces].iter().filter(|&&b| b).count()
+            }).sum::<usize>();
+            tracing::info!("comeback: restored {} triggered lane(s) across {} combo(s) from DB",
+                           restored, cb_trig.len());
         }
         Err(e) => {
             // 恢复失败不应阻断启动:空集走冷启动(最坏情况:本期重复下单一次,
-            // 由 risk.check / place_buy 的现金门兜底)。记 WARN 供人工排查。
+            // 由 cash 门兜底)。记 WARN 供人工排查。
             tracing::warn!("comeback: restore triggered set failed ({e}); starting cold");
         }
     }
@@ -1053,17 +1074,24 @@ async fn main() -> Result<()> {
                     continue;
                 };
 
-                // --- comeback 双策略路径(cb_enabled=true 时走此分支,跳过扫尾信号链路)---
+                // --- comeback 6 路矩阵路径(cb_enabled=true 时走此分支,跳过扫尾信号链路)---
                 // recorder 跟踪每期每方向盘中最低 best_ask(数据积累,无论是否交易都跑);
-                // 双策略并行比较:
-                //   策略 A(纯 comeback):decide_buy=Buy → 立即下单(无 TWAP 门)。marker CMA_T{tier}。
-                //   策略 B(comeback+TWAP):decide_buy=Buy → 且 reversal_confirmed → 下单。marker CMB_T{tier}。
-                // 两策略共享同一 book 事件 / 阈值 / decide_buy 结果;各自独立 risk + 幂等集。
-                // PaperBroker 共享一个现金池(每笔买入扣减,结算时按各自 pnl 入账;sim_pnl 分 strategy 列对比)。
+                // 6 路并行:CMA/CMAS(无门 baseline) + CMCB/CMCE/CMCBS/CMCES(订单流反转门,品种专属)。
+                // 共享单 PaperBroker($10000 现金池),6 路按 marker 区分 + sim_pnl.strategy 列归因。
+                // 止血:只买 up(down 只 update_lowest 跟阈值,不交易)。
                 if let Some(ref cb) = cb_cfg {
-                    // (1) 数据积累:recorder 跟踪最低 best_ask(best_ask=None 已在上方拦截)。
+                    // (1) 数据积累:recorder 跟踪每方向盘中最低 best_ask(up/down 都要,winner 视角)。
                     recorder.update_lowest(&w.underlying, w.end_ts, &side, Some(ask));
-                    // (2) 阈值读取 + 三档判定(两策略共享 decide_buy 结果)。
+                    // (2) 维护中间价 ring buffer(订单流反转门的动量输入)。
+                    let mid = (book.best_bid + ask) / 2.0;
+                    mid_bufs.entry(asset_id.clone())
+                        .or_insert_with(|| orderflow::MidRingBuffer::new(cfg.orderflow.mid_window))
+                        .push(mid);
+                    // (3) 止血:只买 up。down 方向仅 update_lowest(阈值需 winner 视角)不交易。
+                    if side != "up" {
+                        continue;
+                    }
+                    // (4) 阈值读取(动态 p15)。
                     let threshold = match store.load_comeback_threshold(&w.underlying) {
                         Ok(opt) => opt.map(|(p, _)| p),
                         Err(e) => {
@@ -1071,189 +1099,118 @@ async fn main() -> Result<()> {
                             continue;
                         }
                     };
-                    // decide_buy 只判价格(跌破阈值与否),不带策略幂等状态。
-                    // 各策略的"一产品一周期一单"由下方 cb_trig_a/b 独立检查(key 无 side)。
-                    let d = comeback::decide_buy(ask, threshold, false, cb);
-                    // decide_buy Skip(未跌破阈值)→ 两策略共享记 CM_SKIP。
-                    if let comeback::ComebackDecision::Skip { reason } = &d {
-                        let _ = Store::record_signal_conn(
-                            &store.conn, now, &cond, &asset_id, "CM_SKIP",
-                            ask, 0.0, 0.0, "CM_SKIP", reason, &w.underlying, w.minutes,
-                        );
-                    }
-                    if let comeback::ComebackDecision::Buy { stake_usdc, tier } = d {
-                        // stake_usdc 是 USDC 名义额($5/$3/$1)。下单经 place_buy_stake:
-                        // Paper 内部按 price 算份数,Sidecar 直接传 USDC(避免份数被当 USDC
-                        // 致 N 倍超买;见 C1)。shares 仅用于日志展示。
-                        let shares = comeback::shares_for_usdc(stake_usdc, ask).unwrap_or(0.0);
-                        // 幂等 key = (window_end, underlying) —— 一产品一周期一单(不分方向)。
-                        let combo = (w.end_ts, w.underlying.clone());
-                        let already_a = cb_trig_a.contains(&combo);
-                        let already_b = cb_trig_b.contains(&combo);
-
-                        // --- 策略 A:纯 comeback,无 TWAP 门,decide_buy=Buy 即下单 ---
-                        if !already_a {
-                            if !trading_enabled {
+                    // (5) 幂等状态 + 订单流配置 + 6 路决策(纯函数 decide_matrix)。
+                    let combo = (w.end_ts, w.underlying.clone());
+                    let trig = cb_trig.entry(combo.clone()).or_default();
+                    let of_cfg = orderflow::OrderFlowCfg {
+                        theta_depth: cfg.orderflow.theta_depth,
+                        n_levels: cfg.orderflow.n_levels,
+                        mid_window: cfg.orderflow.mid_window,
+                        mid_eps: cfg.orderflow.mid_eps,
+                    };
+                    let mids = mid_bufs.get(&asset_id).expect("mid_bufs just inserted");
+                    let outcomes = matrix::decide_matrix(
+                        ask, book.cum_bid_depth, book.cum_ask_depth, mids, threshold,
+                        &w.underlying, trig, cb, &of_cfg, cfg.orderflow.enabled,
+                    );
+                    // (6) 遍历 6 路结果:Skip 记信号;Trade 下单 + 成交后 mark_triggered。
+                    for o in &outcomes {
+                        let marker = matrix::outcome_marker(o);
+                        match o {
+                            matrix::MatrixOutcome::Skip { reason, .. } => {
+                                let decision = format!("{}_SKIP", &marker[..3.min(marker.len())]);
                                 let _ = Store::record_signal_conn(
-                                    &store.conn, now, &cond, &asset_id, &format!("CMA_T{}", tier),
-                                    ask, 0.0, 0.0, "CMA_SKIP", "trading_disabled", &w.underlying, w.minutes,
+                                    &store.conn, now, &cond, &asset_id, &format!("{}_T?", marker),
+                                    ask, book.cum_bid_depth, book.cum_ask_depth,
+                                    &decision, reason, &w.underlying, w.minutes,
                                 );
-                                tracing::debug!("comeback A BUY skipped (trading_enabled=false) {side} {shares:.2}sh@{ask:.3}");
-                            } else {
-                                // comeback 不走 rules.rs 的 max_size_per_window 门(那是扫尾的 $1/单
-                                // size cap,与 comeback 三档 USDC 额无关;tier1=$5 换算成份数后远超
-                                // 1.0 会被误拒)。daily_stop=0 时 risk 唯一作用是 daily_stop,本就不停摆。
-                                // 故 comeback 直接放行,跳过 risk.check。
-                                let f = match pb.place_buy_stake(&asset_id, &cond, stake_usdc, ask, book.best_ask_size).await {
-                                    Ok(f) => f,
-                                    Err(e) => {
-                                        tracing::warn!("comeback A place_buy failed: {e}");
-                                        let _ = Store::record_signal_conn(
-                                            &store.conn, now, &cond, &asset_id, &format!("CMA_T{}", tier),
-                                            ask, 0.0, 0.0, "CMA_SKIP", "place_buy失败", &w.underlying, w.minutes,
-                                        );
-                                        continue;
-                                    }
-                                };
-                                // 最小下注额 $1:盘口深度不足导致实际成交 cost < $1 → 视为未成交,
-                                // 回滚现金(撤单),不计入幂等(下个 book 事件可重试)。
-                                if f.size * f.price < 1.0 {
-                                    pb.set_cash(pb.cash() + f.size * f.price);
-                                    tracing::debug!(
-                                        "comeback A 撤单 {u} {sh:.2}sh@{p:.3}=${c:.3} < $1 最小下注额",
-                                        u = w.underlying, sh = f.size, p = f.price, c = f.size * f.price,
-                                    );
+                            }
+                            matrix::MatrixOutcome::Trade(act) => {
+                                // fail-closed(P0-03): 会话恢复不一致时不开新仓。
+                                if !trading_enabled {
                                     let _ = Store::record_signal_conn(
-                                        &store.conn, now, &cond, &asset_id, &format!("CMA_T{}", tier),
-                                        f.price, 0.0, 0.0, "CMA_SKIP", &format!("成交<${:.2}(深度不足)", f.size*f.price),
+                                        &store.conn, now, &cond, &asset_id, &format!("{}_T{}", act.marker, act.tier),
+                                        ask, book.cum_bid_depth, book.cum_ask_depth,
+                                        &format!("{}_SKIP", act.marker), "trading_disabled",
                                         &w.underlying, w.minutes,
                                     );
                                     continue;
                                 }
-                                let marker = format!("CMA_T{}", tier);
+                                // 下单:Usdc → place_buy_stake(USDC 语义);Shares → place_buy(份数)。
+                                let f = match act.kind {
+                                    matrix::BuyKind::Usdc(stake) => {
+                                        pb.place_buy_stake(&asset_id, &cond, stake, ask, book.best_ask_size).await
+                                    }
+                                    matrix::BuyKind::Shares(n) => {
+                                        pb.place_buy(&asset_id, &cond, n as f64, ask, book.best_ask_size).await
+                                    }
+                                };
+                                let f = match f {
+                                    Ok(f) => f,
+                                    Err(e) => {
+                                        tracing::warn!("comeback {} place_buy failed: {e}", act.marker);
+                                        let _ = Store::record_signal_conn(
+                                            &store.conn, now, &cond, &asset_id, &format!("{}_T{}", act.marker, act.tier),
+                                            ask, book.cum_bid_depth, book.cum_ask_depth,
+                                            &format!("{}_SKIP", act.marker), "place_buy失败",
+                                            &w.underlying, w.minutes,
+                                        );
+                                        continue;
+                                    }
+                                };
+                                // 下注下限撤单(对称旧逻辑):USDC 档 cost<$1 / 股数档 <5 股 → 回滚现金,
+                                // 不计幂等(下个 book 事件重试)。paper 强制 ≥5 股与实盘一致(spec §7)。
+                                let too_small = match act.kind {
+                                    matrix::BuyKind::Usdc(_) => f.size * f.price < 1.0,
+                                    matrix::BuyKind::Shares(_) => f.size < 5.0,
+                                };
+                                if too_small {
+                                    pb.set_cash(pb.cash() + f.size * f.price);
+                                    let why = match act.kind {
+                                        matrix::BuyKind::Usdc(_) => format!("成交<${:.2}(深度不足)", f.size * f.price),
+                                        matrix::BuyKind::Shares(_) => format!("成交{:.0}股<5(深度不足)", f.size),
+                                    };
+                                    tracing::debug!(
+                                        "comeback {} 撤单 {u} {sh:.2}sh@{p:.3} ${c:.3} ({why})",
+                                        act.marker, u = w.underlying, sh = f.size, p = f.price, c = f.size * f.price,
+                                    );
+                                    let _ = Store::record_signal_conn(
+                                        &store.conn, now, &cond, &asset_id, &format!("{}_T{}", act.marker, act.tier),
+                                        f.price, book.cum_bid_depth, book.cum_ask_depth,
+                                        &format!("{}_SKIP", act.marker), &why,
+                                        &w.underlying, w.minutes,
+                                    );
+                                    continue;
+                                }
+                                let marker_tier = format!("{}_T{}", act.marker, act.tier);
                                 let fill = Fill {
                                     ts: f.ts, condition_id: cond.clone(), asset: asset_id.clone(),
-                                    side: marker.clone(), size: f.size, price: f.price,
+                                    side: marker_tier.clone(), size: f.size, price: f.price,
                                     outcome: side.clone(), window_end_ts: w.end_ts,
                                     underlying: w.underlying.clone(), minutes: w.minutes,
                                 };
-                                // F4 修复:bought.push + cb_trig.insert 移入事务成功分支,
+                                // F4 修复:bought.push + mark_triggered 移入事务成功分支,
                                 // 事务回滚时不写内存(避免 phantom insert 致审计断裂)。
                                 match store.transaction(|conn| {
                                     Store::insert_fill_conn(conn, &fill)?;
-                                    Store::upsert_position_conn(conn, &cond, &asset_id, &marker,
+                                    Store::upsert_position_conn(conn, &cond, &asset_id, &marker_tier,
                                                                 f.size, f.price, "OPEN", f.ts, 0)?;
                                     Ok(())
                                 }) {
                                     Ok(()) => {
-                                        cb_trig_a.insert(combo.clone());
+                                        // 成交后置位该 marker 的幂等位(本期此路不再下单)。
+                                        let trig = cb_trig.get_mut(&combo).expect("combo just inserted");
+                                        matrix::mark_triggered(trig, act.marker);
                                         bought.entry(asset_id.clone())
                                             .or_insert_with(Vec::new)
-                                            .push((f.size, f.price, f.ts, "A"));
+                                            .push((f.size, f.price, f.ts, act.marker.to_string()));
                                         tracing::info!(
-                                            "comeback A BUY {side} {:.2}sh@{:.3}=${:.0} tier{tier} {} end={} thresh={:?} cash={:.2}",
-                                            f.size, f.price, f.size*f.price, w.underlying, w.end_ts, threshold, pb.cash(),
+                                            "comeback {m} BUY {side} {:.2}sh@{:.3}=${:.0} tier{} {} end={} thresh={:?} cash={:.2}",
+                                            f.size, f.price, f.size * f.price, act.tier, w.underlying, w.end_ts, threshold, pb.cash(),
+                                            m = act.marker,
                                         );
                                     }
-                                    Err(e) => tracing::warn!("comeback A buy writes failed (rolled back): {e}"),
-                                }
-                            }
-                        }
-
-                        // --- 策略 B:comeback + TWAP 反转确认门(fail-closed)---
-                        if !already_b {
-                            // cfg.twap.enabled=false 时跳过此策略(无 TWAP 无 B);enabled=true
-                            // 但服务不可达/无数据 → fail-closed 跳过买入。
-                            if !cfg.twap.enabled {
-                                let _ = Store::record_signal_conn(
-                                    &store.conn, now, &cond, &asset_id, &format!("CMB_T{}", tier),
-                                    ask, 0.0, 0.0, "CMB_SKIP_TWAP", "TWAP未启用", &w.underlying, w.minutes,
-                                );
-                            } else {
-                                match twap_client.get(&w.underlying).await {
-                                    Ok((tw30, tw60, _ts)) => {
-                                        if !reversal_confirmed(&side, tw30, tw60, cfg.twap.trend_eps) {
-                                            let _ = Store::record_signal_conn(
-                                                &store.conn, now, &cond, &asset_id, &format!("CMB_T{}", tier),
-                                                ask, tw30, tw60, "CMB_SKIP_TWAP", "反转未确认",
-                                                &w.underlying, w.minutes,
-                                            );
-                                            tracing::debug!(
-                                                "comeback B TWAP not confirmed {side} {u} twap30={tw30:.2} twap60={tw60:.2} eps={eps} ask={ask:.3}",
-                                                u = w.underlying, eps = cfg.twap.trend_eps,
-                                            );
-                                        } else if !trading_enabled {
-                                            let _ = Store::record_signal_conn(
-                                                &store.conn, now, &cond, &asset_id, &format!("CMB_T{}", tier),
-                                                ask, tw30, tw60, "CMB_SKIP", "trading_disabled",
-                                                &w.underlying, w.minutes,
-                                            );
-                                        } else {
-                                            // 同策略 A:comeback 跳过 max_size_per_window 门
-                                            // (扫尾 $1 size cap 与 comeback 三档 USDC 额无关)。
-                                            // place_buy_stake:Sidecar 传 USDC,Paper 内部换算份数(C1)。
-                                            let f = match pb.place_buy_stake(&asset_id, &cond, stake_usdc, ask, book.best_ask_size).await {
-                                                Ok(f) => f,
-                                                Err(e) => {
-                                                    tracing::warn!("comeback B place_buy failed: {e}");
-                                                    let _ = Store::record_signal_conn(
-                                                        &store.conn, now, &cond, &asset_id, &format!("CMB_T{}", tier),
-                                                        ask, tw30, tw60, "CMB_SKIP", "place_buy失败",
-                                                        &w.underlying, w.minutes,
-                                                    );
-                                                    continue;
-                                                }
-                                            };
-                                            // 最小下注额 $1(同策略 A):深度不足 → 撤单回滚现金,不计幂等。
-                                            if f.size * f.price < 1.0 {
-                                                pb.set_cash(pb.cash() + f.size * f.price);
-                                                tracing::debug!(
-                                                    "comeback B 撤单 {u} {sh:.2}sh@{p:.3}=${c:.3} < $1 最小下注额",
-                                                    u = w.underlying, sh = f.size, p = f.price, c = f.size * f.price,
-                                                );
-                                                let _ = Store::record_signal_conn(
-                                                    &store.conn, now, &cond, &asset_id, &format!("CMB_T{}", tier),
-                                                    f.price, tw30, tw60, "CMB_SKIP", &format!("成交<${:.2}(深度不足)", f.size*f.price),
-                                                    &w.underlying, w.minutes,
-                                                );
-                                                continue;
-                                            }
-                                            let marker = format!("CMB_T{}", tier);
-                                            let fill = Fill {
-                                                ts: f.ts, condition_id: cond.clone(), asset: asset_id.clone(),
-                                                side: marker.clone(), size: f.size, price: f.price,
-                                                outcome: side.clone(), window_end_ts: w.end_ts,
-                                                underlying: w.underlying.clone(), minutes: w.minutes,
-                                            };
-                                            // F4 修复:bought.push + cb_trig.insert 移入事务成功分支。
-                                            match store.transaction(|conn| {
-                                                Store::insert_fill_conn(conn, &fill)?;
-                                                Store::upsert_position_conn(conn, &cond, &asset_id, &marker,
-                                                                            f.size, f.price, "OPEN", f.ts, 0)?;
-                                                Ok(())
-                                            }) {
-                                                Ok(()) => {
-                                                    cb_trig_b.insert(combo.clone());
-                                                    bought.entry(asset_id.clone())
-                                                        .or_insert_with(Vec::new)
-                                                        .push((f.size, f.price, f.ts, "B"));
-                                                    tracing::info!(
-                                                        "comeback B BUY {side} {:.2}sh@{:.3}=${:.0} tier{tier} {} end={} thresh={:?} cash={:.2} twap30={tw30:.2} twap60={tw60:.2}",
-                                                        f.size, f.price, f.size*f.price, w.underlying, w.end_ts, threshold, pb.cash(),
-                                                    );
-                                                }
-                                                Err(e) => tracing::warn!("comeback B buy writes failed (rolled back): {e}"),
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = Store::record_signal_conn(
-                                            &store.conn, now, &cond, &asset_id, &format!("CMB_T{}", tier),
-                                            ask, 0.0, 0.0, "CMB_SKIP_TWAP_UNAVAIL", "TWAP服务不可达",
-                                            &w.underlying, w.minutes,
-                                        );
-                                        tracing::warn!("comeback B TWAP unavailable for {}: {e}; skipping buy (fail-closed)", w.underlying);
-                                    }
+                                    Err(e) => tracing::warn!("comeback {} buy writes failed (rolled back): {e}", act.marker),
                                 }
                             }
                         }
@@ -1378,27 +1335,8 @@ async fn main() -> Result<()> {
                         }
                         match risk_a.check(&cfg.strategy, now, cfg.strategy.max_size_per_window) {
                             GateResult::Allow => {
-                                // TWAP 翻转预警门(fail-closed):book 到价,但 30s/60s TWAP 趋势
-                                // 已朝 favorite 反方向漂移(翻转前置信号)→ 跳过。服务不可达同样跳过。
-                                if cfg.twap.enabled {
-                                    match twap_client.get(&w.underlying).await {
-                                        Ok((tw30, tw60, _ts)) => {
-                                            if !gate_allow(&side, tw30, tw60, ref_price,
-                                                           cfg.twap.trend_eps, cfg.twap.use_ref_cross) {
-                                                set_miss_reason(&mut asset_to_ctx, &asset_id, MR_TWAP_FLIP);
-                                                tracing::info!(
-                                                    "twap gate blocked {cond} side={side} twap30={tw30:.2} twap60={tw60:.2} ref={ref_price:.2}",
-                                                );
-                                                continue;
-                                            }
-                                        }
-                                        Err(e) => {
-                                            set_miss_reason(&mut asset_to_ctx, &asset_id, MR_TWAP_UNAVAILABLE);
-                                            tracing::warn!("twap unavailable for {}: {e}", w.underlying);
-                                            continue;
-                                        }
-                                    }
-                                }
+                                // TWAP 翻转预警门已退役:6 路矩阵用订单流反转门替代(spec §4 删 B)。
+                                // 扫尾路径(cb_enabled=false 时不可达)保留此处的下单逻辑,但移除 twap 依赖。
                                 // 实际成交受盘口最优卖价档深度封顶(book.best_ask_size);
                                 // 空盘口(ask_size <= 0)→ place_buy 返回 Err,不成交。
                                 let f = match pb.place_buy(&asset_id, &cond, cfg.strategy.max_size_per_window, ask, book.best_ask_size).await {
@@ -1424,10 +1362,10 @@ async fn main() -> Result<()> {
                                 }) {
                                     tracing::warn!("buy writes failed (rolled back): {e}");
                                 }
-                                // sweep 路径:tag "A"(单策略时 A 即代表该路径)。
+                                // sweep 路径:tag "A"(单策略时 A 即代表该路径,非 CM marker)。
                                 bought.entry(asset_id.clone())
                                     .or_insert_with(Vec::new)
-                                    .push((f.size, f.price, f.ts, "A"));
+                                    .push((f.size, f.price, f.ts, "A".to_string()));
                                 bought_conditions.insert(cond.clone());
                                 w.bought = true;
                                 w.buy_side = Some(side.clone());
@@ -1494,7 +1432,7 @@ async fn main() -> Result<()> {
                 // (事件里无该字段 → 空串),bought.remove 永不命中 → 现已改用 `assets_ids` 数组。
                 for asset_id in &assets_ids {
                     let Some(positions) = bought.remove(asset_id) else { continue };
-                    // 同一 asset 可能有多笔持仓(A/B 各一),逐笔结算。
+                    // 同一 asset 可能有多笔持仓(6 路各一),逐笔结算。
                     for (size, price, opened_ts, tag) in positions {
                         // 我们持有该 asset 的 shares:赢 = 每 share 返 $1;输 = 全损。
                         let won = winning_asset_id == *asset_id;
@@ -1503,31 +1441,32 @@ async fn main() -> Result<()> {
                         } else {
                             -size * price
                         };
-                        // 双策略:按 tag 路由到对应 risk(risk_b 仅 strategy="B")。
-                        let risk = if tag == "B" { &mut risk_b } else { &mut risk_a };
-                        risk.record_result(now, pnl, &cfg.strategy);
+                        // risk 全归 risk_a(daily_stop=0,risk 仅 cosmetic;6 路共享单 PaperBroker)。
+                        // tag 现在是 marker 字符串(CMA/CMAS/CMCB/CMCE/CMCBS/CMCES)或恢复兜底 "A"。
+                        risk_a.record_result(now, pnl, &cfg.strategy);
+                        let _ = risk_b;
                         // 入账现金:买入已扣 size*price,结算只补赎回价值(胜 +size / 败 +0),
                         // 而非累加 pnl(否则成本被双重扣除,equity 端到端偏低)。
                         // settle_cash 以买入前余额为输入,先加回本次成本。
                         pb.set_cash(settle_cash(pb.cash() + size * price, size, price, won));
                         let equity = pb.cash();
                         // 原子写:pnl + SETTLE 信号 + position 一次提交(失败整体回滚)。
-                        // sim_pnl 写 strategy=tag;sim_positions 的 side 写策略标记(CMA_T*/CMB_T*/SWEEP)。
+                        // sim_pnl 写 strategy=marker(CMA/CMAS/...);sim_positions 的 side 写 marker_T。
                         // redeem 触发在事务外执行(见下方),事务内只做 DB 写。
                         let cond_for_redeem = asset_to_ctx.get(asset_id).map(|(cond, _, _)| cond.clone());
+                        // strategy 列值:marker(CMA 等);若 tag 是恢复兜底 "A"/非 CM → 用 "A"。
+                        let strat = if matrix::ALL_MARKERS.contains(&tag.as_str()) { tag.as_str() } else { "A" };
                         let write_res = store.transaction(|conn| {
-                            Store::record_pnl_conn(conn, now, pnl, equity, tag)?;
-                            // risk 快照仅存 risk_a(daily_stop=0 非阻塞;tag="B" 也写 risk_a 的状态)。
+                            Store::record_pnl_conn(conn, now, pnl, equity, strat)?;
+                            // risk 快照仅存 risk_a(daily_stop=0 非阻塞)。
                             Store::save_risk_conn(conn, risk_a.day, risk_a.daily_pnl, risk_a.cooldown_until)?;
                             match asset_to_ctx.get(asset_id) {
                                 Some((cond, w, side)) => {
                                     let status = if pnl >= 0.0 { "WON" } else { "LOST" };
-                                    // settle signal 的 side 写策略 marker(CMA_T/CMB_T),
-                                    // 与 BUY fill 的 side 前缀一致 —— 看板按 asset+side-prefix join 结算。
-                                    // sim_positions 的 side 同样写 marker(便于重启恢复路由 A/B)。
-                                    let marker = if tag == "B" { "CMB_T" }
-                                                 else if tag == "A" { "CMA_T" }
-                                                 else { "SWEEP" };
+                                    // settle signal 的 side 写 marker(marker 本身,与 BUY fill 的
+                                    // side 前缀一致 —— 看板按 asset+side-prefix join 结算)。
+                                    // sim_positions 的 side 同样写 marker(便于重启恢复幂等位)。
+                                    let marker = strat;
                                     Store::record_signal_conn(conn, now, cond, asset_id, marker,
                                                               price, 0.0, 0.0, status,
                                                               &format!("pnl={pnl:.2}"), &w.underlying, w.minutes)?;
@@ -1658,8 +1597,8 @@ mod tests {
             ("plain".into(), ("c3".to_string(), ws(100, None, false), "down".to_string())),
         ]);
         let mut bought: HashMap<String, Positions> = HashMap::from([
-            ("retained".into(), vec![(250.0, 0.99, 470, "A")]),
-            ("orphan".into(), vec![(100.0, 0.90, 430, "A")]),
+            ("retained".into(), vec![(250.0, 0.99, 470, "A".to_string())]),
+            ("orphan".into(), vec![(100.0, 0.90, 430, "A".to_string())]),
         ]);
         let stale: Vec<String> = vec!["retained".into(), "orphan".into(), "plain".into()];
         let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
@@ -1702,7 +1641,7 @@ mod tests {
         // now=350, settle_lag=95:窗内(end_ts+95=395)→ 全部保留,即使未买入。
         let stale: Vec<String> = vec!["not_bought_fav".into(), "bought_fav".into(), "not_bought_stale".into()];
         let mut bought: HashMap<String, Positions> = HashMap::from([
-            ("bought_fav".into(), vec![(250.0, 0.99, 280, "A")]),
+            ("bought_fav".into(), vec![(250.0, 0.99, 280, "A".to_string())]),
         ]);
         let cls = classify_stale(&stale, &old, &mut bought, 350, 95);
         let mut retained = cls.retained.clone();
@@ -1714,7 +1653,7 @@ mod tests {
 
         // 同一批资产,now=396 已过窗(> 395)→ 未买入的退订,已买入的孤儿退款 size*price。
         let mut bought2: HashMap<String, Positions> = HashMap::from([
-            ("bought_fav".into(), vec![(250.0, 0.99, 280, "A")]),
+            ("bought_fav".into(), vec![(250.0, 0.99, 280, "A".to_string())]),
         ]);
         let cls2 = classify_stale(&stale, &old, &mut bought2, 396, 95);
         let mut to_unsub2 = cls2.to_unsub.clone();
@@ -1926,8 +1865,8 @@ mod tests {
             ("orphan".into(), ("c2".to_string(), ws(100, Some(0.5), true), "up".to_string())),
         ]);
         let mut bought: HashMap<String, Positions> = HashMap::from([
-            ("retained".into(), vec![(250.0, 0.99, 470, "A")]),
-            ("orphan".into(), vec![(100.0, 0.90, 430, "A")]),
+            ("retained".into(), vec![(250.0, 0.99, 470, "A".to_string())]),
+            ("orphan".into(), vec![(100.0, 0.90, 430, "A".to_string())]),
         ]);
         let stale: Vec<String> = vec!["retained".into(), "orphan".into()];
         let cls = classify_stale(&stale, &old, &mut bought, 500, 60);
@@ -1986,7 +1925,7 @@ mod tests {
     fn test_orphan() -> OrphanPosition {
         OrphanPosition { asset: "tokA".into(), condition_id: "condA".into(), side: "up".into(),
                          size: 100.0, price: 0.90, opened_ts: 400, end_ts: 700,
-                         underlying: "btc".into(), minutes: 5, strategy: "A" }
+                         underlying: "btc".into(), minutes: 5, strategy: "A".to_string() }
     }
 
     // P0-04 (Minor 2): 无 OPEN 持仓时也要恢复 risk 快照。recover_session 现无条件调用
