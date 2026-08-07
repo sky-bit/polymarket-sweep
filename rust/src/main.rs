@@ -163,8 +163,9 @@ fn settle_cash(cash: f64, size: f64, price: f64, won: bool) -> f64 {
 /// 非 CM 前缀(sweep 路径 "A"/恢复兜底)→ "CMA" 占位(仅影响 matrix 幂等位,默认即不重复)。
 /// T7 会扩展 store.rs 返回精确 marker;此函数是 main.rs 侧的适配层。
 fn marker_prefix(side: &str) -> &str {
-    // 优先匹配长前缀(CMCBS/CMCES),避免被 CMCB/CMCE 截断。
-    for m in ["CMCBS", "CMCES", "CMAS", "CMCB", "CMCE", "CMA"] {
+    // 优先匹配长前缀(CMCBS/CMCES),避免被 CMCB/CMCE 截断。CMD 必须显式列出
+    // (不以 CMA/CMC 开头,否则落到兜底 "CMA" 会污染 cb_trig 恢复 + CMD 仓位归因)。
+    for m in ["CMCBS", "CMCES", "CMAS", "CMCB", "CMCE", "CMA", "CMD"] {
         if side.starts_with(m) {
             return m;
         }
@@ -566,6 +567,16 @@ async fn settle_orphan(
             "orphan {} [{}] settle writes failed (rolled back); cash NOT credited, position left OPEN, restart will re-attempt: {e}",
             op.asset, op.strategy,
         );
+    } else if status == "WON" && pb.is_live() {
+        // H5:孤儿 WON 也要链上赎回 —— 本地现金已在 settle_orphan_commit 按 size 入账,
+        // 但 sidecar 钱包仍持有中奖条件代币;不赎回则资金卡链上,本地现金高估。
+        // winner = op.asset(解析出的获胜 token,见上方 winner==op.asset 判定)。
+        if let Err(e) = pb.trigger_redeem(&op.condition_id, &op.asset).await {
+            tracing::warn!(
+                "orphan {} [{}] WON redeem failed (sidecar will reconcile): {e}",
+                op.asset, op.strategy,
+            );
+        }
     }
 }
 
@@ -1113,9 +1124,13 @@ async fn main() -> Result<()> {
                             if active > 0 && ask > 0.0 && ask <= sd_cfg.max_ask
                                && !cmd_trig.contains(&combo_d) && trading_enabled
                             {
-                                // 买 down shares 股(固定股数,与股数档一致)。
+                                // 买 down shares 股(固定股数)。H6:走 place_buy_stake 统一 paper/sidecar
+                                // 语义 —— Paper 内部 shares=stake/price=(shares*ask)/ask=shares 股;
+                                // Sidecar 下 shares*ask USDC 市价单(ask=0.1→$0.5→5 股)。避免 place_buy
+                                // 在 sidecar 把份数当 USDC 致 5→500 股超买(C1 同类坑)。
                                 let shares = sd_cfg.shares as f64;
-                                match pb.place_buy(&asset_id, &cond, shares, ask, book.best_ask_size).await {
+                                let stake_usdc = shares * ask; // 固定股数换算成 USDC 名义额
+                                match pb.place_buy_stake(&asset_id, &cond, stake_usdc, ask, book.best_ask_size).await {
                                     Ok(f) => {
                                         // ≥5 股约束(实盘最小手数):深度不足 <5 → 撤单回滚。
                                         if f.size < 5.0 {
@@ -1153,7 +1168,11 @@ async fn main() -> Result<()> {
                                                         f.size, f.price, w.underlying, w.end_ts, active, pb.cash(),
                                                     );
                                                 }
-                                                Err(e) => tracing::warn!("strategy_d buy writes failed (rolled back): {e}"),
+                                                // H3:事务失败 → 退回已扣现金(否则现金黑洞:扣了现金、无持仓、重启不恢复)。
+                                                Err(e) => {
+                                                    pb.set_cash(pb.cash() + f.size * f.price);
+                                                    tracing::warn!("strategy_d buy writes failed (rolled back, cash refunded): {e}");
+                                                }
                                             }
                                         }
                                     }
@@ -1302,7 +1321,11 @@ async fn main() -> Result<()> {
                                             m = act.marker,
                                         );
                                     }
-                                    Err(e) => tracing::warn!("comeback {} buy writes failed (rolled back): {e}", act.marker),
+                                    // H3:事务失败 → 退回已扣现金(place_buy 已扣 cost,事务回滚无持仓)。
+                                    Err(e) => {
+                                        pb.set_cash(pb.cash() + f.size * f.price);
+                                        tracing::warn!("comeback {} buy writes failed (rolled back, cash refunded): {e}", act.marker);
+                                    }
                                 }
                             }
                         }
@@ -1516,6 +1539,22 @@ async fn main() -> Result<()> {
                         }
                         // 结算后退役旧窗口 tracker(释放内存:该期已结算,tracker 不再需要)。
                         recorder.evict(w.end_ts);
+                        // 策略 D countdown 维护(per underlying 一次,基于 winner_side):
+                        // comeback 只买 up → winner_side=="up" 即 comeback WON → 重置 periods;
+                        // 否则(down 赢,comeback 输)若窗口激活则消耗一期。
+                        // 注意:必须在这里(每 market_resolved 一个 underlying 一次),不能在下方
+                        // per-position 内层循环里——否则同窗多路 LOST 会各减一次,5 期窗口被压到 1-2 期。
+                        if sd_cfg.enabled {
+                            let u = &w.underlying;
+                            if winner_side == "up" {
+                                won_countdown.insert(u.clone(), sd_cfg.periods);
+                                tracing::info!("strategy_d: {} WON -> activate {} periods", u, sd_cfg.periods);
+                            } else if let Some(c) = won_countdown.get_mut(u) {
+                                if *c > 0 {
+                                    *c -= 1;
+                                }
+                            }
+                        }
                     }
                 }
                 // 一个 market_resolved 覆盖窗口内全部 token(up/down);逐个结算 bought 中命中的
@@ -1533,66 +1572,44 @@ async fn main() -> Result<()> {
                         } else {
                             -size * price
                         };
-                        // risk 全归 risk_a(daily_stop=0,risk 仅 cosmetic;6 路共享单 PaperBroker)。
-                        // tag 现在是 marker 字符串(CMA/CMAS/CMCB/CMCE/CMCBS/CMCES)或恢复兜底 "A"。
-                        risk_a.record_result(now, pnl, &cfg.strategy);
-                        let _ = risk_b;
-                        // 入账现金:买入已扣 size*price,结算只补赎回价值(胜 +size / 败 +0),
-                        // 而非累加 pnl(否则成本被双重扣除,equity 端到端偏低)。
-                        // settle_cash 以买入前余额为输入,先加回本次成本。
-                        pb.set_cash(settle_cash(pb.cash() + size * price, size, price, won));
-                        let equity = pb.cash();
-                        // 原子写:pnl + SETTLE 信号 + position 一次提交(失败整体回滚)。
-                        // sim_pnl 写 strategy=marker(CMA/CMAS/...);sim_positions 的 side 写 marker_T。
-                        // redeem 触发在事务外执行(见下方),事务内只做 DB 写。
+                        // H2 修复:写库-first(对齐 settle_orphan_commit)。先纯计算 cash/risk 镜像,
+                        // 事务成功后才 mutate pb.cash / risk_a,事务回滚则现金与风控都不动。
+                        let equity_after = settle_cash(pb.cash() + size * price, size, price, won);
                         let cond_for_redeem = asset_to_ctx.get(asset_id).map(|(cond, _, _)| cond.clone());
                         // strategy 列值:marker(CMA/CMAS/CMCB/CMCE/CMCBS/CMCES/CMD);恢复兜底/非 CM → "A"。
                         let strat = if matrix::ALL_MARKERS.contains(&tag.as_str()) || tag == "CMD" {
                             tag.as_str()
                         } else { "A" };
-                        // 策略 D countdown 维护:comeback(非 CMD)WON → 该品种重置 periods;
-                        // 否则(任何 LOST,或 CMD 结算)若窗口激活则消耗一期。
-                        if sd_cfg.enabled {
-                            if let Some((_, w, _)) = asset_to_ctx.get(asset_id) {
-                                if strat != "CMD" && won {
-                                    let u = &w.underlying;
-                                    won_countdown.insert(u.clone(), sd_cfg.periods);
-                                    tracing::info!("strategy_d: {} WON -> activate {} periods", u, sd_cfg.periods);
-                                } else if strat != "CMD" && !won {
-                                    // comeback LOST:若该品种窗口激活,消耗一期
-                                    let u = &w.underlying;
-                                    if let Some(c) = won_countdown.get_mut(u) {
-                                        if *c > 0 { *c -= 1; }
-                                    }
-                                }
-                                // CMD 结算不影响 countdown(它本身是 countdown 触发的产物)
-                            }
-                        }
+                        // risk 镜像(纯计算,对齐 settle_orphan_commit:day 跨日重置/daily_pnl 累加/亏损冷却)。
+                        let day = now / 86400;
+                        let day_reset = day != risk_a.day;
+                        let rday = if day_reset { day } else { risk_a.day };
+                        let rpnl = if day_reset { pnl } else { risk_a.daily_pnl + pnl };
+                        let rcool = if pnl < 0.0 {
+                            now + cfg.strategy.cooldown_after_loss as i64 * 300
+                        } else { risk_a.cooldown_until };
                         let write_res = store.transaction(|conn| {
-                            Store::record_pnl_conn(conn, now, pnl, equity, strat)?;
-                            // risk 快照仅存 risk_a(daily_stop=0 非阻塞)。
-                            Store::save_risk_conn(conn, risk_a.day, risk_a.daily_pnl, risk_a.cooldown_until)?;
-                            match asset_to_ctx.get(asset_id) {
-                                Some((cond, w, side)) => {
-                                    let status = if pnl >= 0.0 { "WON" } else { "LOST" };
-                                    // settle signal 的 side 写 marker(marker 本身,与 BUY fill 的
-                                    // side 前缀一致 —— 看板按 asset+side-prefix join 结算)。
-                                    // sim_positions 的 side 同样写 marker(便于重启恢复幂等位)。
-                                    let marker = strat;
-                                    Store::record_signal_conn(conn, now, cond, asset_id, marker,
-                                                              price, 0.0, 0.0, status,
-                                                              &format!("pnl={pnl:.2}"), &w.underlying, w.minutes)?;
-                                    Store::upsert_position_conn(conn, cond, asset_id, marker, size, price,
-                                                                status, opened_ts, now)?;
-                                    tracing::info!("settle {cond} [{tag}] status={status} pnl={pnl:.2} cash={equity:.2}");
-                                }
-                                None => tracing::warn!(
-                                    "settle {asset_id} [{tag}]: no ctx; cash credited={equity:.2}, position not written"
-                                ),
-                            }
+                            Store::record_pnl_conn(conn, now, pnl, equity_after, strat)?;
+                            Store::save_risk_conn(conn, rday, rpnl, rcool)?;
+                            let (cond, w, _side) = asset_to_ctx.get(asset_id).ok_or_else(|| {
+                                anyhow::anyhow!("settle {asset_id} [{tag}]: no ctx")
+                            })?;
+                            let status = if pnl >= 0.0 { "WON" } else { "LOST" };
+                            Store::record_signal_conn(conn, now, cond, asset_id, strat,
+                                                      price, 0.0, 0.0, status,
+                                                      &format!("pnl={pnl:.2}"), &w.underlying, w.minutes)?;
+                            Store::upsert_position_conn(conn, cond, asset_id, strat, size, price,
+                                                        status, opened_ts, now)?;
+                            tracing::info!("settle {cond} [{tag}] status={status} pnl={pnl:.2} cash={equity_after:.2}");
                             Ok(())
                         });
                         if write_res.is_ok() {
+                            // 事务提交成功 → 现在 mutate 内存(现金 + risk),与持久化快照一致。
+                            pb.set_cash(equity_after);
+                            risk_a.day = rday;
+                            risk_a.daily_pnl = rpnl;
+                            risk_a.cooldown_until = rcool;
+                            let _ = risk_b;
                             if let Some(cond) = cond_for_redeem {
                                 if pb.is_live() {
                                     if let Err(e) = pb.trigger_redeem(&cond, &winning_asset_id).await {
@@ -1601,7 +1618,8 @@ async fn main() -> Result<()> {
                                 }
                             }
                         } else if let Err(e) = write_res {
-                            tracing::warn!("settle writes failed (rolled back): {e}");
+                            // 事务回滚:现金/risk 不动(写库-first 保证);持仓行保持 OPEN,重启走孤儿结算。
+                            tracing::warn!("settle writes failed (rolled back, cash/risk untouched): {e}");
                         }
                     }
                 }

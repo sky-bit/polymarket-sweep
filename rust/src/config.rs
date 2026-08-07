@@ -229,6 +229,28 @@ impl Config {
             return Err(anyhow::anyhow!("tier1_max({}) 须 < tier2_max({})",
                 self.comeback.tier1_max, self.comeback.tier2_max));
         }
+        // [orderflow]:theta_depth>0(防 fail-open,<=0 深度门失效);mid_window>=2(momentum 需前后半)。
+        if self.orderflow.enabled {
+            if self.orderflow.theta_depth <= 0.0 {
+                return Err(anyhow::anyhow!("orderflow.theta_depth={} 须 > 0(<=0 深度门 fail-open)",
+                    self.orderflow.theta_depth));
+            }
+            if self.orderflow.mid_window < 2 {
+                return Err(anyhow::anyhow!("orderflow.mid_window={} 须 >= 2", self.orderflow.mid_window));
+            }
+        }
+        // [strategy_d]:max_ask∈(0,1)(0=永不成交,>=1=深度套牢);shares>=5;periods>=1。
+        if self.strategy_d.enabled {
+            if !(0.0..1.0).contains(&self.strategy_d.max_ask) {
+                return Err(anyhow::anyhow!("strategy_d.max_ask={} 须 ∈ (0,1)", self.strategy_d.max_ask));
+            }
+            if self.strategy_d.shares < 5 {
+                return Err(anyhow::anyhow!("strategy_d.shares={} 须 >= 5", self.strategy_d.shares));
+            }
+            if self.strategy_d.periods < 1 {
+                return Err(anyhow::anyhow!("strategy_d.periods={} 须 >= 1", self.strategy_d.periods));
+            }
+        }
         if self.broker.mode == "sidecar" && self.strategy.daily_stop <= 0.0 {
             return Err(anyhow::anyhow!("sidecar 模式 daily_stop={} 须 > 0(实盘必须日停)",
                 self.strategy.daily_stop));
