@@ -1579,19 +1579,27 @@ async fn main() -> Result<()> {
                         // comeback 只买 up → winner_side=="up" 即 comeback WON → streak++,按连胜激活:
                         //   streak>=5 → 3 期,>=3 → 2 期,>=1 → 1 期(连胜越多反向越多,赌均值回归)。
                         // winner_side=="down"(comeback LOST)→ streak 归零,若窗口激活则消耗一期。
+                        // 2026-08-08 改(用户):反转确认逻辑 —— WON 继续连胜**不激活**(观察等反转),
+                        // 连胜第一次中断(LOST,且之前 streak>=1)才激活反向单(顺势追 down)。
                         if sd_cfg.enabled {
                             let u = &w.underlying;
                             if winner_side == "up" {
+                                // 连胜:继续观察,不激活反向
                                 let s = won_streak.entry(u.clone()).or_insert(0);
                                 *s += 1;
-                                let periods = if *s >= 5 { 3 } else if *s >= 3 { 2 } else { 1 };
-                                won_countdown.insert(u.clone(), periods);
-                                tracing::info!("strategy_d: {} WON streak={} -> activate {} periods", u, s, periods);
                             } else {
+                                // down 赢 = comeback LOST:连胜中断 → 激活反向单
+                                let s = won_streak.get(u).copied().unwrap_or(0);
                                 won_streak.insert(u.clone(), 0);
-                                if let Some(c) = won_countdown.get_mut(u) {
-                                    if *c > 0 { *c -= 1; }
+                                if s >= 1 {
+                                    // 激活下期反向(2→本期统一递减后=1,下期可用)
+                                    won_countdown.insert(u.clone(), 2);
+                                    tracing::info!("strategy_d: {} 连胜{}中断 → 激活反向1期", u, s);
                                 }
+                            }
+                            // 统一递减 countdown(激活当期 2→1,之后每期 -1 到 0)
+                            if let Some(c) = won_countdown.get_mut(u) {
+                                if *c > 0 { *c -= 1; }
                             }
                         }
                     }
