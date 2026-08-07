@@ -17,6 +17,7 @@ mod store;
 mod twap;
 mod comeback;
 mod recorder;
+mod matrix;
 mod orderflow;
 mod ws;
 
