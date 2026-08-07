@@ -46,9 +46,11 @@ mid_window = 10
 mid_eps = 0.0
 
 [strategy_d]
-# 策略 D(反方向深跌抄底):comeback 任一路 WON(买 up 赢)→ 该品种激活 5 期窗口,
-# 期内 down best_ask <= max_ask 时买 down 5 股。赌盈利后市场反转 + 反方向过度抛售反弹。
+# 策略 D(动态反方向跟单):不区分品种。comeback WON(买 up 赢)→ streak++,
+# 按连胜次数激活反方向(down)窗口:streak>=1→1期, >=3→2期, >=5→3期。
+# 赌均值回归(连胜越多反转概率越大)。窗口内 down best_ask<=max_ask 时买 down shares 股。
+# max_ask=0.5 宽松跟单:反转时 down 会赢不论价格,不需 down 便宜(0.1 实测不可达)。
 enabled = true
-max_ask = 0.1     # down 深跌区上限(0 < ask <= 0.1 才买)
+max_ask = 0.5     # down 入场上限(新窗口开盘附近就买,1:1 赔率)
 shares = 5        # 固定 5 股(实盘最小手数)
-periods = 5       # 盈利后激活的期数窗口
+periods = 5       # (保留,动态策略用 streak 阈值代替)

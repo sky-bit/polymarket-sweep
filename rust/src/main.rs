@@ -949,9 +949,11 @@ async fn main() -> Result<()> {
         }
     }
 
-    // 策略 D(反方向深跌抄底):comeback WON → 该品种激活 N 期 down 抄底窗口。
-    // won_countdown[underlying] = 剩余期数;cmd_trig 幂等(一产品一周期一单)。
+    // 策略 D(动态反方向跟单):comeback WON(买 up 赢)→ streak++,
+    // 按连胜激活反方向窗口(>=1→1期,>=3→2期,>=5→3期)。won_streak[underlying]=当前连胜数,
+    // won_countdown[underlying]=剩余反向期数。cmd_trig 幂等(一产品一周期一单)。
     let mut won_countdown: HashMap<String, u8> = HashMap::new();
+    let mut won_streak: HashMap<String, u32> = HashMap::new();
     let mut cmd_trig: HashSet<(i64, String)> = HashSet::new();
     // 启动恢复:已有 CMD fill 的 (window_end, underlying) 标记已触发(防重启重复下单)。
     if let Ok(rows) = store.recent_comeback_fills_today() {
@@ -1539,19 +1541,22 @@ async fn main() -> Result<()> {
                         }
                         // 结算后退役旧窗口 tracker(释放内存:该期已结算,tracker 不再需要)。
                         recorder.evict(w.end_ts);
-                        // 策略 D countdown 维护(per underlying 一次,基于 winner_side):
-                        // comeback 只买 up → winner_side=="up" 即 comeback WON → 重置 periods;
-                        // 否则(down 赢,comeback 输)若窗口激活则消耗一期。
-                        // 注意:必须在这里(每 market_resolved 一个 underlying 一次),不能在下方
-                        // per-position 内层循环里——否则同窗多路 LOST 会各减一次,5 期窗口被压到 1-2 期。
+                        // 策略 D 动态 countdown 维护(per underlying 一次,基于 winner_side + streak):
+                        // comeback 只买 up → winner_side=="up" 即 comeback WON → streak++,按连胜激活:
+                        //   streak>=5 → 3 期,>=3 → 2 期,>=1 → 1 期(连胜越多反向越多,赌均值回归)。
+                        // winner_side=="down"(comeback LOST)→ streak 归零,若窗口激活则消耗一期。
                         if sd_cfg.enabled {
                             let u = &w.underlying;
                             if winner_side == "up" {
-                                won_countdown.insert(u.clone(), sd_cfg.periods);
-                                tracing::info!("strategy_d: {} WON -> activate {} periods", u, sd_cfg.periods);
-                            } else if let Some(c) = won_countdown.get_mut(u) {
-                                if *c > 0 {
-                                    *c -= 1;
+                                let s = won_streak.entry(u.clone()).or_insert(0);
+                                *s += 1;
+                                let periods = if *s >= 5 { 3 } else if *s >= 3 { 2 } else { 1 };
+                                won_countdown.insert(u.clone(), periods);
+                                tracing::info!("strategy_d: {} WON streak={} -> activate {} periods", u, s, periods);
+                            } else {
+                                won_streak.insert(u.clone(), 0);
+                                if let Some(c) = won_countdown.get_mut(u) {
+                                    if *c > 0 { *c -= 1; }
                                 }
                             }
                         }
