@@ -885,6 +885,7 @@ async fn main() -> Result<()> {
             tier1_max: cfg.comeback.tier1_max, tier1_size: cfg.comeback.tier1_size,
             tier2_max: cfg.comeback.tier2_max, tier2_size: cfg.comeback.tier2_size,
             tier3_size: cfg.comeback.tier3_size, window: cfg.comeback.window,
+            min_entry_price: cfg.comeback.min_entry_price,
         })
     } else { None };
     let mut recorder = recorder::Recorder::new();
@@ -2233,10 +2234,12 @@ mod tests {
             tier1_max: cfg.comeback.tier1_max, tier1_size: cfg.comeback.tier1_size,
             tier2_max: cfg.comeback.tier2_max, tier2_size: cfg.comeback.tier2_size,
             tier3_size: cfg.comeback.tier3_size, window: cfg.comeback.window,
+            min_entry_price: cfg.comeback.min_entry_price,
         };
         // best_ask=0.10 < 0.15 -> tier1 $5
-        let d = comeback::decide_buy(0.10, Some(0.345), false, &cb_cfg);
-        assert_eq!(d, comeback::ComebackDecision::Buy { stake_usdc: 5.0, tier: 1 });
+        // 0.20 在 tier2 区(>= min_entry_price 0.15;止血砍掉 <0.15 深跌死区)
+        let d = comeback::decide_buy(0.20, Some(0.345), false, &cb_cfg);
+        assert_eq!(d, comeback::ComebackDecision::Buy { stake_usdc: 3.0, tier: 2 });
         // best_ask=0.40 > 阈值 -> Skip
         let d2 = comeback::decide_buy(0.40, Some(0.345), false, &cb_cfg);
         assert!(matches!(d2, comeback::ComebackDecision::Skip{..}));

@@ -22,6 +22,7 @@ pub struct ComebackCfg {
     pub tier2_size: f64,
     pub tier3_size: f64,   // 第三档(>=tier2_max ~ 阈值)
     pub window: i64,       // 滚动窗口大小(50)
+    pub min_entry_price: f64, // 深跌死区下界(best_ask < 此值跳过,砍 T1 + 深跌区)
 }
 
 /// 三档判定:返回 (stake_usdc, tier),不触发返回 None。
@@ -57,11 +58,23 @@ pub fn shares_for_usdc(stake_usdc: f64, price: f64) -> Option<f64> {
     Some(stake_usdc / price)
 }
 
+/// 股数档固定股数(镜像 USDC $5/$3/$1 成本结构;T1 因 min_entry_price 实际不触发)。
+pub fn shares_for_tier(tier: u8) -> u32 {
+    match tier {
+        1 => 50,
+        2 => 15,
+        _ => 5,
+    }
+}
+
 /// 完整信号决策:幂等检查 + 三档判定。返回 stake_usdc(USDC 名义额)。
 pub fn decide_buy(best_ask: f64, threshold: Option<f64>, already_triggered: bool,
                   cfg: &ComebackCfg) -> ComebackDecision {
     if already_triggered {
         return ComebackDecision::Skip { reason: "本期该方向已触发".into() };
+    }
+    if best_ask < cfg.min_entry_price {
+        return ComebackDecision::Skip { reason: "深跌死区(< min_entry_price)".into() };
     }
     match tier_size(best_ask, threshold, cfg.tier1_max, cfg.tier2_max,
                     cfg.tier1_size, cfg.tier2_size, cfg.tier3_size) {
@@ -181,7 +194,7 @@ mod tests {
     use crate::comeback::{tier_size, decide_buy, ComebackDecision, ComebackCfg};
 
     fn cfg() -> ComebackCfg {
-        ComebackCfg { tier1_max: 0.15, tier1_size: 5.0, tier2_max: 0.25, tier2_size: 3.0, tier3_size: 1.0, window: 50 }
+        ComebackCfg { tier1_max: 0.15, tier1_size: 5.0, tier2_max: 0.25, tier2_size: 3.0, tier3_size: 1.0, window: 50, min_entry_price: 0.0 }
     }
 
     #[test]
@@ -250,5 +263,20 @@ mod tests {
     fn decide_buy_skips_when_above_threshold() {
         let d = decide_buy(0.40, Some(0.345), false, &cfg());
         assert!(matches!(d, ComebackDecision::Skip { reason } if reason.contains("未跌破")));
+    }
+
+    #[test]
+    fn decide_buy_skips_below_min_entry() {
+        let mut c = cfg();
+        c.min_entry_price = 0.15;
+        let d = decide_buy(0.10, Some(0.345), false, &c);
+        assert!(matches!(d, ComebackDecision::Skip { reason } if reason.contains("深跌")));
+    }
+
+    #[test]
+    fn shares_for_tier_mapping() {
+        assert_eq!(shares_for_tier(1), 50);
+        assert_eq!(shares_for_tier(2), 15);
+        assert_eq!(shares_for_tier(3), 5);
     }
 }
