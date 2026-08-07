@@ -313,7 +313,8 @@ def comeback_stats():
     # 7 路定义:6 路 comeback 矩阵 + 策略 D(反方向深跌抄底,marker CMD)。
     LANES = [("CMA", "CMA"), ("CMAS", "CMAS"), ("CMCB", "CMCB"),
              ("CMCE", "CMCE"), ("CMCBS", "CMCBS"), ("CMCES", "CMCES"),
-             ("CMD", "CMD")]
+             ("CMDA", "CMDA"), ("CMDAS", "CMDAS"), ("CMDB", "CMDB"),
+             ("CMDE", "CMDE"), ("CMDBS", "CMDBS"), ("CMDES", "CMDES")]
     with db.connect() as conn:
         conn.row_factory = sqlite3.Row
         avg_thr = None
@@ -398,7 +399,7 @@ def comeback_gates():
       CMB_SKIP_TWAP_UNAVAIL — 策略B TWAP 服务不可达
     返回 A/B 各自成交数 + 门控计数 + 最近 TWAP 拦截明细。
     """
-    MARKERS = ["CMA", "CMAS", "CMCB", "CMCE", "CMCBS", "CMCES", "CMD"]
+    MARKERS = ["CMA", "CMAS", "CMCB", "CMCE", "CMCBS", "CMCES", "CMDA", "CMDAS", "CMDB", "CMDE", "CMDBS", "CMDES"]
     try:
         with db.connect() as conn:
             conn.row_factory = sqlite3.Row
