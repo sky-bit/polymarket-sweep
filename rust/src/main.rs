@@ -17,6 +17,7 @@ mod store;
 mod twap;
 mod comeback;
 mod recorder;
+mod orderflow;
 mod ws;
 
 use anyhow::Result;
@@ -1079,11 +1080,10 @@ async fn main() -> Result<()> {
                         );
                     }
                     if let comeback::ComebackDecision::Buy { stake_usdc, tier } = d {
-                        // stake_usdc 是 USDC 名义额($5/$3/$1),换算份数(两策略共享同一份数)。
-                        let shares = match comeback::shares_for_usdc(stake_usdc, ask) {
-                            Some(s) => s,
-                            None => { tracing::warn!("comeback: cannot price stake={stake_usdc} ask={ask:.3}"); continue; }
-                        };
+                        // stake_usdc 是 USDC 名义额($5/$3/$1)。下单经 place_buy_stake:
+                        // Paper 内部按 price 算份数,Sidecar 直接传 USDC(避免份数被当 USDC
+                        // 致 N 倍超买;见 C1)。shares 仅用于日志展示。
+                        let shares = comeback::shares_for_usdc(stake_usdc, ask).unwrap_or(0.0);
                         // 幂等 key = (window_end, underlying) —— 一产品一周期一单(不分方向)。
                         let combo = (w.end_ts, w.underlying.clone());
                         let already_a = cb_trig_a.contains(&combo);
@@ -1102,7 +1102,7 @@ async fn main() -> Result<()> {
                                 // size cap,与 comeback 三档 USDC 额无关;tier1=$5 换算成份数后远超
                                 // 1.0 会被误拒)。daily_stop=0 时 risk 唯一作用是 daily_stop,本就不停摆。
                                 // 故 comeback 直接放行,跳过 risk.check。
-                                let f = match pb.place_buy(&asset_id, &cond, shares, ask, book.best_ask_size).await {
+                                let f = match pb.place_buy_stake(&asset_id, &cond, stake_usdc, ask, book.best_ask_size).await {
                                     Ok(f) => f,
                                     Err(e) => {
                                         tracing::warn!("comeback A place_buy failed: {e}");
@@ -1128,7 +1128,6 @@ async fn main() -> Result<()> {
                                     );
                                     continue;
                                 }
-                                cb_trig_a.insert(combo.clone());
                                 let marker = format!("CMA_T{}", tier);
                                 let fill = Fill {
                                     ts: f.ts, condition_id: cond.clone(), asset: asset_id.clone(),
@@ -1136,21 +1135,26 @@ async fn main() -> Result<()> {
                                     outcome: side.clone(), window_end_ts: w.end_ts,
                                     underlying: w.underlying.clone(), minutes: w.minutes,
                                 };
-                                if let Err(e) = store.transaction(|conn| {
+                                // F4 修复:bought.push + cb_trig.insert 移入事务成功分支,
+                                // 事务回滚时不写内存(避免 phantom insert 致审计断裂)。
+                                match store.transaction(|conn| {
                                     Store::insert_fill_conn(conn, &fill)?;
                                     Store::upsert_position_conn(conn, &cond, &asset_id, &marker,
                                                                 f.size, f.price, "OPEN", f.ts, 0)?;
                                     Ok(())
                                 }) {
-                                    tracing::warn!("comeback A buy writes failed (rolled back): {e}");
+                                    Ok(()) => {
+                                        cb_trig_a.insert(combo.clone());
+                                        bought.entry(asset_id.clone())
+                                            .or_insert_with(Vec::new)
+                                            .push((f.size, f.price, f.ts, "A"));
+                                        tracing::info!(
+                                            "comeback A BUY {side} {:.2}sh@{:.3}=${:.0} tier{tier} {} end={} thresh={:?} cash={:.2}",
+                                            f.size, f.price, f.size*f.price, w.underlying, w.end_ts, threshold, pb.cash(),
+                                        );
+                                    }
+                                    Err(e) => tracing::warn!("comeback A buy writes failed (rolled back): {e}"),
                                 }
-                                bought.entry(asset_id.clone())
-                                    .or_insert_with(Vec::new)
-                                    .push((f.size, f.price, f.ts, "A"));
-                                tracing::info!(
-                                    "comeback A BUY {side} {:.2}sh@{:.3}=${:.0} tier{tier} {} end={} thresh={:?} cash={:.2}",
-                                    f.size, f.price, f.size*f.price, w.underlying, w.end_ts, threshold, pb.cash(),
-                                );
                             }
                         }
 
@@ -1185,7 +1189,8 @@ async fn main() -> Result<()> {
                                         } else {
                                             // 同策略 A:comeback 跳过 max_size_per_window 门
                                             // (扫尾 $1 size cap 与 comeback 三档 USDC 额无关)。
-                                            let f = match pb.place_buy(&asset_id, &cond, shares, ask, book.best_ask_size).await {
+                                            // place_buy_stake:Sidecar 传 USDC,Paper 内部换算份数(C1)。
+                                            let f = match pb.place_buy_stake(&asset_id, &cond, stake_usdc, ask, book.best_ask_size).await {
                                                 Ok(f) => f,
                                                 Err(e) => {
                                                     tracing::warn!("comeback B place_buy failed: {e}");
@@ -1211,7 +1216,6 @@ async fn main() -> Result<()> {
                                                 );
                                                 continue;
                                             }
-                                            cb_trig_b.insert(combo.clone());
                                             let marker = format!("CMB_T{}", tier);
                                             let fill = Fill {
                                                 ts: f.ts, condition_id: cond.clone(), asset: asset_id.clone(),
@@ -1219,21 +1223,25 @@ async fn main() -> Result<()> {
                                                 outcome: side.clone(), window_end_ts: w.end_ts,
                                                 underlying: w.underlying.clone(), minutes: w.minutes,
                                             };
-                                            if let Err(e) = store.transaction(|conn| {
+                                            // F4 修复:bought.push + cb_trig.insert 移入事务成功分支。
+                                            match store.transaction(|conn| {
                                                 Store::insert_fill_conn(conn, &fill)?;
                                                 Store::upsert_position_conn(conn, &cond, &asset_id, &marker,
                                                                             f.size, f.price, "OPEN", f.ts, 0)?;
                                                 Ok(())
                                             }) {
-                                                tracing::warn!("comeback B buy writes failed (rolled back): {e}");
+                                                Ok(()) => {
+                                                    cb_trig_b.insert(combo.clone());
+                                                    bought.entry(asset_id.clone())
+                                                        .or_insert_with(Vec::new)
+                                                        .push((f.size, f.price, f.ts, "B"));
+                                                    tracing::info!(
+                                                        "comeback B BUY {side} {:.2}sh@{:.3}=${:.0} tier{tier} {} end={} thresh={:?} cash={:.2} twap30={tw30:.2} twap60={tw60:.2}",
+                                                        f.size, f.price, f.size*f.price, w.underlying, w.end_ts, threshold, pb.cash(),
+                                                    );
+                                                }
+                                                Err(e) => tracing::warn!("comeback B buy writes failed (rolled back): {e}"),
                                             }
-                                            bought.entry(asset_id.clone())
-                                                .or_insert_with(Vec::new)
-                                                .push((f.size, f.price, f.ts, "B"));
-                                            tracing::info!(
-                                                "comeback B BUY {side} {:.2}sh@{:.3}=${:.0} tier{tier} {} end={} thresh={:?} cash={:.2} twap30={tw30:.2} twap60={tw60:.2}",
-                                                f.size, f.price, f.size*f.price, w.underlying, w.end_ts, threshold, pb.cash(),
-                                            );
                                         }
                                     }
                                     Err(e) => {
