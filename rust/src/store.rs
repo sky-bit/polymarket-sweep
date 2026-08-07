@@ -74,6 +74,9 @@ impl Store {
         // 双策略:sim_pnl 加 strategy 列 + 自增 PK(同一秒 A/B 两笔结算不再冲突)。
         // 旧表 PK 是 ts(单策略),迁移为 id AUTOINCREMENT + strategy DEFAULT 'A'。
         Self::migrate_sim_pnl_dual_strategy(&conn)?;
+        // 6 路矩阵:sim_positions PK 从 condition_id 单列迁移为 (condition_id, side),
+        // 使各路买同一市场时各占一行(单列 PK 下后写覆盖前写致仓位丢失)。
+        Self::migrate_sim_positions_composite_pk(&conn)?;
         Ok(Self { conn })
     }
 
@@ -147,6 +150,47 @@ impl Store {
         Ok(())
     }
 
+    /// sim_positions 复合 PK 迁移:`condition_id` 单列 PK → `(condition_id, side)`。
+    ///
+    /// 6 路策略矩阵会买同一市场(同 condition_id,side 为各自 marker 如 CMA_T2/CMAS_T2)。
+    /// 单列 PK 下后写覆盖前写 —— 实测 2 笔真实 fill 只剩 1 行 position 且数据串味
+    /// (side=CMA_T2 但 size 是 CMAS 的),重启恢复 OPEN 仓位会漏掉其余各路致孤儿结算
+    /// / 幂等错乱。复合 PK 让每路各占一行。SQLite 不能 ALTER PK,故重建表。
+    fn migrate_sim_positions_composite_pk(conn: &Connection) -> Result<()> {
+        if !Self::table_exists(conn, "sim_positions")? {
+            return Ok(()); // 全新/测试库:建表时已是新 schema
+        }
+        // 已迁移判定:PK 含 2 列(pragma_table_info.pk > 0 的列数)。
+        let pk_cols: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('sim_positions') WHERE pk > 0",
+            [], |r| r.get(0),
+        )?;
+        if pk_cols >= 2 {
+            return Ok(()); // 已是复合 PK
+        }
+        // 重建:新 schema → 拷数据(同 condition+side 去重取最后一行)→ 替换。
+        conn.execute_batch(
+            "CREATE TABLE sim_positions_new (
+               condition_id TEXT NOT NULL,
+               asset TEXT,
+               side TEXT NOT NULL,
+               size REAL,
+               avg_price REAL,
+               status TEXT,
+               opened_ts INTEGER,
+               resolved_ts INTEGER,
+               PRIMARY KEY (condition_id, side)
+             );
+             INSERT OR REPLACE INTO sim_positions_new
+               (condition_id, asset, side, size, avg_price, status, opened_ts, resolved_ts)
+               SELECT condition_id, asset, COALESCE(side,''), size, avg_price, status, opened_ts, resolved_ts
+               FROM sim_positions;
+             DROP TABLE sim_positions;
+             ALTER TABLE sim_positions_new RENAME TO sim_positions;",
+        )?;
+        Ok(())
+    }
+
     /// 看板 missed_windows 表(bot-owned,幂等创建):每次滚动退役未成交窗口时记一行。
     /// 详情列:max_ask(favorite 峰值卖价)/ side(favorite 方向)/ post_end(是否结算滞后窗)。
     fn create_missed_windows(conn: &Connection) -> Result<()> {
@@ -216,10 +260,15 @@ impl Store {
 
     /// 读取某 underlying 最近 N 期(按 window_end_ts 升序)的 winner_lowest_ask。
     /// 样本不足 N 时返回全部;无记录返回空 vec。用于动态阈值 percentile_15 计算。
+    ///
+    /// 过滤 winner_lowest_ask > 0:某期该方向从未收到盘口(WSS 断连)时 settle 写 0.0,
+    /// 0 落在 p15 最低端会拉低阈值(与 recorder.rs 旧注释"不致污染"矛盾,实测会污染;
+    /// 见 H1)。0 行仍留 comeback_dist 供调优分析,但不参与阈值计算。
     pub fn recent_winner_lowests(&self, underlying: &str, window: i64) -> Result<Vec<f64>> {
         let mut stmt = self.conn.prepare(
             "SELECT winner_lowest_ask FROM comeback_dist
-             WHERE underlying = ?1 ORDER BY window_end_ts DESC LIMIT ?2",
+             WHERE underlying = ?1 AND winner_lowest_ask > 0
+             ORDER BY window_end_ts DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(rusqlite::params![underlying, window], |r| r.get::<_, f64>(0))?;
         let mut out: Vec<f64> = rows.collect::<Result<_, _>>()?;
@@ -254,7 +303,9 @@ impl Store {
     /// 读取今日 sim_fills 中 side 以 "CM" 开头的(comeback 双策略触发记录:
     /// CMA_T* 策略 A / CMB_T* 策略 B),返回 (window_end_ts, underlying, side)
     /// 用于恢复幂等集。调用方按 side 前缀(CMA_/CMB_)路由到 cb_trig_a / cb_trig_b。
-    /// 按 ts 降序取最近 100 条(单日不会超 100 次触发)。
+    ///
+    /// 去掉了原 LIMIT 100(实测单日可达 300+ 触发,截断会丢 combo 致重启重复下单;
+    /// 见 #2)。用 DISTINCT 去重同一 (window_end,underlying,side) 的多行,无上限。
     /// 注:sim_fills 表由 Python 侧在真实 sweep.db 建好;全新/空库调用前应建表。
     pub fn recent_comeback_fills_today(&self) -> Result<Vec<(i64, String, String)>> {
         // sim_fills 表可能不存在(:memory: 测试 / 全新库)。表不存在时返回空 vec,
@@ -263,8 +314,8 @@ impl Store {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
-            "SELECT window_end_ts, underlying, side FROM sim_fills
-             WHERE side LIKE 'CM%' ORDER BY ts DESC LIMIT 100",
+            "SELECT DISTINCT window_end_ts, underlying, side FROM sim_fills
+             WHERE side LIKE 'CM%' ORDER BY window_end_ts DESC",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let mut out = Vec::new();
@@ -309,10 +360,12 @@ impl Store {
 
     pub fn upsert_position_conn(conn: &Connection, condition_id: &str, asset: &str, side: &str, size: f64,
                                 avg_price: f64, status: &str, opened_ts: i64, resolved_ts: i64) -> Result<()> {
+        // PK 是 (condition_id, side) 复合键(见 migrate_sim_positions_composite_pk):
+        // 6 路矩阵买同一市场时各路 side(marker)不同 → 各占一行,互不覆盖。
         conn.execute(
             "INSERT INTO sim_positions (condition_id, asset, side, size, avg_price, status, opened_ts, resolved_ts)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-             ON CONFLICT(condition_id) DO UPDATE SET size=?4, avg_price=?5, status=?6, resolved_ts=?8",
+             ON CONFLICT(condition_id, side) DO UPDATE SET size=?4, avg_price=?5, status=?6, resolved_ts=?8",
             rusqlite::params![condition_id, asset, side, size, avg_price, status, opened_ts, resolved_ts],
         )?;
         Ok(())
@@ -408,8 +461,9 @@ impl Store {
                decision TEXT, reason TEXT, underlying TEXT, minutes INTEGER
              );
              CREATE TABLE IF NOT EXISTS sim_positions (
-               condition_id TEXT PRIMARY KEY, asset TEXT, side TEXT, size REAL,
-               avg_price REAL, status TEXT, opened_ts INTEGER, resolved_ts INTEGER
+               condition_id TEXT NOT NULL, asset TEXT, side TEXT NOT NULL, size REAL,
+               avg_price REAL, status TEXT, opened_ts INTEGER, resolved_ts INTEGER,
+               PRIMARY KEY (condition_id, side)
              );
              CREATE TABLE IF NOT EXISTS sim_fills (
                id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
@@ -465,13 +519,16 @@ impl Store {
     }
 
     /// 读取所有 status='OPEN' 的持仓(重启恢复用),并为每条补上窗口结束时刻:
-    /// 从同 condition_id 最近一条 BUY fill 的 window_end_ts 推导(该列由 BUY 路径写入)。
+    /// 从同 condition_id 最近一条 fill 的 window_end_ts 推导。
+    /// 兼容扫尾(side='BUY')与 comeback(side LIKE 'CM%')两种 fill marker ——
+    /// 旧版只查 side='BUY' 致 comeback OPEN 仓位 window_end_ts=0 走孤儿结算(见 F5)。
     /// 无对应 fill 时 window_end_ts=0(调用方按"无法判定结算窗 → 保守处理")。
     pub fn load_open_positions(&self) -> Result<Vec<OpenPosition>> {
         let mut stmt = self.conn.prepare(
             "SELECT p.condition_id, p.asset, p.side, p.size, p.avg_price, p.opened_ts,
                     COALESCE((SELECT f.window_end_ts FROM sim_fills f
-                              WHERE f.condition_id = p.condition_id AND f.side = 'BUY'
+                              WHERE f.condition_id = p.condition_id
+                                AND (f.side = 'BUY' OR f.side LIKE 'CM%')
                               ORDER BY f.ts DESC LIMIT 1), 0) AS window_end_ts
              FROM sim_positions p
              WHERE p.status = 'OPEN'
@@ -631,9 +688,10 @@ mod tests {
     // so these tests need only the python-owned position/fill tables.
 
     const POSITIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sim_positions (
-      condition_id TEXT PRIMARY KEY,
-      asset TEXT, side TEXT, size REAL, avg_price REAL,
-      status TEXT, opened_ts INTEGER, resolved_ts INTEGER
+      condition_id TEXT NOT NULL,
+      asset TEXT, side TEXT NOT NULL, size REAL, avg_price REAL,
+      status TEXT, opened_ts INTEGER, resolved_ts INTEGER,
+      PRIMARY KEY (condition_id, side)
     );";
 
     #[test]
@@ -870,6 +928,56 @@ mod tests {
         // 幂等:再次 open 不重复迁移。
         drop(store);
         let _store2 = Store::open(&db).unwrap();
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn migrate_sim_positions_to_composite_pk_keeps_lanes_separate() {
+        // 旧 schema(condition_id 单列 PK)→ Store::open 迁移为 (condition_id, side)。
+        // 迁移后 6 路买同一 condition 各占一行,不再互相覆盖。
+        let db = std::env::temp_dir().join(format!("sweep_pos_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sim_positions (
+                   condition_id TEXT PRIMARY KEY, asset TEXT, side TEXT, size REAL,
+                   avg_price REAL, status TEXT, opened_ts INTEGER, resolved_ts INTEGER
+                 );
+                 INSERT INTO sim_positions VALUES ('c1','a1','CMA_T2',12.5,0.24,'OPEN',100,0);",
+            ).unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        // PK 现在是 2 列;历史行保留。
+        let pk_cols: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('sim_positions') WHERE pk > 0",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(pk_cols, 2, "composite PK (condition_id, side)");
+        let n: i64 = store.conn.query_row("SELECT COUNT(*) FROM sim_positions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "legacy row preserved");
+        // 同 condition 不同 marker → 各占一行(旧单列 PK 下会覆盖成 1 行)。
+        Store::upsert_position_conn(&store.conn, "c1", "a1", "CMAS_T2", 15.0, 0.24, "OPEN", 100, 0).unwrap();
+        Store::upsert_position_conn(&store.conn, "c1", "a1", "CMCB_T2", 12.5, 0.24, "OPEN", 100, 0).unwrap();
+        let n3: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM sim_positions WHERE condition_id='c1'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(n3, 3, "three lanes coexist on same condition");
+        // 同 (condition, side) 重复写 → 更新不新增。
+        Store::upsert_position_conn(&store.conn, "c1", "a1", "CMAS_T2", 15.0, 0.24, "WON", 100, 200).unwrap();
+        let n_after: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM sim_positions WHERE condition_id='c1'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(n_after, 3, "same (condition, side) upserts in place");
+        let st: String = store.conn.query_row(
+            "SELECT status FROM sim_positions WHERE condition_id='c1' AND side='CMAS_T2'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(st, "WON", "status updated on conflict");
+        // 幂等:再次 open 不重复迁移。
+        drop(store);
+        let store2 = Store::open(&db).unwrap();
+        let n_final: i64 = store2.conn.query_row("SELECT COUNT(*) FROM sim_positions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n_final, 3, "idempotent migration preserves rows");
         let _ = std::fs::remove_file(&db);
     }
 }

@@ -1118,7 +1118,7 @@ async fn main() -> Result<()> {
                         let marker = matrix::outcome_marker(o);
                         match o {
                             matrix::MatrixOutcome::Skip { reason, .. } => {
-                                let decision = format!("{}_SKIP", &marker[..3.min(marker.len())]);
+                                let decision = format!("{}_SKIP", marker);
                                 let _ = Store::record_signal_conn(
                                     &store.conn, now, &cond, &asset_id, &format!("{}_T?", marker),
                                     ask, book.cum_bid_depth, book.cum_ask_depth,
@@ -1193,7 +1193,12 @@ async fn main() -> Result<()> {
                                 // 事务回滚时不写内存(避免 phantom insert 致审计断裂)。
                                 match store.transaction(|conn| {
                                     Store::insert_fill_conn(conn, &fill)?;
-                                    Store::upsert_position_conn(conn, &cond, &asset_id, &marker_tier,
+                                    // sim_positions.side 写**裸 marker**(不带 _T{tier}):settle 也写
+                                    // 裸 marker,复合 PK (condition_id, side) 下两者命中同一行 →
+                                    // settle 原地更新为 WON/LOST。若此处写 marker_T{tier} 而 settle
+                                    // 写裸 marker,会变成两行且 BUY 行永远停在 OPEN。tier 信息由
+                                    // sim_fills.side(CMA_T2)保留,不丢。
+                                    Store::upsert_position_conn(conn, &cond, &asset_id, act.marker,
                                                                 f.size, f.price, "OPEN", f.ts, 0)?;
                                     Ok(())
                                 }) {

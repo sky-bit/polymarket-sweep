@@ -103,6 +103,7 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
 .cmp-cell.dim{color:var(--muted)}
 .cmp-cell.violet{color:var(--violet); text-shadow:0 0 10px var(--violetGlow)}
 .cmp-cell.cmp-span{grid-column:span 6; text-align:left; color:var(--violet); text-shadow:0 0 10px var(--violetGlow); font-size:16px}
+.cmp-head-sub{font-family:var(--sans); font-size:9px; font-weight:500; color:var(--muted); opacity:.85; margin-top:3px; letter-spacing:.02em; text-transform:none; white-space:nowrap}
 .cmp-sub{font-size:11px; color:var(--muted); font-weight:400; margin-top:3px; font-family:var(--sans); letter-spacing:.04em}
 
 /* chart panel */
@@ -140,7 +141,7 @@ thead th{
 }
 thead th:first-child{text-align:left}
 tbody td{padding:7px 10px; text-align:right; white-space:nowrap; border-bottom:1px dashed var(--line)}
-tbody td:first-child{text-align:left; color:var(--muted)}
+tbody td:first-child{text-align:left; color:var(--muted); line-height:1.35}
 tbody tr:hover{background:rgba(167,139,250,.04)}
 td.r-pos{color:var(--win); font-weight:600}
 td.r-neg{color:var(--loss); font-weight:600}
@@ -156,6 +157,7 @@ td.dim{color:var(--muted)}
 .tag.lost{color:var(--loss); border-color:rgba(255,93,108,.45); background:rgba(255,93,108,.09)}
 .tag.open{color:var(--violet); border-color:rgba(167,139,250,.45); background:rgba(167,139,250,.09)}
 .prod{color:var(--teal); font-weight:600}
+.lane-name{font-family:var(--sans); font-size:9.5px; color:var(--muted); margin-top:2px; letter-spacing:.02em; white-space:nowrap}
 .empty{color:var(--muted); text-align:center; padding:40px 10px; font-size:13px}
 .footnote{font-family:var(--mono); font-size:10px; color:var(--muted); opacity:.75; padding:10px 16px; border-top:1px solid var(--line)}
 /* TWAP gate panel */
@@ -219,12 +221,12 @@ td.dim{color:var(--muted)}
 <div class="cmp">
   <div class="cmp-row cmp-head">
     <div class="cmp-cell cmp-label">策略矩阵</div>
-    <div class="cmp-cell">CMA·base·U</div>
-    <div class="cmp-cell">CMAS·base·股</div>
-    <div class="cmp-cell">CMCB·BTC·U</div>
-    <div class="cmp-cell">CMCE·ETH·U</div>
-    <div class="cmp-cell">CMCBS·BTC·股</div>
-    <div class="cmp-cell">CMCES·ETH·股</div>
+    <div class="cmp-cell">CMA<div class="cmp-head-sub">纯comeback·USDC</div></div>
+    <div class="cmp-cell">CMAS<div class="cmp-head-sub">纯comeback·股数</div></div>
+    <div class="cmp-cell">CMCB<div class="cmp-head-sub">订单流·BTC·USDC</div></div>
+    <div class="cmp-cell">CMCE<div class="cmp-head-sub">订单流·ETH·USDC</div></div>
+    <div class="cmp-cell">CMCBS<div class="cmp-head-sub">订单流·BTC·股数</div></div>
+    <div class="cmp-cell">CMCES<div class="cmp-head-sub">订单流·ETH·股数</div></div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">累计盈亏 USDC</div>
@@ -318,7 +320,7 @@ td.dim{color:var(--muted)}
   <div class="tbl-wrap">
     <table>
       <thead><tr>
-        <th>marker</th>
+        <th>策略矩阵</th>
         <th>信号时间</th>
         <th>品种</th>
         <th>入场价</th>
@@ -350,13 +352,15 @@ function fmtClock(ts){ if(!ts) return '-'; var d=new Date(ts*1000); return d.toT
 function esc(s){ return String(s==null?'':s).replace(/[&<>]/g,function(c){return c=='&'?'&amp;':'<';}); }
 
 var LANES = [
-  {m:'CMA',  color:'#9CA3AF', dash:false, label:'CMA · baseline·USDC'},
-  {m:'CMAS', color:'#6B7280', dash:true,  label:'CMAS · baseline·股数'},
-  {m:'CMCB', color:'#60A5FA', dash:false, label:'CMCB · BTC·USDC'},
-  {m:'CMCE', color:'#34D399', dash:false, label:'CMCE · ETH·USDC'},
-  {m:'CMCBS',color:'#3B82F6', dash:true,  label:'CMCBS · BTC·股数'},
-  {m:'CMCES',color:'#10B981', dash:true,  label:'CMCES · ETH·股数'}
+  {m:'CMA',  color:'#9CA3AF', dash:false, label:'CMA · baseline·USDC', name:'纯comeback · 全品种 · USDC档'},
+  {m:'CMAS', color:'#6B7280', dash:true,  label:'CMAS · baseline·股数', name:'纯comeback · 全品种 · 股数档'},
+  {m:'CMCB', color:'#60A5FA', dash:false, label:'CMCB · BTC·USDC', name:'订单流门 · BTC · USDC档'},
+  {m:'CMCE', color:'#34D399', dash:false, label:'CMCE · ETH·USDC', name:'订单流门 · ETH · USDC档'},
+  {m:'CMCBS',color:'#3B82F6', dash:true,  label:'CMCBS · BTC·股数', name:'订单流门 · BTC · 股数档'},
+  {m:'CMCES',color:'#10B981', dash:true,  label:'CMCES · ETH·股数', name:'订单流门 · ETH · 股数档'}
 ];
+var LANE_NAME = {};
+LANES.forEach(function(L){ LANE_NAME[L.m] = L.name; });
 
 async function getJSON(url){
   var res = await fetch(url, {cache:'no-store'});
@@ -396,7 +400,8 @@ function renderTrades(data){
     var winnerTxt = t.winner_side ? t.winner_side.toUpperCase() : '-';
     var stratCls = t.strategy && t.strategy.indexOf('CMC')===0 ? 'tag won' : 'tag open';
     html += '<tr>'
-      + '<td><span class="'+stratCls+'">'+esc(t.strategy)+'</span></td>'
+      + '<td><span class="'+stratCls+'">'+esc(t.strategy)+'</span>'
+        + '<div class="lane-name">'+esc(LANE_NAME[t.strategy]||'')+'</div></td>'
       + '<td>' + fmtClock(t.signal_ts) + '</td>'
       + '<td class="prod">' + esc(t.underlying) + '</td>'
       + '<td>' + fmtPrice(t.entry_price) + '</td>'

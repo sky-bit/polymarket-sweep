@@ -60,15 +60,19 @@ CREATE TABLE IF NOT EXISTS sim_fills (
   minutes INTEGER
 );
 
+-- PK 是 (condition_id, side) 复合键:6 路策略矩阵会买同一市场(同 condition_id),
+-- side 是各路 marker(CMA_T2/CMAS_T2/...)。单列 PK 下后写覆盖前写致仓位丢失 +
+-- 重启恢复漏路。Rust 侧 Store::open 的 migrate_sim_positions_composite_pk 负责旧库迁移。
 CREATE TABLE IF NOT EXISTS sim_positions (
-  condition_id TEXT PRIMARY KEY,
+  condition_id TEXT NOT NULL,
   asset TEXT,
-  side TEXT,
+  side TEXT NOT NULL,
   size REAL,
   avg_price REAL,
   status TEXT,
   opened_ts INTEGER,
-  resolved_ts INTEGER
+  resolved_ts INTEGER,
+  PRIMARY KEY (condition_id, side)
 );
 
 CREATE TABLE IF NOT EXISTS sim_pnl (
@@ -103,6 +107,11 @@ CREATE TABLE IF NOT EXISTS missed_windows (
   side TEXT DEFAULT '',
   post_end INTEGER DEFAULT 0
 );
+
+-- signals 表随运行增长(29万+/数小时),无索引时 comeback 看板端点 N+1 全表扫描
+-- 导致 /api/comeback/trades 退化到几十秒、看板 fetch 超时空白。幂等创建,每次 init 安全。
+CREATE INDEX IF NOT EXISTS idx_signals_asset_side ON signals(asset, side, decision);
+CREATE INDEX IF NOT EXISTS idx_signals_decision_ts ON signals(decision, ts DESC);
 """
 
 def connect() -> sqlite3.Connection:
