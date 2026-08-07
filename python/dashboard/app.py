@@ -310,9 +310,10 @@ def comeback_stats():
     marker 去掉 CM 前缀即为 sim_pnl.strategy 列值。各自累计盈亏/胜率/笔数/最佳最差
     + 权益曲线(按 marker 分)。旧 A/B 历史数据(CMA/CMB)也按前缀归入对应 marker。
     """
-    # 6 路定义:(marker, sim_fills side 前缀)。baseline=CMA/CMAS;C 路=订单流门。
+    # 7 路定义:6 路 comeback 矩阵 + 策略 D(反方向深跌抄底,marker CMD)。
     LANES = [("CMA", "CMA"), ("CMAS", "CMAS"), ("CMCB", "CMCB"),
-             ("CMCE", "CMCE"), ("CMCBS", "CMCBS"), ("CMCES", "CMCES")]
+             ("CMCE", "CMCE"), ("CMCBS", "CMCBS"), ("CMCES", "CMCES"),
+             ("CMD", "CMD")]
     with db.connect() as conn:
         conn.row_factory = sqlite3.Row
         avg_thr = None
@@ -327,13 +328,12 @@ def comeback_stats():
 
         def lane_stats(marker: str, prefix: str):
             # 旧数据兼容:CMA_T*/CMB_T* -> 归 CMA/CMB;新数据 marker_T{tier}。
-            # SQL 只粗筛 CM%,marker 归属在 Python 侧用 split 精确判定 ——
-            # 不用 LIKE 前缀:CMA⊂CMAS、CMCB⊂CMCBS 会串味,且 SQLite LIKE 的 `_`
-            # 是单字符通配符,`CMA_T%` 会误匹配。
+            # marker 归属在 Python 侧精确判定:CMA/CMAS/CMCB/... 用 split('_T')[0];
+            # CMD 是裸 marker(无 _T 后缀)直接相等。CM% 粗筛覆盖 comeback,CMD 单独 OR。
             fills = [f for f in conn.execute(
                 "SELECT asset, price, size, underlying, side FROM sim_fills "
-                "WHERE side LIKE 'CM%'"
-            ).fetchall() if (f["side"] or "").split("_T")[0] == marker]
+                "WHERE side LIKE 'CM%' OR side = 'CMD'"
+            ).fetchall() if (f["side"] or "") == marker or (f["side"] or "").split("_T")[0] == marker]
             settled_pnl = 0.0
             wins = losses = open_n = 0
             best = worst = 0.0
@@ -398,7 +398,7 @@ def comeback_gates():
       CMB_SKIP_TWAP_UNAVAIL — 策略B TWAP 服务不可达
     返回 A/B 各自成交数 + 门控计数 + 最近 TWAP 拦截明细。
     """
-    MARKERS = ["CMA", "CMAS", "CMCB", "CMCE", "CMCBS", "CMCES"]
+    MARKERS = ["CMA", "CMAS", "CMCB", "CMCE", "CMCBS", "CMCES", "CMD"]
     try:
         with db.connect() as conn:
             conn.row_factory = sqlite3.Row

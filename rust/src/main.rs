@@ -938,6 +938,22 @@ async fn main() -> Result<()> {
         }
     }
 
+    // 策略 D(反方向深跌抄底):comeback WON → 该品种激活 N 期 down 抄底窗口。
+    // won_countdown[underlying] = 剩余期数;cmd_trig 幂等(一产品一周期一单)。
+    let mut won_countdown: HashMap<String, u8> = HashMap::new();
+    let mut cmd_trig: HashSet<(i64, String)> = HashSet::new();
+    // 启动恢复:已有 CMD fill 的 (window_end, underlying) 标记已触发(防重启重复下单)。
+    if let Ok(rows) = store.recent_comeback_fills_today() {
+        for fill in rows {
+            if marker_prefix(&fill.2) == "CMD" {
+                cmd_trig.insert((fill.0, fill.1));
+            }
+        }
+    }
+    let sd_cfg = &cfg.strategy_d;
+    tracing::info!("strategy_d: enabled={} max_ask={} shares={} periods={}",
+                   sd_cfg.enabled, sd_cfg.max_ask, sd_cfg.shares, sd_cfg.periods);
+
     let mut ref_captured_at: HashMap<String, i64> = HashMap::new(); // asset -> 基准价捕获时刻
     // (underlying, start_ts) -> (ref_price, captured_at):同一窗口 up/down 两 asset 共享同一
     // 基准价与捕获时刻(否则各自在略有不同的时刻 capture,方向基线不一致)。见 Book 分支。
@@ -1087,8 +1103,79 @@ async fn main() -> Result<()> {
                     mid_bufs.entry(asset_id.clone())
                         .or_insert_with(|| orderflow::MidRingBuffer::new(cfg.orderflow.mid_window))
                         .push(mid);
-                    // (3) 止血:只买 up。down 方向仅 update_lowest(阈值需 winner 视角)不交易。
+                    // (3) 止血:只买 up。down 方向仅 update_lowest(阈值需 winner 视角)不交易,
+                    //     但策略 D 例外:comeback WON 后的 N 期窗口内,down 跌入深跌区(<=max_ask)
+                    //     时买 down shares 股(赌盈利后反方向过度抛售的反弹)。
                     if side != "up" {
+                        if sd_cfg.enabled {
+                            let combo_d = (w.end_ts, w.underlying.clone());
+                            let active = won_countdown.get(&w.underlying).copied().unwrap_or(0);
+                            if active > 0 && ask > 0.0 && ask <= sd_cfg.max_ask
+                               && !cmd_trig.contains(&combo_d) && trading_enabled
+                            {
+                                // 买 down shares 股(固定股数,与股数档一致)。
+                                let shares = sd_cfg.shares as f64;
+                                match pb.place_buy(&asset_id, &cond, shares, ask, book.best_ask_size).await {
+                                    Ok(f) => {
+                                        // ≥5 股约束(实盘最小手数):深度不足 <5 → 撤单回滚。
+                                        if f.size < 5.0 {
+                                            pb.set_cash(pb.cash() + f.size * f.price);
+                                            tracing::debug!(
+                                                "strategy_d 撤单 {u} {sh:.2}sh@{p:.3} < 5 股",
+                                                u = w.underlying, sh = f.size, p = f.price,
+                                            );
+                                            let _ = Store::record_signal_conn(
+                                                &store.conn, now, &cond, &asset_id, "CMD",
+                                                f.price, book.cum_bid_depth, book.cum_ask_depth,
+                                                "CMD_SKIP", &format!("成交{:.0}股<5(深度不足)", f.size),
+                                                &w.underlying, w.minutes,
+                                            );
+                                        } else {
+                                            let fill = Fill {
+                                                ts: f.ts, condition_id: cond.clone(), asset: asset_id.clone(),
+                                                side: "CMD".to_string(), size: f.size, price: f.price,
+                                                outcome: side.clone(), window_end_ts: w.end_ts,
+                                                underlying: w.underlying.clone(), minutes: w.minutes,
+                                            };
+                                            match store.transaction(|conn| {
+                                                Store::insert_fill_conn(conn, &fill)?;
+                                                Store::upsert_position_conn(conn, &cond, &asset_id, "CMD",
+                                                                            f.size, f.price, "OPEN", f.ts, 0)?;
+                                                Ok(())
+                                            }) {
+                                                Ok(()) => {
+                                                    cmd_trig.insert(combo_d.clone());
+                                                    bought.entry(asset_id.clone())
+                                                        .or_insert_with(Vec::new)
+                                                        .push((f.size, f.price, f.ts, "CMD".to_string()));
+                                                    tracing::info!(
+                                                        "strategy_d BUY down {:.2}sh@{:.3} {} end={} win_left={} cash={:.2}",
+                                                        f.size, f.price, w.underlying, w.end_ts, active, pb.cash(),
+                                                    );
+                                                }
+                                                Err(e) => tracing::warn!("strategy_d buy writes failed (rolled back): {e}"),
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("strategy_d place_buy failed: {e}");
+                                        let _ = Store::record_signal_conn(
+                                            &store.conn, now, &cond, &asset_id, "CMD",
+                                            ask, book.cum_bid_depth, book.cum_ask_depth,
+                                            "CMD_SKIP", "place_buy失败", &w.underlying, w.minutes,
+                                        );
+                                    }
+                                }
+                            } else if active > 0 && ask > sd_cfg.max_ask {
+                                // 窗口激活但 down 未跌入深跌区 → 记 skip(诊断用,限频避免刷屏)。
+                                let _ = Store::record_signal_conn(
+                                    &store.conn, now, &cond, &asset_id, "CMD",
+                                    ask, book.cum_bid_depth, book.cum_ask_depth,
+                                    "CMD_SKIP", &format!("down ask={:.3}>max_ask(未深跌)", ask),
+                                    &w.underlying, w.minutes,
+                                );
+                            }
+                        }
                         continue;
                     }
                     // (4) 阈值读取(动态 p15)。
@@ -1459,8 +1546,28 @@ async fn main() -> Result<()> {
                         // sim_pnl 写 strategy=marker(CMA/CMAS/...);sim_positions 的 side 写 marker_T。
                         // redeem 触发在事务外执行(见下方),事务内只做 DB 写。
                         let cond_for_redeem = asset_to_ctx.get(asset_id).map(|(cond, _, _)| cond.clone());
-                        // strategy 列值:marker(CMA 等);若 tag 是恢复兜底 "A"/非 CM → 用 "A"。
-                        let strat = if matrix::ALL_MARKERS.contains(&tag.as_str()) { tag.as_str() } else { "A" };
+                        // strategy 列值:marker(CMA/CMAS/CMCB/CMCE/CMCBS/CMCES/CMD);恢复兜底/非 CM → "A"。
+                        let strat = if matrix::ALL_MARKERS.contains(&tag.as_str()) || tag == "CMD" {
+                            tag.as_str()
+                        } else { "A" };
+                        // 策略 D countdown 维护:comeback(非 CMD)WON → 该品种重置 periods;
+                        // 否则(任何 LOST,或 CMD 结算)若窗口激活则消耗一期。
+                        if sd_cfg.enabled {
+                            if let Some((_, w, _)) = asset_to_ctx.get(asset_id) {
+                                if strat != "CMD" && won {
+                                    let u = &w.underlying;
+                                    won_countdown.insert(u.clone(), sd_cfg.periods);
+                                    tracing::info!("strategy_d: {} WON -> activate {} periods", u, sd_cfg.periods);
+                                } else if strat != "CMD" && !won {
+                                    // comeback LOST:若该品种窗口激活,消耗一期
+                                    let u = &w.underlying;
+                                    if let Some(c) = won_countdown.get_mut(u) {
+                                        if *c > 0 { *c -= 1; }
+                                    }
+                                }
+                                // CMD 结算不影响 countdown(它本身是 countdown 触发的产物)
+                            }
+                        }
                         let write_res = store.transaction(|conn| {
                             Store::record_pnl_conn(conn, now, pnl, equity, strat)?;
                             // risk 快照仅存 risk_a(daily_stop=0 非阻塞)。

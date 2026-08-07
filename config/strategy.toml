@@ -44,3 +44,11 @@ theta_depth = 1.5   # cum_bid/cum_ask > 1.5 视为买盘支撑
 n_levels = 5
 mid_window = 10
 mid_eps = 0.0
+
+[strategy_d]
+# 策略 D(反方向深跌抄底):comeback 任一路 WON(买 up 赢)→ 该品种激活 5 期窗口,
+# 期内 down best_ask <= max_ask 时买 down 5 股。赌盈利后市场反转 + 反方向过度抛售反弹。
+enabled = true
+max_ask = 0.1     # down 深跌区上限(0 < ask <= 0.1 才买)
+shares = 5        # 固定 5 股(实盘最小手数)
+periods = 5       # 盈利后激活的期数窗口

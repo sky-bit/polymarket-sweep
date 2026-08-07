@@ -91,7 +91,7 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
   border-radius:10px; overflow:hidden; margin-bottom:18px;
   display:flex; flex-direction:column; gap:1px;
 }
-.cmp-row{display:grid; grid-template-columns:1.1fr 1fr 1fr 1fr 1fr 1fr 1fr; gap:1px; background:var(--line)}
+.cmp-row{display:grid; grid-template-columns:1.0fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr; gap:1px; background:var(--line)}
 .cmp-cell{background:var(--panel); padding:11px 12px; min-width:0; font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:15px; font-weight:600; white-space:nowrap}
 .cmp-cell.label, .cmp-cell .cmp-label{text-align:left}
 .cmp-row .cmp-label{font-family:var(--sans); font-size:10px; letter-spacing:.16em; color:var(--muted); text-transform:uppercase; font-weight:600}
@@ -102,7 +102,7 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
 .cmp-cell.neg{color:var(--loss); text-shadow:0 0 10px var(--lossGlow)}
 .cmp-cell.dim{color:var(--muted)}
 .cmp-cell.violet{color:var(--violet); text-shadow:0 0 10px var(--violetGlow)}
-.cmp-cell.cmp-span{grid-column:span 6; text-align:left; color:var(--violet); text-shadow:0 0 10px var(--violetGlow); font-size:16px}
+.cmp-cell.cmp-span{grid-column:span 7; text-align:left; color:var(--violet); text-shadow:0 0 10px var(--violetGlow); font-size:16px}
 .cmp-head-sub{font-family:var(--sans); font-size:9px; font-weight:500; color:var(--muted); opacity:.85; margin-top:3px; letter-spacing:.02em; text-transform:none; white-space:nowrap}
 .cmp-sub{font-size:11px; color:var(--muted); font-weight:400; margin-top:3px; font-family:var(--sans); letter-spacing:.04em}
 
@@ -227,7 +227,8 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell">CMCE<div class="cmp-head-sub">订单流·ETH·USDC</div></div>
     <div class="cmp-cell">CMCBS<div class="cmp-head-sub">订单流·BTC·股数</div></div>
     <div class="cmp-cell">CMCES<div class="cmp-head-sub">订单流·ETH·股数</div></div>
-  </div>
+
+    <div class="cmp-cell">CMD<div class="cmp-head-sub">策略D·反向</div></div>  </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">累计盈亏 USDC</div>
     <div class="cmp-cell" id="kPnl-CMA">-</div>
@@ -236,6 +237,7 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kPnl-CMCE">-</div>
     <div class="cmp-cell" id="kPnl-CMCBS">-</div>
     <div class="cmp-cell" id="kPnl-CMCES">-</div>
+    <div class="cmp-cell" id="kPnl-CMD">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">胜率</div>
@@ -245,6 +247,7 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kWin-CMCE">-</div>
     <div class="cmp-cell" id="kWin-CMCBS">-</div>
     <div class="cmp-cell" id="kWin-CMCES">-</div>
+    <div class="cmp-cell" id="kWin-CMD">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">已结算 / 持仓</div>
@@ -254,6 +257,7 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kSet-CMCE">-</div>
     <div class="cmp-cell" id="kSet-CMCBS">-</div>
     <div class="cmp-cell" id="kSet-CMCES">-</div>
+    <div class="cmp-cell" id="kSet-CMD">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">最佳 / 最差</div>
@@ -263,6 +267,7 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kBest-CMCE">-</div>
     <div class="cmp-cell" id="kBest-CMCBS">-</div>
     <div class="cmp-cell" id="kBest-CMCES">-</div>
+    <div class="cmp-cell" id="kBest-CMD">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">阈值 · P15/N50</div>

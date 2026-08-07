@@ -13,6 +13,8 @@ pub struct Config {
     pub comeback: Comeback,
     #[serde(default)]
     pub orderflow: OrderFlow,
+    #[serde(default)]
+    pub strategy_d: StrategyD,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -106,6 +108,33 @@ impl Default for OrderFlow {
             enabled: default_of_enabled(), theta_depth: default_of_theta(),
             n_levels: default_of_nlevels(), mid_window: default_of_midwin(),
             mid_eps: default_of_mideps(),
+        }
+    }
+}
+
+/// 策略 D(反方向深跌抄底):comeback 任一路 WON(买 up 赢)→ 该品种激活 N 期窗口,
+/// 期内 down token best_ask <= max_ask 时买 down `shares` 股。赌盈利后市场反转 +
+/// 反方向被过度抛售至深跌区的高赔率反弹。
+#[derive(Debug, Clone, Deserialize)]
+pub struct StrategyD {
+    #[serde(default = "default_sd_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_sd_max_ask")]
+    pub max_ask: f64,    // down best_ask <= 此值才买(深跌区上限)
+    #[serde(default = "default_sd_shares")]
+    pub shares: u32,     // 固定股数
+    #[serde(default = "default_sd_periods")]
+    pub periods: u8,     // 盈利后激活的期数窗口
+}
+fn default_sd_enabled() -> bool { true }
+fn default_sd_max_ask() -> f64 { 0.1 }
+fn default_sd_shares() -> u32 { 5 }
+fn default_sd_periods() -> u8 { 5 }
+impl Default for StrategyD {
+    fn default() -> Self {
+        Self {
+            enabled: default_sd_enabled(), max_ask: default_sd_max_ask(),
+            shares: default_sd_shares(), periods: default_sd_periods(),
         }
     }
 }
