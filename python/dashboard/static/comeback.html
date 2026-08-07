@@ -349,7 +349,9 @@ function fmtUsd(n){ if(n==null||isNaN(n)) return '-'; var s = Math.abs(n).toFixe
 function fmtPct(n){ if(n==null||isNaN(n)) return '-'; return (n*100).toFixed(1)+'%'; }
 function fmtPrice(n){ if(n==null||isNaN(n)) return '-'; return n.toFixed(3); }
 function fmtClock(ts){ if(!ts) return '-'; var d=new Date(ts*1000); return d.toTimeString().slice(0,8); }
-function esc(s){ return String(s==null?'':s).replace(/[&<>]/g,function(c){return c=='&'?'&amp;':'<';}); }
+function esc(s){ return String(s==null?'':s).replace(/[&<>]/g,function(c){
+  return c==='&' ? '&amp;' : (c==='<' ? '&lt;' : '&gt;');
+}); }
 
 var LANES = [
   {m:'CMA',  color:'#9CA3AF', dash:false, label:'CMA · baseline·USDC', name:'纯comeback · 全品种 · USDC档'},
