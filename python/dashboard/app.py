@@ -277,7 +277,8 @@ def comeback_trades():
             cost = (b["price"] or 0.0) * (b["size"] or 0.0)
             ret = (pnl / cost) if (pnl is not None and cost > 0) else None
             tp = thr.get(b["underlying"], (None, None))
-            strategy = "A" if b["tier"].startswith("CMA") else "B"
+            # marker = side 去掉 _T{tier} 后缀(如 CMA_T2 -> CMA);旧数据 CMB 归 CMB(已删策略,仅历史)。
+            strategy = (b["tier"] or "").split("_T")[0]
             out.append({
                 "signal_ts": b["ts"],
                 "strategy": strategy,
@@ -301,11 +302,14 @@ def comeback_trades():
 
 @app.get("/api/comeback/stats")
 def comeback_stats():
-    """Comeback 顶部 KPI:双策略 A/B 分项。
+    """Comeback 顶部 KPI:6 路策略矩阵分项(CMA/CMAS/CMCB/CMCE/CMCBS/CMCES)。
 
-    A = 纯 comeback(CMA_T* fills),B = comeback+TWAP(CMB_T* fills)。
-    各自累计盈亏/胜率/笔数/最佳最差 + 权益曲线(按策略分)。
+    marker 去掉 CM 前缀即为 sim_pnl.strategy 列值。各自累计盈亏/胜率/笔数/最佳最差
+    + 权益曲线(按 marker 分)。旧 A/B 历史数据(CMA/CMB)也按前缀归入对应 marker。
     """
+    # 6 路定义:(marker, sim_fills side 前缀)。baseline=CMA/CMAS;C 路=订单流门。
+    LANES = [("CMA", "CMA"), ("CMAS", "CMAS"), ("CMCB", "CMCB"),
+             ("CMCE", "CMCE"), ("CMCBS", "CMCBS"), ("CMCES", "CMCES")]
     with db.connect() as conn:
         conn.row_factory = sqlite3.Row
         avg_thr = None
@@ -318,7 +322,8 @@ def comeback_stats():
         except sqlite3.OperationalError:
             pass
 
-        def strat_stats(prefix: str):
+        def lane_stats(marker: str, prefix: str):
+            # 旧数据兼容:CMA_T*/CMB_T* -> 归 CMA/CMB;新数据 marker_T{tier}。
             fills = conn.execute(
                 "SELECT asset, price, size, underlying, side FROM sim_fills "
                 "WHERE side LIKE ?", [prefix + "_T%"],
@@ -328,12 +333,14 @@ def comeback_stats():
             best = worst = 0.0
             settled = []
             for f in fills:
-                prefix = (f["side"] or "").split("_T")[0] + "_T"
+                # SETTLE 的 side 写 marker(如 CMA_T),BUY 的 side 写 marker_T{tier}(如 CMA_T2)。
+                # 匹配前缀:取 marker(去 _T 后缀) + "_T"。
+                side_prefix = (f["side"] or "").split("_T")[0] + "_T"
                 s = conn.execute(
                     "SELECT reason, ts FROM signals "
                     "WHERE asset = ? AND side LIKE ? AND decision IN ('WON','LOST') "
                     "ORDER BY ts LIMIT 1",
-                    [f["asset"], prefix + "%"],
+                    [f["asset"], side_prefix + "%"],
                 ).fetchone()
                 if not s:
                     open_n += 1
@@ -368,8 +375,7 @@ def comeback_stats():
             }
 
         return {
-            "A": strat_stats("CMA"),
-            "B": strat_stats("CMB"),
+            "lanes": {marker: lane_stats(marker, prefix) for marker, prefix in LANES},
             "avg_threshold": avg_thr[0] if avg_thr else None,
             "avg_sample_size": avg_thr[1] if avg_thr else None,
         }
@@ -386,6 +392,7 @@ def comeback_gates():
       CMB_SKIP_TWAP_UNAVAIL — 策略B TWAP 服务不可达
     返回 A/B 各自成交数 + 门控计数 + 最近 TWAP 拦截明细。
     """
+    MARKERS = ["CMA", "CMAS", "CMCB", "CMCE", "CMCBS", "CMCES"]
     try:
         with db.connect() as conn:
             conn.row_factory = sqlite3.Row
@@ -395,26 +402,22 @@ def comeback_gates():
                 "WHERE decision LIKE 'CM%' GROUP BY decision"
             ):
                 counts[r["decision"]] = r["n"]
-            buy_a = conn.execute(
-                "SELECT COUNT(*) FROM sim_fills WHERE side LIKE 'CMA_T%'"
-            ).fetchone()[0]
-            buy_b = conn.execute(
-                "SELECT COUNT(*) FROM sim_fills WHERE side LIKE 'CMB_T%'"
-            ).fetchone()[0]
+            buys = {m: conn.execute(
+                "SELECT COUNT(*) FROM sim_fills WHERE side LIKE ?", [m + "_T%"]
+            ).fetchone()[0] for m in MARKERS}
             recent_gates = conn.execute(
-                "SELECT ts, underlying, side, book_price, chainlink_price AS twap30, "
-                "reference_price AS twap60, decision, reason "
+                "SELECT ts, underlying, side, book_price, chainlink_price AS cum_bid, "
+                "reference_price AS cum_ask, decision, reason "
                 "FROM signals WHERE decision LIKE 'CM%SKIP%' "
                 "ORDER BY ts DESC LIMIT 20"
             ).fetchall()
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc).lower():
-            return {"counts": {}, "buy_a": 0, "buy_b": 0, "recent": []}
+            return {"counts": {}, "buys": {m: 0 for m in MARKERS}, "recent": []}
         raise
     return {
         "counts": counts,
-        "buy_a": buy_a,
-        "buy_b": buy_b,
+        "buys": buys,
         "recent": [dict(r) for r in recent_gates],
     }
 

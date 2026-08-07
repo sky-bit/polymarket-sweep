@@ -91,8 +91,8 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
   border-radius:10px; overflow:hidden; margin-bottom:18px;
   display:flex; flex-direction:column; gap:1px;
 }
-.cmp-row{display:grid; grid-template-columns:1.2fr 1fr 1fr; gap:1px; background:var(--line)}
-.cmp-cell{background:var(--panel); padding:13px 18px; min-width:0; font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:18px; font-weight:600; white-space:nowrap}
+.cmp-row{display:grid; grid-template-columns:1.1fr 1fr 1fr 1fr 1fr 1fr 1fr; gap:1px; background:var(--line)}
+.cmp-cell{background:var(--panel); padding:11px 12px; min-width:0; font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:15px; font-weight:600; white-space:nowrap}
 .cmp-cell.label, .cmp-cell .cmp-label{text-align:left}
 .cmp-row .cmp-label{font-family:var(--sans); font-size:10px; letter-spacing:.16em; color:var(--muted); text-transform:uppercase; font-weight:600}
 .cmp-head .cmp-cell{font-family:var(--sans); font-size:11px; letter-spacing:.14em; color:var(--muted); text-transform:uppercase; font-weight:700; background:var(--panel2)}
@@ -102,7 +102,7 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
 .cmp-cell.neg{color:var(--loss); text-shadow:0 0 10px var(--lossGlow)}
 .cmp-cell.dim{color:var(--muted)}
 .cmp-cell.violet{color:var(--violet); text-shadow:0 0 10px var(--violetGlow)}
-.cmp-cell.cmp-span{grid-column:span 2; text-align:left; color:var(--violet); text-shadow:0 0 10px var(--violetGlow); font-size:16px}
+.cmp-cell.cmp-span{grid-column:span 6; text-align:left; color:var(--violet); text-shadow:0 0 10px var(--violetGlow); font-size:16px}
 .cmp-sub{font-size:11px; color:var(--muted); font-weight:400; margin-top:3px; font-family:var(--sans); letter-spacing:.04em}
 
 /* chart panel */
@@ -215,39 +215,58 @@ td.dim{color:var(--muted)}
   </div>
 </div>
 
-<!-- HERO KPI:双策略 A/B 对比 -->
+<!-- HERO KPI:6 路策略矩阵对比 -->
 <div class="cmp">
   <div class="cmp-row cmp-head">
-    <div class="cmp-cell cmp-label">策略对比</div>
-    <div class="cmp-cell">A · 纯 comeback</div>
-    <div class="cmp-cell">B · +TWAP 反转</div>
+    <div class="cmp-cell cmp-label">策略矩阵</div>
+    <div class="cmp-cell">CMA·base·U</div>
+    <div class="cmp-cell">CMAS·base·股</div>
+    <div class="cmp-cell">CMCB·BTC·U</div>
+    <div class="cmp-cell">CMCE·ETH·U</div>
+    <div class="cmp-cell">CMCBS·BTC·股</div>
+    <div class="cmp-cell">CMCES·ETH·股</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">累计盈亏 USDC</div>
-    <div class="cmp-cell" id="kPnlA">—</div>
-    <div class="cmp-cell" id="kPnlB">—</div>
+    <div class="cmp-cell" id="kPnl-CMA">-</div>
+    <div class="cmp-cell" id="kPnl-CMAS">-</div>
+    <div class="cmp-cell" id="kPnl-CMCB">-</div>
+    <div class="cmp-cell" id="kPnl-CMCE">-</div>
+    <div class="cmp-cell" id="kPnl-CMCBS">-</div>
+    <div class="cmp-cell" id="kPnl-CMCES">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">胜率</div>
-    <div class="cmp-cell" id="kWinA">—</div>
-    <div class="cmp-cell" id="kWinB">—</div>
+    <div class="cmp-cell" id="kWin-CMA">-</div>
+    <div class="cmp-cell" id="kWin-CMAS">-</div>
+    <div class="cmp-cell" id="kWin-CMCB">-</div>
+    <div class="cmp-cell" id="kWin-CMCE">-</div>
+    <div class="cmp-cell" id="kWin-CMCBS">-</div>
+    <div class="cmp-cell" id="kWin-CMCES">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">已结算 / 持仓</div>
-    <div class="cmp-cell" id="kSetA">—</div>
-    <div class="cmp-cell" id="kSetB">—</div>
+    <div class="cmp-cell" id="kSet-CMA">-</div>
+    <div class="cmp-cell" id="kSet-CMAS">-</div>
+    <div class="cmp-cell" id="kSet-CMCB">-</div>
+    <div class="cmp-cell" id="kSet-CMCE">-</div>
+    <div class="cmp-cell" id="kSet-CMCBS">-</div>
+    <div class="cmp-cell" id="kSet-CMCES">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">最佳 / 最差</div>
-    <div class="cmp-cell" id="kBestA">—</div>
-    <div class="cmp-cell" id="kBestB">—</div>
+    <div class="cmp-cell" id="kBest-CMA">-</div>
+    <div class="cmp-cell" id="kBest-CMAS">-</div>
+    <div class="cmp-cell" id="kBest-CMCB">-</div>
+    <div class="cmp-cell" id="kBest-CMCE">-</div>
+    <div class="cmp-cell" id="kBest-CMCBS">-</div>
+    <div class="cmp-cell" id="kBest-CMCES">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">阈值 · P15/N50</div>
-    <div class="cmp-cell cmp-span" id="kThr" colspan="2">—</div>
+    <div class="cmp-cell cmp-span" id="kThr" colspan="6">-</div>
   </div>
 </div>
-
 <!-- EQUITY CURVE -->
 <div class="chart-panel">
   <div class="chart-head">
@@ -257,32 +276,32 @@ td.dim{color:var(--muted)}
   <div id="eqChart"></div>
 </div>
 
-<!-- TWAP GATE PANEL (第二策略:反转确认门) -->
+<!-- ORDERFLOW GATE PANEL (C 路:深度失衡 + 中间价动量反转门) -->
 <div class="gate-panel">
   <div class="gate-head">
-    <h2>TWAP 反转门 · 第二策略</h2>
-    <span class="gate-sub" id="gateSub">twap30 朝下注方向走才放行 · fail-closed</span>
+    <h2>订单流反转门 · C 路策略</h2>
+    <span class="gate-sub" id="gateSub">深度失衡 + 中间价动量两条件 AND · fail-closed</span>
   </div>
   <div class="gate-body">
     <div class="gkpi">
-      <span class="gkpi-label">成交 A / B</span>
+      <span class="gkpi-label">C 路成交 (CB/CE/CBS/CES)</span>
       <span class="gkpi-val teal" id="gBuy">0</span>
-      <span class="gkpi-sub">CMA_BUY / CMB_BUY</span>
+      <span class="gkpi-sub">CMCB/CMCE/CMCBS/CMCES</span>
     </div>
     <div class="gkpi">
-      <span class="gkpi-label">B 拦截 · 反转未确认</span>
-      <span class="gkpi-val violet" id="gSkipTwap">0</span>
-      <span class="gkpi-sub">CMB_SKIP_TWAP</span>
-    </div>
-    <div class="gkpi">
-      <span class="gkpi-label">B 拦截 · 服务不可达</span>
-      <span class="gkpi-val loss" id="gUnavail">0</span>
-      <span class="gkpi-sub">CMB_SKIP_TWAP_UNAVAIL</span>
+      <span class="gkpi-label">C 路拦截 · 订单流未确认</span>
+      <span class="gkpi-val violet" id="gSkipOf">0</span>
+      <span class="gkpi-sub">CMC*_SKIP(深度/动量不足)</span>
     </div>
     <div class="gkpi">
       <span class="gkpi-label">未到价 · 跳过</span>
       <span class="gkpi-val dim" id="gSkip">0</span>
-      <span class="gkpi-sub">CM_SKIP(两策略共享)</span>
+      <span class="gkpi-sub">CM_SKIP(6 路共享)</span>
+    </div>
+    <div class="gkpi">
+      <span class="gkpi-label">baseline 成交</span>
+      <span class="gkpi-val dim" id="gBase">0</span>
+      <span class="gkpi-sub">CMA/CMAS(无门对照)</span>
     </div>
   </div>
   <div class="gate-recent" id="gateRecent">
@@ -299,7 +318,7 @@ td.dim{color:var(--muted)}
   <div class="tbl-wrap">
     <table>
       <thead><tr>
-        <th>策略</th>
+        <th>marker</th>
         <th>信号时间</th>
         <th>品种</th>
         <th>入场价</th>
@@ -324,11 +343,20 @@ td.dim{color:var(--muted)}
 (function(){
 'use strict';
 var $ = function(id){ return document.getElementById(id); };
-function fmtUsd(n){ if(n==null||isNaN(n)) return '—'; var s = Math.abs(n).toFixed(2); return (n<0?'-':'+')+s; }
-function fmtPct(n){ if(n==null||isNaN(n)) return '—'; return (n*100).toFixed(1)+'%'; }
-function fmtPrice(n){ if(n==null||isNaN(n)) return '—'; return n.toFixed(3); }
-function fmtClock(ts){ if(!ts) return '—'; var d=new Date(ts*1000); return d.toTimeString().slice(0,8); }
+function fmtUsd(n){ if(n==null||isNaN(n)) return '-'; var s = Math.abs(n).toFixed(2); return (n<0?'-':'+')+s; }
+function fmtPct(n){ if(n==null||isNaN(n)) return '-'; return (n*100).toFixed(1)+'%'; }
+function fmtPrice(n){ if(n==null||isNaN(n)) return '-'; return n.toFixed(3); }
+function fmtClock(ts){ if(!ts) return '-'; var d=new Date(ts*1000); return d.toTimeString().slice(0,8); }
 function esc(s){ return String(s==null?'':s).replace(/[&<>]/g,function(c){return c=='&'?'&amp;':'<';}); }
+
+var LANES = [
+  {m:'CMA',  color:'#9CA3AF', dash:false, label:'CMA · baseline·USDC'},
+  {m:'CMAS', color:'#6B7280', dash:true,  label:'CMAS · baseline·股数'},
+  {m:'CMCB', color:'#60A5FA', dash:false, label:'CMCB · BTC·USDC'},
+  {m:'CMCE', color:'#34D399', dash:false, label:'CMCE · ETH·USDC'},
+  {m:'CMCBS',color:'#3B82F6', dash:true,  label:'CMCBS · BTC·股数'},
+  {m:'CMCES',color:'#10B981', dash:true,  label:'CMCES · ETH·股数'}
+];
 
 async function getJSON(url){
   var res = await fetch(url, {cache:'no-store'});
@@ -337,49 +365,44 @@ async function getJSON(url){
 }
 
 function renderHero(stats){
-  // stats = {A:{...}, B:{...}, avg_threshold, avg_sample_size}
-  function fill(tag, s){
-    var pnl = s.cumulative_pnl;
-    var e = $('kPnl'+tag); e.textContent = (pnl>=0?'+':'') + pnl.toFixed(2);
-    e.className = 'cmp-cell ' + (pnl>0?'pos':(pnl<0?'neg':'dim'));
-    var wr = s.win_rate;
-    var w = $('kWin'+tag); w.textContent = (wr*100).toFixed(1)+'%';
-    w.className = 'cmp-cell ' + (wr>=0.5?'pos':(wr>0?'dim':'neg'));
-    var st = $('kSet'+tag); st.textContent = s.settled + ' / ' + s.open;
-    st.className = 'cmp-cell dim';
-    var be = $('kBest'+tag); be.textContent = '+' + s.best_pnl.toFixed(2) + ' / ' + s.worst_pnl.toFixed(2);
-    be.className = 'cmp-cell ' + (s.best_pnl>0?'pos':'dim');
-  }
-  fill('A', stats.A || {});
-  fill('B', stats.B || {});
-  var thr = stats.avg_threshold!=null ? fmtPrice(stats.avg_threshold) : '—';
+  var lanes = stats.lanes || {};
+  LANES.forEach(function(L){
+    var s = lanes[L.m] || {};
+    var pnl = s.cumulative_pnl || 0;
+    var pe = $('kPnl-'+L.m); if(pe){ pe.textContent = (pnl>=0?'+':'') + pnl.toFixed(2); pe.className = 'cmp-cell ' + (pnl>0?'pos':(pnl<0?'neg':'dim')); }
+    var wr = s.win_rate || 0;
+    var we = $('kWin-'+L.m); if(we){ we.textContent = (wr*100).toFixed(1)+'%'; we.className = 'cmp-cell ' + (wr>=0.5?'pos':(wr>0?'dim':'neg')); }
+    var st = $('kSet-'+L.m); if(st){ st.textContent = (s.settled||0) + ' / ' + (s.open||0); st.className = 'cmp-cell dim'; }
+    var be = $('kBest-'+L.m); if(be){ be.textContent = '+' + (s.best_pnl||0).toFixed(2) + ' / ' + (s.worst_pnl||0).toFixed(2); be.className = 'cmp-cell ' + ((s.best_pnl||0)>0?'pos':'dim'); }
+  });
+  var thr = stats.avg_threshold!=null ? fmtPrice(stats.avg_threshold) : '-';
   $('kThr').textContent = thr + ' · N=' + (stats.avg_sample_size||0);
   $('kThr').className = 'cmp-cell cmp-span' + (stats.avg_threshold!=null?' violet':' dim');
 }
 
 function renderTrades(data){
   var list = data && Array.isArray(data.trades) ? data.trades : [];
-  $('tblSub').textContent = list.length + ' 笔 · 策略 / 信号时间 / 入场价 / 阈值 / 下注额 / 份数 / 方向 / 获胜方 / 盈亏 / 收益率 / 状态';
-  if(!list.length){ $('tbody').innerHTML = '<tr><td colspan="12" class="empty">暂无 comeback 触发 — best_ask 跌破阈值后写入</td></tr>'; return; }
+  $('tblSub').textContent = list.length + ' 笔 · marker / 信号时间 / 品种 / 入场价 / 阈值 / 下注额 / 份数 / 方向 / 获胜方 / 盈亏 / 收益率 / 状态';
+  if(!list.length){ $('tbody').innerHTML = '<tr><td colspan="12" class="empty">暂无 comeback 触发 - best_ask 跌破阈值后写入</td></tr>'; return; }
   var html = '';
   for(var i=0;i<list.length;i++){
     var t = list[i];
     var pnlCls = t.pnl==null ? 'dim' : (t.pnl>=0?'r-pos':'r-neg');
-    var pnlTxt = t.pnl==null ? '—' : ((t.pnl>=0?'+':'')+t.pnl.toFixed(2));
-    var retTxt = t.return_pct==null ? '—' : fmtPct(t.return_pct);
+    var pnlTxt = t.pnl==null ? '-' : ((t.pnl>=0?'+':'')+t.pnl.toFixed(2));
+    var retTxt = t.return_pct==null ? '-' : fmtPct(t.return_pct);
     var dirCls = 'dir ' + (t.direction||'').toLowerCase();
-    var dirTxt = (t.direction||'—').toUpperCase();
+    var dirTxt = (t.direction||'-').toUpperCase();
     var statusCls = t.status==='WON'?'won':(t.status==='LOST'?'lost':'open');
-    var winnerTxt = t.winner_side ? t.winner_side.toUpperCase() : '—';
-    var stratCls = t.strategy==='A' ? 'tag open' : 'tag won';
+    var winnerTxt = t.winner_side ? t.winner_side.toUpperCase() : '-';
+    var stratCls = t.strategy && t.strategy.indexOf('CMC')===0 ? 'tag won' : 'tag open';
     html += '<tr>'
       + '<td><span class="'+stratCls+'">'+esc(t.strategy)+'</span></td>'
       + '<td>' + fmtClock(t.signal_ts) + '</td>'
       + '<td class="prod">' + esc(t.underlying) + '</td>'
       + '<td>' + fmtPrice(t.entry_price) + '</td>'
       + '<td class="dim">' + fmtPrice(t.threshold) + '</td>'
-      + '<td>' + (t.stake_usdc!=null ? t.stake_usdc.toFixed(2) : '—') + '</td>'
-      + '<td>' + (t.size!=null ? t.size : '—') + '</td>'
+      + '<td>' + (t.stake_usdc!=null ? t.stake_usdc.toFixed(2) : '-') + '</td>'
+      + '<td>' + (t.size!=null ? t.size : '-') + '</td>'
       + '<td><span class="'+dirCls+'">'+dirTxt+'</span></td>'
       + '<td class="dim">' + winnerTxt + '</td>'
       + '<td class="'+pnlCls+'">'+pnlTxt+'</td>'
@@ -392,60 +415,64 @@ function renderTrades(data){
 
 var eqChart = null;
 function renderEq(stats){
-  // 双策略权益曲线:A(teal) vs B(violet)
-  var pa = (stats.A && stats.A.equity_curve) || [];
-  var pb = (stats.B && stats.B.equity_curve) || [];
+  var lanes = stats.lanes || {};
   if(!eqChart){
     eqChart = echarts.init($('eqChart'));
     window.addEventListener('resize', function(){ eqChart && eqChart.resize(); });
   }
   var xs = [], set = {};
-  pa.forEach(function(p){ xs.push(p.ts); set[p.ts]=1; });
-  pb.forEach(function(p){ if(!set[p.ts]){ xs.push(p.ts); set[p.ts]=1; } });
+  LANES.forEach(function(L){
+    var pts = (lanes[L.m] && lanes[L.m].equity_curve) || [];
+    pts.forEach(function(p){ if(!set[p.ts]){ set[p.ts]=1; xs.push(p.ts); } });
+  });
   xs.sort(function(a,b){return a-b;});
-  function series(pts, color, name){
+  function buildSeries(L){
+    var pts = (lanes[L.m] && lanes[L.m].equity_curve) || [];
     var m = {}; pts.forEach(function(p){ m[p.ts]=p.cumulative; });
     var prev = null;
     var data = xs.map(function(t){ if(m[t]!=null) prev=m[t]; return prev; });
-    return { name:name, type:'line', data:data, smooth:true, showSymbol:false,
-      lineStyle:{color:color, width:2, shadowColor:color, shadowBlur:8},
-      areaStyle:{color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:color.replace('rgb','rgba').replace(')',',0.22)')},{offset:1,color:color.replace('rgb','rgba').replace(')',',0)')}])}
+    return { name:L.label, type:'line', data:data, smooth:true, showSymbol:false,
+      lineStyle:{color:L.color, width:2, type:L.dash?'dashed':'solid', shadowColor:L.color, shadowBlur:6},
+      areaStyle:L.dash?null:{color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:L.color+'38'},{offset:1,color:L.color+'00'}])}
     };
   }
+  var series = LANES.map(buildSeries);
+  series.push({type:'line', data:[], markLine:{symbol:'none', silent:true, lineStyle:{color:'#8B93A7', type:'dashed', width:1}, data:[{yAxis:0}]}});
   eqChart.setOption({
-    color:['#5FD4C8','#A78BFA'],
-    grid:{left:54, right:20, top:30, bottom:30},
-    legend:{data:['A · 纯comeback','B · +TWAP'], textStyle:{color:'#8B93A7', fontSize:11}, top:4},
+    color:LANES.map(function(L){return L.color;}),
+    grid:{left:54, right:20, top:34, bottom:30},
+    legend:{data:LANES.map(function(L){return L.label;}), textStyle:{color:'#8B93A7', fontSize:10}, top:4, type:'scroll'},
     tooltip:{trigger:'axis', backgroundColor:'#1B2330', borderColor:'#232C3C', textStyle:{color:'#E7EAF2', fontFamily:'SF Mono,monospace'}},
     xAxis:{type:'category', data:xs, axisLabel:{color:'#8B93A7', fontSize:10, formatter:function(v){return fmtClock(v);}}, axisLine:{lineStyle:{color:'#232C3C'}}, axisTick:{show:false}, splitLine:{show:false}},
     yAxis:{type:'value', axisLabel:{color:'#8B93A7', fontSize:10, formatter:function(v){return v.toFixed(2);}}, axisLine:{show:false}, splitLine:{lineStyle:{color:'#232C3C', type:'dashed'}}},
-    series:[series(pa,'#5FD4C8','A · 纯comeback'), series(pb,'#A78BFA','B · +TWAP'),
-      {type:'line', data:[], markLine:{symbol:'none', silent:true, lineStyle:{color:'#8B93A7', type:'dashed', width:1}, data:[{yAxis:0}]}}]
-  });
+    series:series
+  }, true);
 }
 
 function renderGates(data){
   var c = data && data.counts ? data.counts : {};
-  $('gBuy').textContent = ((data&&data.buy_a)||0) + ' / ' + ((data&&data.buy_b)||0);
-  $('gSkipTwap').textContent = c['CMB_SKIP_TWAP'] || 0;
-  $('gUnavail').textContent = c['CMB_SKIP_TWAP_UNAVAIL'] || 0;
+  var buys = (data && data.buys) || {};
+  var cbBuy = (buys['CMCB']||0), ceBuy = (buys['CMCE']||0);
+  var cbsBuy = (buys['CMCBS']||0), cesBuy = (buys['CMCES']||0);
+  $('gBuy').textContent = cbBuy + ' / ' + ceBuy + ' / ' + cbsBuy + ' / ' + cesBuy;
+  var ofSkip = (c['CMCB_SKIP']||0)+(c['CMCE_SKIP']||0)+(c['CMCBS_SKIP']||0)+(c['CMCES_SKIP']||0);
+  $('gSkipOf').textContent = ofSkip;
   $('gSkip').textContent = c['CM_SKIP'] || 0;
+  $('gBase').textContent = ((buys['CMA']||0) + (buys['CMAS']||0));
+  $('gateSub').textContent = 'C 路成交 ' + (cbBuy+ceBuy+cbsBuy+cesBuy) + ' · 订单流拦截 ' + ofSkip + ' · fail-closed';
   var recent = data && data.recent ? data.recent : [];
-  var total = (c['CM_SKIP']||0)+(c['CMB_SKIP_TWAP']||0)+(c['CMB_SKIP_TWAP_UNAVAIL']||0)+((data&&data.buy_a)||0)+((data&&data.buy_b)||0);
-  $('gateSub').textContent = total + ' 次决策 · A/B 成交 ' + ((data&&data.buy_a)||0) + '/' + ((data&&data.buy_b)||0) + ' · fail-closed';
   if(!recent.length){
-    $('gateRecent').innerHTML = '<div class="gr-row" style="color:var(--muted);justify-content:center">暂无 TWAP 拦截记录</div>';
+    $('gateRecent').innerHTML = '<div class="gr-row" style="color:var(--muted);justify-content:center">暂无订单流门拦截记录</div>';
     return;
   }
   var html = '';
   for(var i=0;i<recent.length;i++){
     var g = recent[i];
-    var tw = (g.twap30!=null && g.twap60!=null && g.twap30>0) ? ('tw30='+g.twap30.toFixed(2)+' tw60='+g.twap60.toFixed(2)) : '';
     html += '<div class="gr-row">'
       + '<span class="gr-time">'+fmtClock(g.ts)+'</span>'
       + '<span class="gr-prod">'+esc(g.underlying)+'</span>'
       + '<span class="gr-ask">'+fmtPrice(g.book_price)+'</span>'
-      + '<span class="gr-tw">'+tw+'</span>'
+      + '<span class="gr-tw">'+esc(g.side)+'</span>'
       + '<span class="gr-reason">'+esc(g.reason)+'</span>'
       + '</div>';
   }
@@ -477,5 +504,6 @@ load();
 setInterval(load, 10000);
 })();
 </script>
+
 </body>
 </html>
