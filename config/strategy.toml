@@ -1,14 +1,13 @@
 [market]
-underlyings = ["btc", "eth", "sol", "xrp"]
+# 下架 XRP/SOL:558 笔数据 XRP -$74 / SOL -$40(胜率 16%/18% 最差)。只留 BTC/ETH。
+underlyings = ["btc", "eth"]
 windows = ["5m"]
 
 [strategy]
-price_min = 0.99
+price_min = 0.97
 entry_window_s = 3
-# 实盘小账户:市价单,每笔 $1 USDC(不是股数!Polymarket BUY amount = USDC 名义额)。
-# 日亏停 $6(约 6 次 $1 亏损即停)。原回测参数 250/100 按 ~$10k 纸面权益校准,实盘必须缩。
+# comeback 模拟期:$1/单 USDC 档 + 股数档(≥5)。daily_stop=0 不设止损(纯观察)。
 max_size_per_window = 1
-# Task 6:comeback 模拟期不停摆(daily_stop=0 → rules.rs 的日停分支不触发)。
 daily_stop = 0.0
 cooldown_after_loss = 0
 only_5m = true
@@ -17,12 +16,8 @@ only_5m = true
 mode = "paper"
 
 [twap]
-# TWAP 翻转预警门:book 到价但 30s/60s TWAP 趋势朝 favorite 反方向漂移(翻转前置)时跳过。
-# enabled=true 前必须先启动:PYTHONPATH=python python -m executor.twap (fail-closed,服务不可达即跳过买入)。
-# trend_eps 为相对阈值(0.0005 = twap60 的 0.05%)。
-# use_ref_cross=false:实盘发现贴开盘价(价格平盘)时 ref-cross 误杀 0.99+ favorite 买单,
-# 只保留趋势检查(30s vs 60s 发散 = 主动漂移,才是翻转前置信号)。
-enabled = true
+# B 策略(TWAP 反转门)已删;保留段防 Config::load 缺段报错(serde default 亦可)。
+enabled = false
 url = "http://127.0.0.1:8901"
 trend_eps = 0.0005
 use_ref_cross = false
@@ -31,8 +26,21 @@ use_ref_cross = false
 enabled = true
 percentile = 15.0
 window = 50
+min_entry_price = 0.15   # 砍 T1 + 深跌死区(best_ask<0.15 几乎 0 胜)
 tier1_max = 0.15
 tier1_size = 5.0
 tier2_max = 0.25
 tier2_size = 3.0
 tier3_size = 1.0
+# 股数档(镜像 USDC $5/$3/$1 成本结构;T1 因 min_entry_price=0.15 实际不触发)
+t1_shares = 50
+t2_shares = 15
+t3_shares = 5
+
+[orderflow]
+# 订单流反转门(C 路 CMCB/CMCE/CMCBS/CMCES):深度失衡 + 中间价动量两条件 AND。
+enabled = true
+theta_depth = 1.5   # cum_bid/cum_ask > 1.5 视为买盘支撑
+n_levels = 5
+mid_window = 10
+mid_eps = 0.0
