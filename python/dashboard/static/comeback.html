@@ -91,7 +91,7 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
   border-radius:10px; overflow:hidden; margin-bottom:18px;
   display:flex; flex-direction:column; gap:1px;
 }
-.cmp-row{display:grid; grid-template-columns:0.9fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr; gap:1px; background:var(--line)}
+.cmp-row{display:grid; grid-template-columns:1.1fr 1fr 1fr 1fr 1fr 1fr 1fr; gap:1px; background:var(--line)}
 .cmp-cell{background:var(--panel); padding:11px 12px; min-width:0; font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:15px; font-weight:600; white-space:nowrap}
 .cmp-cell.label, .cmp-cell .cmp-label{text-align:left}
 .cmp-row .cmp-label{font-family:var(--sans); font-size:10px; letter-spacing:.16em; color:var(--muted); text-transform:uppercase; font-weight:600}
@@ -102,8 +102,10 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
 .cmp-cell.neg{color:var(--loss); text-shadow:0 0 10px var(--lossGlow)}
 .cmp-cell.dim{color:var(--muted)}
 .cmp-cell.violet{color:var(--violet); text-shadow:0 0 10px var(--violetGlow)}
-.cmp-cell.cmp-span{grid-column:span 13; text-align:left; color:var(--violet); text-shadow:0 0 10px var(--violetGlow); font-size:16px}
+.cmp-cell.cmp-span{grid-column:span 6; text-align:left; color:var(--violet); text-shadow:0 0 10px var(--violetGlow); font-size:16px}
 .cmp-head-sub{font-family:var(--sans); font-size:9px; font-weight:500; color:var(--muted); opacity:.85; margin-top:3px; letter-spacing:.02em; text-transform:none; white-space:nowrap}
+.rev-pnl{font-family:var(--sans); font-size:10px; font-weight:400; margin-top:3px; letter-spacing:.02em}
+.rev-pnl.pos{color:var(--win)} .rev-pnl.neg{color:var(--loss)} .rev-pnl.dim{color:var(--muted)}
 .cmp-sub{font-size:11px; color:var(--muted); font-weight:400; margin-top:3px; font-family:var(--sans); letter-spacing:.04em}
 
 /* chart panel */
@@ -217,7 +219,7 @@ td.dim{color:var(--muted)}
   </div>
 </div>
 
-<!-- HERO KPI:6 路策略矩阵对比 -->
+<!-- HERO KPI:6 路策略矩阵(每列含该路反向 pnl) -->
 <div class="cmp">
   <div class="cmp-row cmp-head">
     <div class="cmp-cell cmp-label">策略矩阵</div>
@@ -227,22 +229,15 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell">CMCE<div class="cmp-head-sub">订单流·ETH·USDC</div></div>
     <div class="cmp-cell">CMCBS<div class="cmp-head-sub">订单流·BTC·股数</div></div>
     <div class="cmp-cell">CMCES<div class="cmp-head-sub">订单流·ETH·股数</div></div>
-
-    <div class="cmp-cell">CMDA<div class="cmp-head-sub">策略D·反·A</div></div><div class="cmp-cell">CMDAS<div class="cmp-head-sub">策略D·反·AS</div></div><div class="cmp-cell">CMDB<div class="cmp-head-sub">策略D·反·B</div></div><div class="cmp-cell">CMDE<div class="cmp-head-sub">策略D·反·E</div></div><div class="cmp-cell">CMDBS<div class="cmp-head-sub">策略D·反·BS</div></div><div class="cmp-cell">CMDES<div class="cmp-head-sub">策略D·反·ES</div></div>  </div>
+  </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">累计盈亏 USDC</div>
-    <div class="cmp-cell" id="kPnl-CMA">-</div>
-    <div class="cmp-cell" id="kPnl-CMAS">-</div>
-    <div class="cmp-cell" id="kPnl-CMCB">-</div>
-    <div class="cmp-cell" id="kPnl-CMCE">-</div>
-    <div class="cmp-cell" id="kPnl-CMCBS">-</div>
-    <div class="cmp-cell" id="kPnl-CMCES">-</div>
-    <div class="cmp-cell" id="kPnl-CMDA">-</div>
-    <div class="cmp-cell" id="kPnl-CMDAS">-</div>
-    <div class="cmp-cell" id="kPnl-CMDB">-</div>
-    <div class="cmp-cell" id="kPnl-CMDE">-</div>
-    <div class="cmp-cell" id="kPnl-CMDBS">-</div>
-    <div class="cmp-cell" id="kPnl-CMDES">-</div>
+    <div class="cmp-cell" id="kPnl-CMA"><span id="kPnlVal-CMA"></span><div class="rev-pnl" id="kRev-CMA"></div></div>
+    <div class="cmp-cell" id="kPnl-CMAS"><span id="kPnlVal-CMAS"></span><div class="rev-pnl" id="kRev-CMAS"></div></div>
+    <div class="cmp-cell" id="kPnl-CMCB"><span id="kPnlVal-CMCB"></span><div class="rev-pnl" id="kRev-CMCB"></div></div>
+    <div class="cmp-cell" id="kPnl-CMCE"><span id="kPnlVal-CMCE"></span><div class="rev-pnl" id="kRev-CMCE"></div></div>
+    <div class="cmp-cell" id="kPnl-CMCBS"><span id="kPnlVal-CMCBS"></span><div class="rev-pnl" id="kRev-CMCBS"></div></div>
+    <div class="cmp-cell" id="kPnl-CMCES"><span id="kPnlVal-CMCES"></span><div class="rev-pnl" id="kRev-CMCES"></div></div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">胜率</div>
@@ -252,12 +247,6 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kWin-CMCE">-</div>
     <div class="cmp-cell" id="kWin-CMCBS">-</div>
     <div class="cmp-cell" id="kWin-CMCES">-</div>
-    <div class="cmp-cell" id="kWin-CMDA">-</div>
-    <div class="cmp-cell" id="kWin-CMDAS">-</div>
-    <div class="cmp-cell" id="kWin-CMDB">-</div>
-    <div class="cmp-cell" id="kWin-CMDE">-</div>
-    <div class="cmp-cell" id="kWin-CMDBS">-</div>
-    <div class="cmp-cell" id="kWin-CMDES">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">已结算 / 持仓</div>
@@ -267,12 +256,6 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kSet-CMCE">-</div>
     <div class="cmp-cell" id="kSet-CMCBS">-</div>
     <div class="cmp-cell" id="kSet-CMCES">-</div>
-    <div class="cmp-cell" id="kSet-CMDA">-</div>
-    <div class="cmp-cell" id="kSet-CMDAS">-</div>
-    <div class="cmp-cell" id="kSet-CMDB">-</div>
-    <div class="cmp-cell" id="kSet-CMDE">-</div>
-    <div class="cmp-cell" id="kSet-CMDBS">-</div>
-    <div class="cmp-cell" id="kSet-CMDES">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">最佳 / 最差</div>
@@ -282,12 +265,6 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kBest-CMCE">-</div>
     <div class="cmp-cell" id="kBest-CMCBS">-</div>
     <div class="cmp-cell" id="kBest-CMCES">-</div>
-    <div class="cmp-cell" id="kBest-CMDA">-</div>
-    <div class="cmp-cell" id="kBest-CMDAS">-</div>
-    <div class="cmp-cell" id="kBest-CMDB">-</div>
-    <div class="cmp-cell" id="kBest-CMDE">-</div>
-    <div class="cmp-cell" id="kBest-CMDBS">-</div>
-    <div class="cmp-cell" id="kBest-CMDES">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">阈值 · P15/N50</div>
@@ -379,18 +356,12 @@ function esc(s){ return String(s==null?'':s).replace(/[&<>]/g,function(c){
 }); }
 
 var LANES = [
-  {m:'CMA',  color:'#9CA3AF', dash:false, label:'CMA · baseline·USDC', name:'纯comeback · 全品种 · USDC档'},
-  {m:'CMAS', color:'#6B7280', dash:true,  label:'CMAS · baseline·股数', name:'纯comeback · 全品种 · 股数档'},
-  {m:'CMCB', color:'#60A5FA', dash:false, label:'CMCB · BTC·USDC', name:'订单流门 · BTC · USDC档'},
-  {m:'CMCE', color:'#34D399', dash:false, label:'CMCE · ETH·USDC', name:'订单流门 · ETH · USDC档'},
-  {m:'CMCBS',color:'#3B82F6', dash:true,  label:'CMCBS · BTC·股数', name:'订单流门 · BTC · 股数档'},
-  {m:'CMCES',color:'#10B981', dash:true,  label:'CMCES · ETH·股数', name:'订单流门 · ETH · 股数档'},
-  {m:'CMDA',  color:'#F59E0B', dash:false, label:'CMDA · 反A',   name:'策略D·反·CMA'},
-  {m:'CMDAS', color:'#FBBF24', dash:true,  label:'CMDAS · 反AS', name:'策略D·反·CMAS'},
-  {m:'CMDB',  color:'#F97316', dash:false, label:'CMDB · 反B',   name:'策略D·反·CMCB'},
-  {m:'CMDE',  color:'#FB923C', dash:false, label:'CMDE · 反E',   name:'策略D·反·CMCE'},
-  {m:'CMDBS', color:'#EA580C', dash:true,  label:'CMDBS · 反BS', name:'策略D·反·CMCBS'},
-  {m:'CMDES', color:'#F97316', dash:true,  label:'CMDES · 反ES', name:'策略D·反·CMCES'}
+  {m:'CMA',  rev:'CMDA',  color:'#9CA3AF', dash:false, label:'CMA  · baseline·USDC'},
+  {m:'CMAS', rev:'CMDAS', color:'#6B7280', dash:true,  label:'CMAS · baseline·股数'},
+  {m:'CMCB', rev:'CMDB',  color:'#60A5FA', dash:false, label:'CMCB · BTC·USDC'},
+  {m:'CMCE', rev:'CMDE',  color:'#34D399', dash:false, label:'CMCE · ETH·USDC'},
+  {m:'CMCBS',rev:'CMDBS', color:'#3B82F6', dash:true,  label:'CMCBS·BTC·股数'},
+  {m:'CMCES',rev:'CMDES', color:'#10B981', dash:true,  label:'CMCES·ETH·股数'}
 ];
 var LANE_NAME = {};
 LANES.forEach(function(L){ LANE_NAME[L.m] = L.name; });
@@ -406,7 +377,12 @@ function renderHero(stats){
   LANES.forEach(function(L){
     var s = lanes[L.m] || {};
     var pnl = s.cumulative_pnl || 0;
-    var pe = $('kPnl-'+L.m); if(pe){ pe.textContent = (pnl>=0?'+':'') + pnl.toFixed(2); pe.className = 'cmp-cell ' + (pnl>0?'pos':(pnl<0?'neg':'dim')); }
+    var pe = $('kPnl-'+L.m); if(pe){ pe.className = 'cmp-cell ' + (pnl>0?'pos':(pnl<0?'neg':'dim')); }
+    var pv = $('kPnlVal-'+L.m); if(pv){ pv.textContent = (pnl>=0?'+':'') + pnl.toFixed(2); }
+    // 该路反向 pnl(子行,对应 rev marker)
+    var rev = lanes[L.rev] || {};
+    var rpnl = rev.cumulative_pnl || 0;
+    var re2 = $('kRev-'+L.m); if(re2){ re2.textContent = '反:'+(rpnl>=0?'+':'')+rpnl.toFixed(2); re2.className = 'rev-pnl '+(rpnl>0?'pos':(rpnl<0?'neg':'dim')); }
     var wr = s.win_rate || 0;
     var we = $('kWin-'+L.m); if(we){ we.textContent = (wr*100).toFixed(1)+'%'; we.className = 'cmp-cell ' + (wr>=0.5?'pos':(wr>0?'dim':'neg')); }
     var st = $('kSet-'+L.m); if(st){ st.textContent = (s.settled||0) + ' / ' + (s.open||0); st.className = 'cmp-cell dim'; }
