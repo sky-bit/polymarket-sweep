@@ -9,6 +9,8 @@ const MARKET_WSS: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
 /// TEXT `PONG`。仅应答 WS 控制层 PING 不够 —— 服务器按客户端消息计时,~10s 无客户端
 /// 消息即断开(实测 `Connection reset without closing handshake`),故必须主动发送。
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// 盘口深度累计档数(前 N 档 bid/ask size 求和,供订单流深度失衡信号用)。
+const DEPTH_LEVELS: usize = 5;
 
 type WsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 type WsMessage = tokio_tungstenite::tungstenite::Message;
@@ -23,6 +25,10 @@ pub struct OrderBook {
     pub best_ask: Option<f64>,
     /// 最优卖价档位的可成交量(book asks 该档 size)。空盘口为 0.0;fill 按其封顶。
     pub best_ask_size: f64,
+    /// 前 N 档累计 bid 深度(价格最高 N 档 size 之和,供订单流深度失衡信号)。
+    pub cum_bid_depth: f64,
+    /// 前 N 档累计 ask 深度(价格最低 N 档 size 之和)。
+    pub cum_ask_depth: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -124,22 +130,25 @@ where
                                 let empty: Vec<Value> = vec![];
                                 let bids = m["bids"].as_array().unwrap_or(&empty);
                                 let asks = m["asks"].as_array().unwrap_or(&empty);
-                                let best_bid = bids.iter().filter_map(|b| b["price"].as_str()?.parse::<f64>().ok()).fold(0.0, f64::max);
-                                // 最优卖价 + 该档可成交量(asks 每档 {price, size}):取价格最小档的
-                                // (price, size)。空盘口 → best_ask=None、size=0.0(无流动性,不成交)。
-                                let mut best_ask: Option<(f64, f64)> = None;
-                                for a in asks {
-                                    let price = a["price"].as_str().and_then(|s| s.parse::<f64>().ok());
-                                    let size = a["size"].as_str().and_then(|s| s.parse::<f64>().ok());
-                                    if let (Some(p), Some(sz)) = (price, size) {
-                                        if best_ask.map_or(true, |(bp, _)| p < bp) {
-                                            best_ask = Some((p, sz));
-                                        }
-                                    }
-                                }
-                                let (best_ask_price, best_ask_size) =
-                                    best_ask.map_or((None, 0.0), |(p, sz)| (Some(p), sz));
-                                let book = OrderBook { best_bid, best_ask: best_ask_price, best_ask_size };
+                                // 收集 (price, size) 档位向量,再派生 best + 累计深度。
+                                let mut bids_lv: Vec<(f64, f64)> = bids.iter().filter_map(|b| {
+                                    Some((b["price"].as_str()?.parse::<f64>().ok()?,
+                                          b["size"].as_str()?.parse::<f64>().ok()?))
+                                }).collect();
+                                let mut asks_lv: Vec<(f64, f64)> = asks.iter().filter_map(|a| {
+                                    Some((a["price"].as_str()?.parse::<f64>().ok()?,
+                                          a["size"].as_str()?.parse::<f64>().ok()?))
+                                }).collect();
+                                let best_bid = bids_lv.iter().map(|(p, _)| *p).fold(0.0, f64::max);
+                                // 最优卖价 = 价格最小档(+ 其 size)。空盘口 → None、size=0.0。
+                                asks_lv.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                                let (best_ask_price, best_ask_size) = asks_lv.first()
+                                    .map(|(p, s)| (Some(*p), *s)).unwrap_or((None, 0.0));
+                                // 前 N 档累计深度:bids 降序(最高优先),asks 升序(最低优先)。
+                                bids_lv.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                                let cum_bid_depth = bids_lv.iter().take(DEPTH_LEVELS).map(|(_, s)| s).sum::<f64>();
+                                let cum_ask_depth = asks_lv.iter().take(DEPTH_LEVELS).map(|(_, s)| s).sum::<f64>();
+                                let book = OrderBook { best_bid, best_ask: best_ask_price, best_ask_size, cum_bid_depth, cum_ask_depth };
                                 return Ok(Some(MarketEvent::Book { asset_id: m["asset_id"].as_str().unwrap_or("").into(), book }));
                             }
                             Some("market_resolved") => {
@@ -377,5 +386,27 @@ mod tests {
         let frames = sent.lock().unwrap().clone();
         assert_eq!(frames.len(), 1, "expected exactly one Pong answer, got {frames:?}");
         assert!(matches!(&frames[0], WsMessage::Pong(_)));
+    }
+
+    #[tokio::test]
+    async fn recv_loop_parses_cumulative_depth() {
+        // book 事件含 2 档 bids / 2 档 asks;DEPTH_LEVELS=5 -> 全档累计。
+        let (mut writer, _sent) = capture_sink();
+        let json = r#"{"event_type":"book","asset_id":"tok1","timestamp":1,"bids":[{"price":"0.48","size":"100"},{"price":"0.45","size":"200"}],"asks":[{"price":"0.52","size":"50"},{"price":"0.55","size":"150"}]}"#;
+        let script = vec![Ok::<WsMessage, _>(WsMessage::Text(json.into()))];
+        let mut reader = futures_util::stream::iter(script);
+        let mut hb = hb_interval(std::time::Duration::from_secs(60));
+        hb.tick().await;
+        let result = tokio::select! {
+            res = recv_loop(&mut reader, &mut writer, &mut hb) => res,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => panic!("timeout"),
+        };
+        match result {
+            Ok(Some(MarketEvent::Book { book, .. })) => {
+                assert!((book.cum_bid_depth - 300.0).abs() < 1e-6);
+                assert!((book.cum_ask_depth - 200.0).abs() < 1e-6);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }
