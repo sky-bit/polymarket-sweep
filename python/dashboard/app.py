@@ -254,13 +254,16 @@ def comeback_trades():
             pass
         out = []
         for b in buys:
-            # 按 asset + side 前缀匹配本策略的 SETTLE(BUY 是 CMA_T3,SETTLE 是 CMA_T)
-            prefix = b["tier"].split("_T")[0] + "_T"  # CMA_T / CMB_T
+            # 按 asset + marker 精确匹配本路的 SETTLE。
+            # BUY fill 的 side 是 `{marker}_T{tier}`(CMA_T2),settle signal 的 side 是裸
+            # marker(CMA)。必须用 `=` 精确匹配:LIKE 前缀会串味(CMA⊂CMAS、CMCB⊂CMCBS),
+            # 且 SQLite LIKE 里 `_` 是单字符通配符。
+            marker = (b["tier"] or "").split("_T")[0]
             settle = conn.execute(
                 "SELECT decision, reason, ts FROM signals "
-                "WHERE asset = ? AND side LIKE ? AND decision IN ('WON','LOST') "
+                "WHERE asset = ? AND side = ? AND decision IN ('WON','LOST') "
                 "ORDER BY ts DESC LIMIT 1",
-                [b["asset"], prefix + "%"],
+                [b["asset"], marker],
             ).fetchone()
             status = "OPEN"
             pnl = None
@@ -324,23 +327,26 @@ def comeback_stats():
 
         def lane_stats(marker: str, prefix: str):
             # 旧数据兼容:CMA_T*/CMB_T* -> 归 CMA/CMB;新数据 marker_T{tier}。
-            fills = conn.execute(
+            # SQL 只粗筛 CM%,marker 归属在 Python 侧用 split 精确判定 ——
+            # 不用 LIKE 前缀:CMA⊂CMAS、CMCB⊂CMCBS 会串味,且 SQLite LIKE 的 `_`
+            # 是单字符通配符,`CMA_T%` 会误匹配。
+            fills = [f for f in conn.execute(
                 "SELECT asset, price, size, underlying, side FROM sim_fills "
-                "WHERE side LIKE ?", [prefix + "_T%"],
-            ).fetchall()
+                "WHERE side LIKE 'CM%'"
+            ).fetchall() if (f["side"] or "").split("_T")[0] == marker]
             settled_pnl = 0.0
             wins = losses = open_n = 0
             best = worst = 0.0
             settled = []
             for f in fills:
-                # SETTLE 的 side 写 marker(如 CMA_T),BUY 的 side 写 marker_T{tier}(如 CMA_T2)。
-                # 匹配前缀:取 marker(去 _T 后缀) + "_T"。
-                side_prefix = (f["side"] or "").split("_T")[0] + "_T"
+                # settle signal 的 side 是裸 marker(CMA);BUY fill 的 side 是 CMA_T2。
+                # 精确匹配 marker,不用 LIKE 前缀(CMA⊂CMAS 会串味)。
+                fm = (f["side"] or "").split("_T")[0]
                 s = conn.execute(
                     "SELECT reason, ts FROM signals "
-                    "WHERE asset = ? AND side LIKE ? AND decision IN ('WON','LOST') "
+                    "WHERE asset = ? AND side = ? AND decision IN ('WON','LOST') "
                     "ORDER BY ts LIMIT 1",
-                    [f["asset"], side_prefix + "%"],
+                    [f["asset"], fm],
                 ).fetchone()
                 if not s:
                     open_n += 1
