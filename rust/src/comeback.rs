@@ -23,6 +23,7 @@ pub struct ComebackCfg {
     pub tier3_size: f64,   // 第三档(>=tier2_max ~ 阈值)
     pub window: i64,       // 滚动窗口大小(50)
     pub min_entry_price: f64, // 深跌死区下界(best_ask < 此值跳过,砍 T1 + 深跌区)
+    pub revert: f64,       // 拐点回升幅度(跌破阈值后,ask 回升超过 running_min+revert 才买)
 }
 
 /// 三档判定:返回 (stake_usdc, tier),不触发返回 None。
@@ -194,7 +195,7 @@ mod tests {
     use crate::comeback::{tier_size, decide_buy, ComebackDecision, ComebackCfg};
 
     fn cfg() -> ComebackCfg {
-        ComebackCfg { tier1_max: 0.15, tier1_size: 5.0, tier2_max: 0.25, tier2_size: 3.0, tier3_size: 1.0, window: 50, min_entry_price: 0.0 }
+        ComebackCfg { tier1_max: 0.15, tier1_size: 5.0, tier2_max: 0.25, tier2_size: 3.0, tier3_size: 1.0, window: 50, min_entry_price: 0.0, revert: 0.005 }
     }
 
     #[test]

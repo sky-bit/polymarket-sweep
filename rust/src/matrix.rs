@@ -130,7 +130,7 @@ mod tests {
     fn cb() -> ComebackCfg {
         ComebackCfg {
             tier1_max: 0.15, tier1_size: 5.0, tier2_max: 0.25, tier2_size: 3.0,
-            tier3_size: 1.0, window: 50, min_entry_price: 0.0,
+            tier3_size: 1.0, window: 50, min_entry_price: 0.0, revert: 0.005,
         }
     }
     fn of() -> OrderFlowCfg {

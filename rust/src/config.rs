@@ -73,6 +73,8 @@ pub struct Comeback {
     pub t2_shares: u32,
     #[serde(default = "default_cb_t3_shares")]
     pub t3_shares: u32,
+    #[serde(default = "default_cb_revert")]
+    pub revert: f64,           // 拐点回升幅度:best_ask 触底后回升超过 running_min+revert 才买(抓最低入场价)
 }
 
 fn default_cb_enabled() -> bool { false }
@@ -87,6 +89,7 @@ fn default_cb_min_entry() -> f64 { 0.15 }
 fn default_cb_t1_shares() -> u32 { 50 }
 fn default_cb_t2_shares() -> u32 { 15 }
 fn default_cb_t3_shares() -> u32 { 5 }
+fn default_cb_revert() -> f64 { 0.005 }
 
 /// 订单流反转信号配置(comeback C 路反转确认门)。
 #[derive(Debug, Clone, Deserialize)]
@@ -155,6 +158,7 @@ impl Default for Comeback {
             t1_shares: default_cb_t1_shares(),
             t2_shares: default_cb_t2_shares(),
             t3_shares: default_cb_t3_shares(),
+            revert: default_cb_revert(),
         }
     }
 }
@@ -320,7 +324,8 @@ mode = "paper"
         assert!(c.orderflow.enabled);
         assert!((c.orderflow.theta_depth - 1.5).abs() < 1e-9);
         assert_eq!(c.orderflow.mid_window, 10);
-        assert!((c.comeback.min_entry_price - 0.15).abs() < 1e-9);
+        assert!((c.comeback.min_entry_price - 0.02).abs() < 1e-9);
+        assert!((c.comeback.revert - 0.005).abs() < 1e-9);
         assert_eq!(c.comeback.t2_shares, 15);
     }
 

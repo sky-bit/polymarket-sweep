@@ -27,6 +27,7 @@ enabled = true
 percentile = 15.0
 window = 50
 min_entry_price = 0.02   # 放开深跌区(前向验证 up-only BTC/ETH 在 0.02-0.15 的表现;历史<0.10 几乎0胜,但含down/SOL/XRP)
+revert = 0.005           # 拐点回升幅度:跌破阈值后 ask 回升超过 running_min+0.005 才买(抓最低入场价)
 tier1_max = 0.15
 tier1_size = 5.0
 tier2_max = 0.25

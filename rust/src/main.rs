@@ -916,7 +916,7 @@ async fn main() -> Result<()> {
             tier1_max: cfg.comeback.tier1_max, tier1_size: cfg.comeback.tier1_size,
             tier2_max: cfg.comeback.tier2_max, tier2_size: cfg.comeback.tier2_size,
             tier3_size: cfg.comeback.tier3_size, window: cfg.comeback.window,
-            min_entry_price: cfg.comeback.min_entry_price,
+            min_entry_price: cfg.comeback.min_entry_price, revert: cfg.comeback.revert,
         })
     } else { None };
     let mut recorder = recorder::Recorder::new();
@@ -926,6 +926,10 @@ async fn main() -> Result<()> {
     let mut cb_trig: HashMap<(i64, String), matrix::TriggerState> = HashMap::new();
     // 每 asset 的中间价时序 ring buffer(订单流反转门用),cap = orderflow.mid_window。
     let mut mid_bufs: HashMap<String, orderflow::MidRingBuffer> = HashMap::new();
+    // 拐点门(抓最低入场价):每 asset 跟踪当期 running_min(跌破阈值后更新),
+    // ask 触底回升(>running_min+revert)才放行买入。窗口滚动时旧 asset 退订,
+    // running_min 随之失效(下次该 asset 出现是新窗口,or_insert 重置)。
+    let mut running_min: HashMap<String, f64> = HashMap::new();
     // 启动时从 sim_fills 恢复本期已触发的 marker(side 列前缀含 marker)。
     // DB 可能冷启动(空库 / sim_fills 表不存在)→ recent_comeback_fills_today 返回空 vec 安全跳过。
     match store.recent_comeback_fills_today() {
@@ -1221,6 +1225,25 @@ async fn main() -> Result<()> {
                         ask, book.cum_bid_depth, book.cum_ask_depth, mids, threshold,
                         &w.underlying, trig, cb, &of_cfg, cfg.orderflow.enabled,
                     );
+                    // (5.5) 拐点门(抓最低入场价):decide_matrix 给出 Trade(跌破阈值)后,
+                    // 不立即买 —— 更新当期 running_min,等 ask 触底回升(>running_min+revert)才放行。
+                    // 逻辑:跌破阈值那一刻 ask = 当前最低候选 → 更新 running_min;
+                    //   若 ask > 之前的 running_min + revert → 已触底回升 → 确认拐点,放行买入;
+                    //   否则(还在跌 / 回升不足)→ 记 CB_SKIP_PEND 等下一个 book 事件。
+                    // 幂等保证:一旦某路成交(cb_trig),decide_matrix 返回 Skip,不重复进拐点门。
+                    let has_trade = outcomes.iter().any(|o| matches!(o, matrix::MatrixOutcome::Trade(_)));
+                    let bottom_confirmed = if has_trade {
+                        // 跌破阈值 → 更新/比较 running_min
+                        let rmin = running_min.entry(asset_id.clone()).or_insert(ask);
+                        if ask < *rmin {
+                            *rmin = ask; // 还在跌,刷新最低
+                        }
+                        // 拐点:当前 ask 回升超过 running_min + revert(触底反弹确认)
+                        ask >= *rmin + cb.revert
+                    } else {
+                        // 无 Trade(未跌破/已触发/深跌)→ 不涉及拐点门,放行(让 Skip 记录)
+                        true
+                    };
                     // (6) 遍历 6 路结果:Skip 记信号;Trade 下单 + 成交后 mark_triggered。
                     for o in &outcomes {
                         let marker = matrix::outcome_marker(o);
@@ -1234,6 +1257,17 @@ async fn main() -> Result<()> {
                                 );
                             }
                             matrix::MatrixOutcome::Trade(act) => {
+                                // 拐点门:跌破阈值但未触底回升 → 不买,记 pending 等下个 book 事件。
+                                if !bottom_confirmed {
+                                    let _ = Store::record_signal_conn(
+                                        &store.conn, now, &cond, &asset_id, &format!("{}_T{}", act.marker, act.tier),
+                                        ask, book.cum_bid_depth, book.cum_ask_depth,
+                                        &format!("{}_PEND", act.marker),
+                                        &format!("等触底回升(min={:.3} now={:.3})", running_min.get(&asset_id).copied().unwrap_or(ask), ask),
+                                        &w.underlying, w.minutes,
+                                    );
+                                    continue;
+                                }
                                 // fail-closed(P0-03): 会话恢复不一致时不开新仓。
                                 if !trading_enabled {
                                     let _ = Store::record_signal_conn(
@@ -2309,7 +2343,7 @@ mod tests {
             tier1_max: cfg.comeback.tier1_max, tier1_size: cfg.comeback.tier1_size,
             tier2_max: cfg.comeback.tier2_max, tier2_size: cfg.comeback.tier2_size,
             tier3_size: cfg.comeback.tier3_size, window: cfg.comeback.window,
-            min_entry_price: cfg.comeback.min_entry_price,
+            min_entry_price: cfg.comeback.min_entry_price, revert: cfg.comeback.revert,
         };
         // best_ask=0.10 < 0.15 -> tier1 $5
         // 0.20 在 tier2 区(>= min_entry_price 0.15;止血砍掉 <0.15 深跌死区)
