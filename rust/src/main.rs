@@ -1334,19 +1334,10 @@ async fn main() -> Result<()> {
                         // 无 Trade(未跌破/已触发/深跌)→ 不涉及拐点门,放行(让 Skip 记录)
                         true
                     };
-                    // (5.6) Chainlink 方向交叉确认(原扫尾 compute_signal 逻辑):
-                    // comeback 只买 up → Chainlink 也应涨(cl >= ref)。跌 → 方向矛盾 → 整窗跳过。
-                    // 无 Chainlink/ref → fail-closed 不买(方向未确认)。
-                    let cl_dir_ok = if has_trade && bottom_confirmed {
-                        let sym = symbol_for(&w.underlying);
-                        let cl_now = prices.lock().unwrap().prices.get(&sym).copied();
-                        match (cl_now, w.reference_price) {
-                            (Some(cl), Some(rp)) if rp > 0.0 => cl >= rp,
-                            _ => false,
-                        }
-                    } else {
-                        true // 无 Trade 或拐点未确认 → 不涉及
-                    };
+                    // (5.6) Chainlink 方向门:已去掉(2026-08-08)。up 深跌时 Chainlink 几乎必然在跌
+                    // (底层跌 → up 跌),方向门要求涨 = 矛盾 → 拦截 1523+ 次致 ETH/SOL/XRP 0 成交。
+                    // 去掉后 comeback 三道门:阈值 p15 + 拐点 + 订单流。
+                    let cl_dir_ok = true;
                     // (5.8) 反买 down(REV):up 跌破阈值 + 拐点确认时,直接反买 down。
                     // 数据:跌破 p15 的 up 93% 输(down 赢),反买 down 期望 +15%/份。
                     // 不做 Chainlink 方向判断(用户要求直接反买)。
