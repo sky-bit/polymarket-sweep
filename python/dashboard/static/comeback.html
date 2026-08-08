@@ -130,7 +130,20 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
 .chart-head h2{margin:0; font-size:12px; font-weight:700; letter-spacing:.14em; text-transform:uppercase}
 .chart-sub{font-size:10.5px; color:var(--muted); letter-spacing:.04em}
 #eqChart{height:260px; min-height:220px}
-#distList{padding:12px 16px 14px}
+#distByUnder{padding:12px 16px 14px}
+.dist-grid{display:grid; grid-template-columns:repeat(4,1fr); gap:14px}
+.dist-col{border:1px solid var(--line); border-radius:8px; background:var(--panel); padding:10px 12px; min-width:0}
+.dist-col-head{display:flex; justify-content:space-between; align-items:baseline; font-size:12px; font-weight:700; letter-spacing:.08em; margin-bottom:8px}
+.dist-col-head b{font-weight:700}
+.dist-col-head span{color:var(--muted); font-weight:400; font-family:var(--mono); font-size:10.5px}
+.dc-row{display:flex; align-items:center; gap:7px; padding:4px 0}
+.dc-dot{width:9px; height:9px; border-radius:2px; flex-shrink:0}
+.dc-name{font-size:10.5px; flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.dc-count{font-family:var(--mono); font-size:13px; font-weight:600; flex-shrink:0}
+.dc-sub{font-size:9.5px; color:var(--muted); padding:0 0 3px 16px}
+.dist-col-foot{border-top:1px dashed var(--line); margin-top:6px; padding-top:6px; font-size:10px; color:var(--muted)}
+@media(max-width:900px){.dist-grid{grid-template-columns:1fr 1fr}}
+@media(max-width:560px){.dist-grid{grid-template-columns:1fr}}
 
 /* trades table */
 .tbl-panel{
@@ -297,7 +310,7 @@ td.dim{color:var(--muted)}
     <h2>获胜方最低胜率分布 · 1~99%</h2>
     <span class="chart-sub" id="distSub">读取中</span>
   </div>
-  <div id="distList"></div>
+  <div id="distByUnder"></div>
 </div>
 
 <!-- ORDERFLOW GATE PANEL (C 路:深度失衡 + 中间价动量反转门) -->
@@ -488,25 +501,32 @@ function renderEq(stats){
 }
 
 function renderDistribution(data){
-  var buckets = data && Array.isArray(data.buckets) ? data.buckets : [];
+  var uls = data && Array.isArray(data.underlyings) ? data.underlyings : [];
   var colors = {'极端回撤':'#FF5D6C','深度回撤':'#F97316','中度回撤':'#F59E0B','轻度回撤':'#60A5FA','未回撤':'#34D399'};
-  $('distSub').textContent = '共' + (data.total||0) + '期 · up赢' + (data.yesWins||0) + ' · down赢' + (data.noWins||0)
-    + ' · 深度回撤(≤40%) ' + (data.deepDrawdowns||0) + '期(' + ((data.deepDrawdownRate||0)*100).toFixed(1) + '%)';
-  var max = Math.max.apply(null, buckets.map(function(b){return b.count;}).concat([1]));
-  var html = '';
-  buckets.forEach(function(b){
-    var pct = Math.round(b.count/max*100);
-    var c = colors[b.level] || '#A78BFA';
-    html += '<div class="dist-row">'
-      + '<span class="dist-dot" style="background:'+c+'"></span>'
-      + '<span class="dist-level">'+b.level+'</span>'
-      + '<span class="dist-range">'+b.range+'</span>'
-      + '<div class="dist-bar"><div class="dist-bar-fill" style="width:'+pct+'%;background:'+c+'"></div></div>'
-      + '<span class="dist-count">'+b.count+'期</span>'
-      + '<span class="dist-split">up'+b.yesCount+'/down'+b.noCount+'</span>'
-      + '</div>';
+  var total = data.total || 0;
+  var yesT = 0, noT = 0, deepT = 0;
+  uls.forEach(function(u){ yesT += u.yesWins; noT += u.noWins; deepT += u.deepDrawdowns; });
+  $('distSub').textContent = '共' + total + '期 · up赢' + yesT + ' · down赢' + noT + ' · 深度回撤(≤40%) ' + deepT + '期(' + (total? (deepT/total*100).toFixed(1) : 0) + '%)';
+  var html = '<div class="dist-grid">';
+  uls.forEach(function(u){
+    var max = Math.max.apply(null, u.buckets.map(function(b){return b.count;}).concat([1]));
+    html += '<div class="dist-col">';
+    html += '<div class="dist-col-head"><b>' + u.underlying.toUpperCase() + '</b><span>' + u.total + '期</span></div>';
+    u.buckets.forEach(function(b){
+      var pct = Math.round(b.count/max*100);
+      var c = colors[b.level] || '#A78BFA';
+      html += '<div class="dc-row">'
+        + '<span class="dc-dot" style="background:'+c+'"></span>'
+        + '<span class="dc-name">'+b.level+'</span>'
+        + '<span class="dc-count">'+b.count+'</span>'
+        + '</div>'
+        + '<div class="dc-sub">'+b.range+' · up'+b.yesCount+'/down'+b.noCount+'</div>';
+    });
+    html += '<div class="dist-col-foot">深度回撤≤40% ' + u.deepDrawdowns + '期(' + ((u.deepDrawdownRate||0)*100).toFixed(1) + '%)</div>';
+    html += '</div>';
   });
-  $('distList').innerHTML = html;
+  html += '</div>';
+  $('distByUnder').innerHTML = html;
 }
 
 function renderGates(data){
