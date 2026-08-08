@@ -163,41 +163,40 @@ fn settle_cash(cash: f64, size: f64, price: f64, won: bool) -> f64 {
 /// 非 CM 前缀(sweep 路径 "A"/恢复兜底)→ "CMA" 占位(仅影响 matrix 幂等位,默认即不重复)。
 /// T7 会扩展 store.rs 返回精确 marker;此函数是 main.rs 侧的适配层。
 fn marker_prefix(side: &str) -> &str {
-    // 优先匹配长前缀(CMCBS/CMCES),避免被 CMCB/CMCE 截断。CMD 必须显式列出
-    // (不以 CMA/CMC 开头,否则落到兜底 "CMA" 会污染 cb_trig 恢复 + CMD 仓位归因)。
-    for m in ["CMCBS", "CMCES", "CMAS", "CMCB", "CMCE", "CMA", "CMD"] {
+    // 优先匹配长前缀。CMSO/CMXR 必须在 CMA/CMB 等短前缀前(虽不冲突,但保持一致性)。
+    for m in ["CMCBS", "CMCES", "CMAS", "CMCB", "CMCE", "CMSO", "CMXR", "CMA", "CMD",
+              "CMDSO", "CMDXR", "CMDA", "CMDAS", "CMDB", "CMDE", "CMDBS", "CMDES",
+              "DSDSO", "DSDXR", "DSDA", "DSDAS", "DSDB", "DSDE", "DSDBS", "DSDES"] {
         if side.starts_with(m) {
             return m;
         }
     }
-    "CMA" // sweep/恢复兜底:默认归 CMA 位(不影响其他路)
+    "CMCB"
 }
 
-/// 策略 D 反向单 marker(每路独立):CMDA/CMDAS/CMDB/CMDE/CMDBS/CMDES。
-/// 反向单买 down,marker 标识由哪一路的连胜中断触发,盈亏按路归因。
-const REVERSE_MARKERS: [&str; 6] = ["CMDA", "CMDAS", "CMDB", "CMDE", "CMDBS", "CMDES"];
+/// 策略 D 反向单 marker(每路独立)。
+const REVERSE_MARKERS: [&str; 6] = ["CMDB", "CMDE", "CMDBS", "CMDES", "CMDSO", "CMDXR"];
 
-/// 原 comeback marker -> 反向 marker。兜底返回 CMDA(理论上不可达)。
+/// 原 comeback marker -> 反向 marker。兜底返回 CMDB。
 fn reverse_marker(marker: &str) -> &'static str {
     match marker {
-        "CMA" => "CMDA", "CMAS" => "CMDAS",
         "CMCB" => "CMDB", "CMCE" => "CMDE",
         "CMCBS" => "CMDBS", "CMCES" => "CMDES",
-        _ => "CMDA",
+        "CMSO" => "CMDSO", "CMXR" => "CMDXR",
+        _ => "CMDB",
     }
 }
 
-/// 策略 D down 顺势 marker(每路独立):down 连胜>=2 期间买 down。
-/// DSDA/DSDAS/DSDB/DSDE/DSDBS/DSDES(对应 CMA/CMAS/CMCB/CMCE/CMCBS/CMCES)。
-const DSD_MARKERS: [&str; 6] = ["DSDA", "DSDAS", "DSDB", "DSDE", "DSDBS", "DSDES"];
+/// 策略 D down 顺势 marker(每路独立)。
+const DSD_MARKERS: [&str; 6] = ["DSDB", "DSDE", "DSDBS", "DSDES", "DSDSO", "DSDXR"];
 
-/// 原 comeback marker -> down 顺势 marker。兜底返回 DSDA(理论上不可达)。
+/// 原 comeback marker -> down 顺势 marker。兜底返回 DSDB。
 fn dsd_marker(marker: &str) -> &'static str {
     match marker {
-        "CMA" => "DSDA", "CMAS" => "DSDAS",
         "CMCB" => "DSDB", "CMCE" => "DSDE",
         "CMCBS" => "DSDBS", "CMCES" => "DSDES",
-        _ => "DSDA",
+        "CMSO" => "DSDSO", "CMXR" => "DSDXR",
+        _ => "DSDB",
     }
 }
 

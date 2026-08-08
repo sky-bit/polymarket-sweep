@@ -1,6 +1,6 @@
 [market]
 # 下架 XRP/SOL:558 笔数据 XRP -$74 / SOL -$40(胜率 16%/18% 最差)。只留 BTC/ETH。
-underlyings = ["btc", "eth"]
+underlyings = ["btc", "eth", "sol", "xrp"]
 windows = ["5m"]
 
 [strategy]

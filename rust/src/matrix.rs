@@ -6,7 +6,7 @@
 use crate::comeback::{self, ComebackCfg, ComebackDecision};
 use crate::orderflow::{MidRingBuffer, OrderFlowCfg, ReversalDecision};
 
-pub const ALL_MARKERS: [&str; 6] = ["CMA", "CMAS", "CMCB", "CMCE", "CMCBS", "CMCES"];
+pub const ALL_MARKERS: [&str; 6] = ["CMCB", "CMCE", "CMCBS", "CMCES", "CMSO", "CMXR"];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BuyKind {
@@ -90,12 +90,12 @@ pub fn decide_matrix(
     };
     // (marker, needs_gate, only_underlying, shares, triggered)
     let lanes: [(&'static str, bool, Option<&'static str>, bool, bool); 6] = [
-        ("CMA", false, None, false, trig.a),
-        ("CMAS", false, None, true, trig.as_),
-        ("CMCB", true, Some("btc"), false, trig.cb),
-        ("CMCE", true, Some("eth"), false, trig.ce),
-        ("CMCBS", true, Some("btc"), true, trig.cbs),
-        ("CMCES", true, Some("eth"), true, trig.ces),
+        ("CMCB",  true, Some("btc"), false, trig.cb),
+        ("CMCE",  true, Some("eth"), false, trig.ce),
+        ("CMCBS", true, Some("btc"), true,  trig.cbs),
+        ("CMCES", true, Some("eth"), true,  trig.ces),
+        ("CMSO",  true, Some("sol"), true,  trig.as_),
+        ("CMXR",  true, Some("xrp"), true,  trig.a),
     ];
     lanes
         .iter()
@@ -154,24 +154,24 @@ mod tests {
     }
 
     #[test]
-    fn btc_with_gate_confirmation_buys_a_and_cb_lanes() {
+    fn btc_with_gate_confirmation_buys_cb_lanes() {
         // ask=0.20 跌破 + btc + 订单流确认:
-        // CMA/CMAS(无门,全品种) + CMCB/CMCBS(门确认,btc) -> Trade;CMCE/CMCES(品种eth) -> Skip
+        // CMCB/CMCBS(门确认,btc) -> Trade;CMCE/CMCES(eth) + CMSO(sol) + CMXR(xrp) -> Skip(品种不匹配)
         let out = decide_matrix(0.20, 300.0, 100.0, &rising_mids(), Some(0.345), "btc",
             &TriggerState::default(), &cb(), &of(), true);
         let trades: Vec<&str> = out.iter().filter_map(|o| match o {
             MatrixOutcome::Trade(a) => Some(a.marker), _ => None }).collect();
-        assert_eq!(trades, vec!["CMA", "CMAS", "CMCB", "CMCBS"]);
+        assert_eq!(trades, vec!["CMCB", "CMCBS"]);
     }
 
     #[test]
     fn c_lanes_skip_when_gate_unconfirmed() {
-        // 订单流未确认(深度不足):C 路 Skip,A/AS 仍 Trade
+        // 订单流未确认(深度不足):全部 6 路 Skip(新矩阵无 baseline 无门路)
         let out = decide_matrix(0.20, 100.0, 100.0, &rising_mids(), Some(0.345), "btc",
             &TriggerState::default(), &cb(), &of(), true);
         let trades: Vec<&str> = out.iter().filter_map(|o| match o {
             MatrixOutcome::Trade(a) => Some(a.marker), _ => None }).collect();
-        assert_eq!(trades, vec!["CMA", "CMAS"]);
+        assert!(trades.is_empty());
     }
 
     #[test]
