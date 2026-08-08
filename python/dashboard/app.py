@@ -358,7 +358,7 @@ def comeback_trades():
             marker = (b["tier"] or "").split("_T")[0]
             settle = conn.execute(
                 "SELECT decision, reason, ts FROM signals "
-                "WHERE asset = ? AND side = ? AND decision IN ('WON','LOST') "
+                "WHERE asset = ? AND side = ? AND decision IN ('WON','LOST','REFUND') "
                 "ORDER BY ts DESC LIMIT 1",
                 [b["asset"], marker],
             ).fetchone()
@@ -445,7 +445,7 @@ def comeback_stats():
                 fm = (f["side"] or "").split("_T")[0]
                 s = conn.execute(
                     "SELECT reason, ts FROM signals "
-                    "WHERE asset = ? AND side = ? AND decision IN ('WON','LOST') "
+                    "WHERE asset = ? AND side = ? AND decision IN ('WON','LOST','REFUND') "
                     "ORDER BY ts LIMIT 1",
                     [f["asset"], fm],
                 ).fetchone()
