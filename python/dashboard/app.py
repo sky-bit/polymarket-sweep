@@ -433,7 +433,7 @@ def comeback_stats():
             # CMD 是裸 marker(无 _T 后缀)直接相等。CM% 粗筛覆盖 comeback,CMD 单独 OR。
             fills = [f for f in conn.execute(
                 "SELECT asset, price, size, underlying, side FROM sim_fills "
-                "WHERE side LIKE 'CM%' OR side LIKE 'DSD%'"
+                "WHERE side LIKE 'CM%' OR side LIKE 'DSD%' OR side = 'REV'"
             ).fetchall() if (f["side"] or "") == marker or (f["side"] or "").split("_T")[0] == marker]
             settled_pnl = 0.0
             wins = losses = open_n = 0
