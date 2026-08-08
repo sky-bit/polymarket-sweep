@@ -351,16 +351,15 @@ def comeback_trades():
             pass
         out = []
         for b in buys:
-            # 按 asset + marker 精确匹配本路的 SETTLE。
-            # BUY fill 的 side 是 `{marker}_T{tier}`(CMA_T2),settle signal 的 side 是裸
-            # marker(CMA)。必须用 `=` 精确匹配:LIKE 前缀会串味(CMA⊂CMAS、CMCB⊂CMCBS),
-            # 且 SQLite LIKE 里 `_` 是单字符通配符。
+            # 按 condition_id + marker 精确匹配本路的 SETTLE(condition_id 每窗口唯一;
+            # 同一 asset/token 可能被该 marker 多窗口买入,用 asset join 会匹配到别的窗口)。
+            # BUY fill 的 side 是 `{marker}_T{tier}`(CMA_T2),settle signal 的 side 是裸 marker。
             marker = (b["tier"] or "").split("_T")[0]
             settle = conn.execute(
                 "SELECT decision, reason, ts FROM signals "
-                "WHERE asset = ? AND side = ? AND decision IN ('WON','LOST','REFUND') "
+                "WHERE condition_id = ? AND side = ? AND decision IN ('WON','LOST','REFUND') "
                 "ORDER BY ts DESC LIMIT 1",
-                [b["asset"], marker],
+                [b["condition_id"], marker],
             ).fetchone()
             status = "OPEN"
             pnl = None
@@ -445,9 +444,9 @@ def comeback_stats():
                 fm = (f["side"] or "").split("_T")[0]
                 s = conn.execute(
                     "SELECT reason, ts FROM signals "
-                    "WHERE asset = ? AND side = ? AND decision IN ('WON','LOST','REFUND') "
+                    "WHERE condition_id = ? AND side = ? AND decision IN ('WON','LOST','REFUND') "
                     "ORDER BY ts LIMIT 1",
-                    [f["asset"], fm],
+                    [f["condition_id"], fm],
                 ).fetchone()
                 if not s:
                     open_n += 1
