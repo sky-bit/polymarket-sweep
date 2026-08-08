@@ -311,12 +311,12 @@ def comeback_stats():
     + 权益曲线(按 marker 分)。旧 A/B 历史数据(CMA/CMB)也按前缀归入对应 marker。
     """
     # 7 路定义:6 路 comeback 矩阵 + 策略 D(反方向深跌抄底,marker CMD)。
-    LANES = [("CMA", "CMA"), ("CMAS", "CMAS"), ("CMCB", "CMCB"),
-             ("CMCE", "CMCE"), ("CMCBS", "CMCBS"), ("CMCES", "CMCES"),
-             ("CMDA", "CMDA"), ("CMDAS", "CMDAS"), ("CMDB", "CMDB"),
-             ("CMDE", "CMDE"), ("CMDBS", "CMDBS"), ("CMDES", "CMDES"),
-             ("DSDA", "DSDA"), ("DSDAS", "DSDAS"), ("DSDB", "DSDB"),
-             ("DSDE", "DSDE"), ("DSDBS", "DSDBS"), ("DSDES", "DSDES")]
+    LANES = [("CMCB", "CMCB"), ("CMCE", "CMCE"), ("CMCBS", "CMCBS"),
+             ("CMCES", "CMCES"), ("CMSO", "CMSO"), ("CMXR", "CMXR"),
+             ("CMDB", "CMDB"), ("CMDE", "CMDE"), ("CMDBS", "CMDBS"),
+             ("CMDES", "CMDES"), ("CMDSO", "CMDSO"), ("CMDXR", "CMDXR"),
+             ("DSDB", "DSDB"), ("DSDE", "DSDE"), ("DSDBS", "DSDBS"),
+             ("DSDES", "DSDES"), ("DSDSO", "DSDSO"), ("DSDXR", "DSDXR")]
     with db.connect() as conn:
         conn.row_factory = sqlite3.Row
         avg_thr = None
@@ -401,7 +401,7 @@ def comeback_gates():
       CMB_SKIP_TWAP_UNAVAIL — 策略B TWAP 服务不可达
     返回 A/B 各自成交数 + 门控计数 + 最近 TWAP 拦截明细。
     """
-    MARKERS = ["CMA", "CMAS", "CMCB", "CMCE", "CMCBS", "CMCES", "CMDA", "CMDAS", "CMDB", "CMDE", "CMDBS", "CMDES", "DSDA", "DSDAS", "DSDB", "DSDE", "DSDBS", "DSDES"]
+    MARKERS = ["CMCB", "CMCE", "CMCBS", "CMCES", "CMSO", "CMXR", "CMDB", "CMDE", "CMDBS", "CMDES", "CMDSO", "CMDXR", "DSDB", "DSDE", "DSDBS", "DSDES", "DSDSO", "DSDXR"]
     try:
         with db.connect() as conn:
             conn.row_factory = sqlite3.Row

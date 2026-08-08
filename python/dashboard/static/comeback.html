@@ -219,52 +219,52 @@ td.dim{color:var(--muted)}
   </div>
 </div>
 
-<!-- HERO KPI:6 路策略矩阵(每列含该路反向 pnl) -->
+<!-- HERO KPI:6 路策略矩阵(每列含该路反向/顺势 pnl) -->
 <div class="cmp">
   <div class="cmp-row cmp-head">
     <div class="cmp-cell cmp-label">策略矩阵</div>
-    <div class="cmp-cell">CMA<div class="cmp-head-sub">纯comeback·USDC</div></div>
-    <div class="cmp-cell">CMAS<div class="cmp-head-sub">纯comeback·股数</div></div>
-    <div class="cmp-cell">CMCB<div class="cmp-head-sub">订单流·BTC·USDC</div></div>
-    <div class="cmp-cell">CMCE<div class="cmp-head-sub">订单流·ETH·USDC</div></div>
-    <div class="cmp-cell">CMCBS<div class="cmp-head-sub">订单流·BTC·股数</div></div>
-    <div class="cmp-cell">CMCES<div class="cmp-head-sub">订单流·ETH·股数</div></div>
+    <div class="cmp-cell">CMCB<div class="cmp-head-sub">BTC·USDC</div></div>
+    <div class="cmp-cell">CMCE<div class="cmp-head-sub">ETH·USDC</div></div>
+    <div class="cmp-cell">CMCBS<div class="cmp-head-sub">BTC·股数</div></div>
+    <div class="cmp-cell">CMCES<div class="cmp-head-sub">ETH·股数</div></div>
+    <div class="cmp-cell">CMSO<div class="cmp-head-sub">SOL·股数</div></div>
+    <div class="cmp-cell">CMXR<div class="cmp-head-sub">XRP·股数</div></div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">累计盈亏 USDC</div>
-    <div class="cmp-cell" id="kPnl-CMA"><span id="kPnlVal-CMA"></span><div class="rev-pnl" id="kRev-CMA"></div><div class="rev-pnl" id="kDsd-CMA"></div></div>
-    <div class="cmp-cell" id="kPnl-CMAS"><span id="kPnlVal-CMAS"></span><div class="rev-pnl" id="kRev-CMAS"></div><div class="rev-pnl" id="kDsd-CMAS"></div></div>
     <div class="cmp-cell" id="kPnl-CMCB"><span id="kPnlVal-CMCB"></span><div class="rev-pnl" id="kRev-CMCB"></div><div class="rev-pnl" id="kDsd-CMCB"></div></div>
     <div class="cmp-cell" id="kPnl-CMCE"><span id="kPnlVal-CMCE"></span><div class="rev-pnl" id="kRev-CMCE"></div><div class="rev-pnl" id="kDsd-CMCE"></div></div>
     <div class="cmp-cell" id="kPnl-CMCBS"><span id="kPnlVal-CMCBS"></span><div class="rev-pnl" id="kRev-CMCBS"></div><div class="rev-pnl" id="kDsd-CMCBS"></div></div>
     <div class="cmp-cell" id="kPnl-CMCES"><span id="kPnlVal-CMCES"></span><div class="rev-pnl" id="kRev-CMCES"></div><div class="rev-pnl" id="kDsd-CMCES"></div></div>
+    <div class="cmp-cell" id="kPnl-CMSO"><span id="kPnlVal-CMSO"></span><div class="rev-pnl" id="kRev-CMSO"></div><div class="rev-pnl" id="kDsd-CMSO"></div></div>
+    <div class="cmp-cell" id="kPnl-CMXR"><span id="kPnlVal-CMXR"></span><div class="rev-pnl" id="kRev-CMXR"></div><div class="rev-pnl" id="kDsd-CMXR"></div></div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">胜率</div>
-    <div class="cmp-cell" id="kWin-CMA">-</div>
-    <div class="cmp-cell" id="kWin-CMAS">-</div>
     <div class="cmp-cell" id="kWin-CMCB">-</div>
     <div class="cmp-cell" id="kWin-CMCE">-</div>
     <div class="cmp-cell" id="kWin-CMCBS">-</div>
     <div class="cmp-cell" id="kWin-CMCES">-</div>
+    <div class="cmp-cell" id="kWin-CMSO">-</div>
+    <div class="cmp-cell" id="kWin-CMXR">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">已结算 / 持仓</div>
-    <div class="cmp-cell" id="kSet-CMA">-</div>
-    <div class="cmp-cell" id="kSet-CMAS">-</div>
     <div class="cmp-cell" id="kSet-CMCB">-</div>
     <div class="cmp-cell" id="kSet-CMCE">-</div>
     <div class="cmp-cell" id="kSet-CMCBS">-</div>
     <div class="cmp-cell" id="kSet-CMCES">-</div>
+    <div class="cmp-cell" id="kSet-CMSO">-</div>
+    <div class="cmp-cell" id="kSet-CMXR">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">最佳 / 最差</div>
-    <div class="cmp-cell" id="kBest-CMA">-</div>
-    <div class="cmp-cell" id="kBest-CMAS">-</div>
     <div class="cmp-cell" id="kBest-CMCB">-</div>
     <div class="cmp-cell" id="kBest-CMCE">-</div>
     <div class="cmp-cell" id="kBest-CMCBS">-</div>
     <div class="cmp-cell" id="kBest-CMCES">-</div>
+    <div class="cmp-cell" id="kBest-CMSO">-</div>
+    <div class="cmp-cell" id="kBest-CMXR">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">阈值 · P15/N50</div>
@@ -356,12 +356,12 @@ function esc(s){ return String(s==null?'':s).replace(/[&<>]/g,function(c){
 }); }
 
 var LANES = [
-  {m:'CMA', rev:'CMDA', dsd:'DSDA',  color:'#9CA3AF', dash:false, label:'CMA  · baseline·USDC'},
-  {m:'CMAS', rev:'CMDAS', dsd:'DSDAS', color:'#6B7280', dash:true,  label:'CMAS · baseline·股数'},
-  {m:'CMCB', rev:'CMDB', dsd:'DSDB',  color:'#60A5FA', dash:false, label:'CMCB · BTC·USDC'},
-  {m:'CMCE', rev:'CMDE', dsd:'DSDE',  color:'#34D399', dash:false, label:'CMCE · ETH·USDC'},
-  {m:'CMCBS', rev:'CMDBS', dsd:'DSDBS', color:'#3B82F6', dash:true,  label:'CMCBS·BTC·股数'},
-  {m:'CMCES', rev:'CMDES', dsd:'DSDES', color:'#10B981', dash:true,  label:'CMCES·ETH·股数'}
+  {m:'CMCB',  rev:'CMDB',  dsd:'DSDB',  color:'#60A5FA', dash:false, label:'CMCB  · BTC·USDC'},
+  {m:'CMCE',  rev:'CMDE',  dsd:'DSDE',  color:'#34D399', dash:false, label:'CMCE  · ETH·USDC'},
+  {m:'CMCBS', rev:'CMDBS', dsd:'DSDBS', color:'#3B82F6', dash:true,  label:'CMCBS · BTC·股数'},
+  {m:'CMCES', rev:'CMDES', dsd:'DSDES', color:'#10B981', dash:true,  label:'CMCES · ETH·股数'},
+  {m:'CMSO',  rev:'CMDSO', dsd:'DSDSO', color:'#F59E0B', dash:true,  label:'CMSO  · SOL·股数'},
+  {m:'CMXR',  rev:'CMDXR', dsd:'DSDXR', color:'#EF4444', dash:true,  label:'CMXR  · XRP·股数'}
 ];
 var LANE_NAME = {};
 LANES.forEach(function(L){ LANE_NAME[L.m] = L.name; });
