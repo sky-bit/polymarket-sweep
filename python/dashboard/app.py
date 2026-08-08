@@ -339,7 +339,7 @@ def comeback_trades():
         buys = conn.execute(
             "SELECT ts, condition_id, asset, side AS tier, size, price, outcome AS direction, "
             "window_end_ts, underlying, minutes "
-            "FROM sim_fills WHERE side LIKE 'CM%' ORDER BY ts DESC LIMIT 200"
+            "FROM sim_fills WHERE side LIKE 'CM%' OR side = 'REV' ORDER BY ts DESC LIMIT 200"
         ).fetchall()
         thr = {}
         try:
