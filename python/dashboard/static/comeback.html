@@ -401,7 +401,7 @@ var LANES = [
   {m:'CMCBS', rev:'CMDBS', dsd:'DSDBS', color:'#3B82F6', dash:true,  label:'CMCBS · BTC·股数'},
   {m:'CMCES', rev:'CMDES', dsd:'DSDES', color:'#10B981', dash:true,  label:'CMCES · ETH·股数'},
   {m:'CMSO',  rev:'CMDSO', dsd:'DSDSO', color:'#F59E0B', dash:true,  label:'CMSO  · SOL·股数'},
-  {m:'CMXR',  rev:'CMDXR', dsd:'DSDXR', color:'#EF4444', dash:true,  label:'CMXR  · XRP·股数'}
+  {m:'CMXR',  rev:'CMDXR', dsd:'DSDXR', color:'#EF4444', dash:true,  label:'CMXR  · XRP·股数'},
   {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
 ];
 var LANE_NAME = {};
@@ -445,8 +445,7 @@ function renderTrades(data){
   if(!list.length){ $('tbody').innerHTML = '<tr><td colspan="12" class="empty">暂无 comeback 触发 - best_ask 跌破阈值后写入</td></tr>'; return; }
   var html = '';
   for(var i=0;i<list.length;i++){
-    var t = list[i  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
-];
+    var t = list[i];
     var pnlCls = t.pnl==null ? 'dim' : (t.pnl>=0?'r-pos':'r-neg');
     var pnlTxt = t.pnl==null ? '-' : ((t.pnl>=0?'+':'')+t.pnl.toFixed(2));
     var retTxt = t.return_pct==null ? '-' : fmtPct(t.return_pct);
@@ -493,8 +492,7 @@ function renderEq(stats){
 ];
     var m = {}; pts.forEach(function(p){ m[p.ts]=p.cumulative; });
     var prev = null;
-    var data = xs.map(function(t){ if(m[t]!=null) prev=m[t  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
-]; return prev; });
+    var data = xs.map(function(t){ if(m[t]!=null) prev=m[t]; return prev; });
     return { name:L.label, type:'line', data:data, smooth:true, showSymbol:false,
       lineStyle:{color:L.color, width:2, type:L.dash?'dashed':'solid', shadowColor:L.color, shadowBlur:6},
       areaStyle:L.dash?null:{color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:L.color+'38'},{offset:1,color:L.color+'00'}])}
@@ -552,8 +550,7 @@ function renderDistribution(data){
     chart.setOption({
       grid:{left:62, right:22, top:10, bottom:8},
       tooltip:{trigger:'axis', axisPointer:{type:'shadow'}, backgroundColor:'#1B2330', borderColor:'#232C3C', textStyle:{color:'#E7EAF2', fontSize:11},
-        formatter:function(p){ var b=u.buckets[p[0].dataIndex  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
-]; return b.level+' ('+b.range+')<br/>'+p[0].value+'期 · up'+b.yesCount+'/down'+b.noCount; }},
+        formatter:function(p){ var b=u.buckets[p[0].dataIndex]; return b.level+' ('+b.range+')<br/>'+p[0].value+'期 · up'+b.yesCount+'/down'+b.noCount; }},
       xAxis:{type:'value', axisLabel:{color:'#8B93A7', fontSize:9}, splitLine:{lineStyle:{color:'#232C3C', type:'dashed'}}},
       yAxis:{type:'category', data:u.buckets.map(function(b){return b.level;}).reverse(), axisLabel:{color:'#8B93A7', fontSize:9}, axisLine:{lineStyle:{color:'#232C3C'}}, axisTick:{show:false}},
       series:[{type:'bar', data:u.buckets.map(function(b){return {value:b.count, itemStyle:{color:colors[b.level]||'#A78BFA'}};}).reverse(), barWidth:12, label:{show:true, position:'right', color:'#E7EAF2', fontSize:10}}]
@@ -581,8 +578,7 @@ function renderGates(data){
   }
   var html = '';
   for(var i=0;i<recent.length;i++){
-    var g = recent[i  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
-];
+    var g = recent[i];
     html += '<div class="gr-row">'
       + '<span class="gr-time">'+fmtClock(g.ts)+'</span>'
       + '<span class="gr-prod">'+esc(g.underlying)+'</span>'
