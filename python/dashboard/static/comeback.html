@@ -138,6 +138,13 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
 .dist-col-head span{color:var(--muted); font-weight:400; font-family:var(--mono); font-size:10.5px}
 .dist-chart{height:170px; width:100%}
 .dist-col-foot{border-top:1px dashed var(--line); margin-top:4px; padding-top:5px; font-size:10px; color:var(--muted)}
+.dist-tslot{margin-top:6px; padding-top:6px; border-top:1px solid var(--line)}
+.dist-tslot-title{font-size:9px; color:var(--muted); letter-spacing:.1em; text-transform:uppercase; margin-bottom:4px}
+.ts-row{display:flex; align-items:center; gap:5px; padding:2px 0}
+.ts-name{font-size:9px; color:var(--muted); width:86px; flex-shrink:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.ts-bar{flex:1; height:9px; background:var(--panel2); border-radius:2px; overflow:hidden}
+.ts-fill{height:100%; background:#A78BFA; opacity:.6; border-radius:2px}
+.ts-count{font-family:var(--mono); font-size:10px; width:18px; text-align:right; flex-shrink:0}
 @media(max-width:560px){.dist-grid{grid-template-columns:1fr}}
 
 /* trades table */
@@ -512,6 +519,13 @@ function renderDistribution(data){
       + '<div class="dist-col-head"><b>' + u.underlying.toUpperCase() + '</b><span>' + u.total + '期</span></div>'
       + '<div class="dist-chart" id="distC-' + u.underlying + '"></div>'
       + '<div class="dist-col-foot">深度回撤≤40% ' + u.deepDrawdowns + '期(' + ((u.deepDrawdownRate||0)*100).toFixed(1) + '%)</div>'
+      + '<div class="dist-tslot">'
+      + '<div class="dist-tslot-title">最低价出现时段</div>'
+      + u.timeSlots.map(function(s){
+          var pct = u.total ? Math.round(s.count/u.total*100) : 0;
+          return '<div class="ts-row"><span class="ts-name">'+s.slot+'</span><div class="ts-bar"><div class="ts-fill" style="width:'+pct+'%"></div></div><span class="ts-count">'+s.count+'</span></div>';
+        }).join('')
+      + '</div>'
       + '</div>';
   });
   html += '</div>';

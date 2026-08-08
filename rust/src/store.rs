@@ -68,6 +68,7 @@ impl Store {
         // 多产品 ledger:为共享表追加 underlying/minutes 列(仅当表已存在——共享表由 Python 侧建;
         // :memory: 测试库无这些表时跳过,由 create_python_tables 建全列)。PRAGMA 判列后幂等 ALTER。
         Self::migrate_legacy_columns(&conn)?;
+        Self::migrate_comeback_dist_ts(&conn)?;
         // 看板 missed_windows(未成交窗口):bot-owned 表,与 risk_state 同模式建表。
         Self::create_missed_windows(&conn)?;
         Self::create_comeback_tables(&conn)?;
@@ -105,6 +106,18 @@ impl Store {
             if !cols.iter().any(|c| c == "minutes") {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN minutes INTEGER;"))?;
             }
+        }
+        Ok(())
+    }
+
+    /// comeback_dist 加 winner_lowest_ts 列(winner 最低价出现时刻)。幂等。
+    fn migrate_comeback_dist_ts(conn: &Connection) -> Result<()> {
+        if !Self::table_exists(conn, "comeback_dist")? {
+            return Ok(());
+        }
+        let cols = Self::column_names(conn, "comeback_dist")?;
+        if !cols.iter().any(|c| c == "winner_lowest_ts") {
+            conn.execute_batch("ALTER TABLE comeback_dist ADD COLUMN winner_lowest_ts INTEGER;")?;
         }
         Ok(())
     }
@@ -222,7 +235,7 @@ impl Store {
     }
 
     /// comeback 策略两表(bot-owned,幂等创建):
-    ///   comeback_dist:每期结算一行,永久累积(无上限),记录获胜方盘中最低 best_ask;
+    ///   comeback_dist:每期结算一行,永久累积(无上限),记录获胜方盘中最低 best_ask + 出现时刻;
     ///   comeback_threshold:每 underlying 一行,动态阈值缓存(最近 N 期第 15 百分位)。
     fn create_comeback_tables(conn: &Connection) -> Result<()> {
         conn.execute_batch(
@@ -232,6 +245,7 @@ impl Store {
                underlying TEXT NOT NULL,
                winner_side TEXT NOT NULL,
                winner_lowest_ask REAL NOT NULL,
+               winner_lowest_ts INTEGER,
                yes_final REAL,
                ts INTEGER
              );
@@ -248,12 +262,14 @@ impl Store {
     }
 
     /// 写入一条 comeback_dist 记录(每期结算后调用,永久累积)。
+    /// winner_lowest_ts:winner 最低价出现时刻(epoch),用于统计最低价落在窗口哪个时间段。
     pub fn insert_comeback_dist(&self, window_end_ts: i64, underlying: &str, winner_side: &str,
-                                winner_lowest_ask: f64, yes_final: f64, ts: i64) -> Result<()> {
+                                winner_lowest_ask: f64, winner_lowest_ts: Option<i64>,
+                                yes_final: f64, ts: i64) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO comeback_dist (window_end_ts, underlying, winner_side, winner_lowest_ask, yes_final, ts)
-             VALUES (?1,?2,?3,?4,?5,?6)",
-            rusqlite::params![window_end_ts, underlying, winner_side, winner_lowest_ask, yes_final, ts],
+            "INSERT INTO comeback_dist (window_end_ts, underlying, winner_side, winner_lowest_ask, winner_lowest_ts, yes_final, ts)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            rusqlite::params![window_end_ts, underlying, winner_side, winner_lowest_ask, winner_lowest_ts, yes_final, ts],
         )?;
         Ok(())
     }
@@ -807,9 +823,9 @@ mod tests {
     #[test]
     fn comeback_dist_roundtrip() {
         let store = Store::open(":memory:").unwrap();
-        store.insert_comeback_dist(1000, "eth", "up", 0.30, 1.0, 1500).unwrap();
-        store.insert_comeback_dist(1300, "eth", "down", 0.25, 0.0, 1600).unwrap();
-        store.insert_comeback_dist(1600, "btc", "up", 0.20, 1.0, 1700).unwrap();
+        store.insert_comeback_dist(1000, "eth", "up", 0.30, Some(1200), 1.0, 1500).unwrap();
+        store.insert_comeback_dist(1300, "eth", "down", 0.25, Some(1400), 0.0, 1600).unwrap();
+        store.insert_comeback_dist(1600, "btc", "up", 0.20, Some(1650), 1.0, 1700).unwrap();
         let eth = store.recent_winner_lowests("eth", 50).unwrap();
         assert_eq!(eth.len(), 2);
         assert!((eth[0] - 0.30).abs() < 1e-9);
@@ -844,7 +860,7 @@ mod tests {
         for i in 0..60 {
             let end_ts = 1000 + i * 300;
             let lowest = 0.10 + i as f64 * 0.001;
-            store.insert_comeback_dist(end_ts, "eth", "up", lowest, 1.0, end_ts + 100).unwrap();
+            store.insert_comeback_dist(end_ts, "eth", "up", lowest, Some(end_ts), 1.0, end_ts + 100).unwrap();
         }
         let v = store.recent_winner_lowests("eth", 50).unwrap();
         assert_eq!(v.len(), 50);

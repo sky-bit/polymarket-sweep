@@ -217,15 +217,15 @@ def comeback_dist(limit: int = 100):
 
 @app.get("/api/comeback/distribution")
 def comeback_distribution():
-    """获胜方最低胜率分布,按品种分开 + 回撤深度 5 档:
-    ≤20% 极端回撤 / 21~30% 深度回撤 / 31~40% 中度回撤 / 41~50% 轻度回撤 / >50% 未回撤。
-    winner_lowest_ask=winner 盘中最低 best_ask。每品种 5 档统计出现期数 + up/down赢拆分。
+    """获胜方最低胜率分布,按品种 + 回撤 5 档 + 最低价出现时间段。
+    回撤:<=20% 极端 / 21-30% 深度 / 31-40% 中度 / 41-50% 轻度 / >50% 未回撤。
+    时间段:winner 最低价出现时距窗口结束的秒数(>240 前段 / 121-240 中段 / 61-120 后段 / 31-60 临尾 / <=30 最后30s)。
     """
     try:
         with db.connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                "SELECT underlying, winner_side, winner_lowest_ask FROM comeback_dist "
+                "SELECT underlying, winner_side, winner_lowest_ask, winner_lowest_ts, window_end_ts FROM comeback_dist "
                 "WHERE winner_lowest_ask > 0 ORDER BY underlying"
             ).fetchall()
     except sqlite3.OperationalError as exc:
@@ -237,6 +237,51 @@ def comeback_distribution():
     for r in rows:
         per.setdefault(r["underlying"], []).append(r)
 
+    def bucketize(items):
+        buckets = [
+            {"level": "极端回撤", "range": "≤20%", "lo": 1, "hi": 20, "count": 0, "yesCount": 0, "noCount": 0},
+            {"level": "深度回撤", "range": "21~30%", "lo": 21, "hi": 30, "count": 0, "yesCount": 0, "noCount": 0},
+            {"level": "中度回撤", "range": "31~40%", "lo": 31, "hi": 40, "count": 0, "yesCount": 0, "noCount": 0},
+            {"level": "轻度回撤", "range": "41~50%", "lo": 41, "hi": 50, "count": 0, "yesCount": 0, "noCount": 0},
+            {"level": "未回撤", "range": ">50%", "lo": 51, "hi": 99, "count": 0, "yesCount": 0, "noCount": 0},
+        ]
+        # 时间段:距窗口结束秒数
+        slots = [
+            {"slot": "开盘~前段(剩>240s)", "lo": 240, "hi": 99999, "count": 0},
+            {"slot": "中段(剩121-240s)", "lo": 121, "hi": 240, "count": 0},
+            {"slot": "后段(剩61-120s)", "lo": 61, "hi": 120, "count": 0},
+            {"slot": "临尾(剩31-60s)", "lo": 31, "hi": 60, "count": 0},
+            {"slot": "最后30s(剩0-30s)", "lo": 0, "hi": 30, "count": 0},
+        ]
+        yes = no = 0
+        for r in items:
+            pct = max(1, min(99, int(round(r["winner_lowest_ask"] * 100))))
+            for b in buckets:
+                if b["lo"] <= pct <= b["hi"]:
+                    b["count"] += 1
+                    if r["winner_side"] == "up":
+                        b["yesCount"] += 1
+                        yes += 1
+                    else:
+                        b["noCount"] += 1
+                        no += 1
+                    break
+            # 时间段(有 ts 才统计)
+            if r["winner_lowest_ts"] and r["window_end_ts"]:
+                secs = r["window_end_ts"] - r["winner_lowest_ts"]
+                for s in slots:
+                    if s["lo"] <= secs <= s["hi"]:
+                        s["count"] += 1
+                        break
+        total = len(items)
+        deep = buckets[0]["count"] + buckets[1]["count"] + buckets[2]["count"]
+        return {"buckets": buckets, "timeSlots": slots, "total": total,
+                "yesWins": yes, "noWins": no, "deepDrawdowns": deep,
+                "deepDrawdownRate": round(deep / total, 4) if total else 0}
+
+    underlyings = [dict({"underlying": und}, **bucketize(items)) for und, items in per.items()]
+    total = len(rows)
+    return {"underlyings": underlyings, "total": total}
     def bucketize(items):
         buckets = [
             {"level": "极端回撤", "range": "≤20%", "lo": 1, "hi": 20, "count": 0, "yesCount": 0, "noCount": 0},

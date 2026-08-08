@@ -1220,7 +1220,7 @@ async fn main() -> Result<()> {
                 // 止血:只买 up(down 只 update_lowest 跟阈值,不交易)。
                 if let Some(ref cb) = cb_cfg {
                     // (1) 数据积累:recorder 跟踪每方向盘中最低 best_ask(up/down 都要,winner 视角)。
-                    recorder.update_lowest(&w.underlying, w.end_ts, &side, Some(ask));
+                    recorder.update_lowest(&w.underlying, w.end_ts, &side, Some(ask), now);
                     // (2) 维护中间价 ring buffer(订单流反转门的动量输入)。
                     let mid = (book.best_bid + ask) / 2.0;
                     mid_bufs.entry(asset_id.clone())

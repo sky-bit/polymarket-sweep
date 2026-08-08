@@ -178,7 +178,7 @@ mod tests {
         let store = Store::open(":memory:").unwrap();
         for i in 0..50 {
             let end_ts = 1000 + i * 300;
-            store.insert_comeback_dist(end_ts, "eth", "up", 0.10 + i as f64 * 0.001, 1.0, end_ts).unwrap();
+            store.insert_comeback_dist(end_ts, "eth", "up", 0.10 + i as f64 * 0.001, None, 1.0, end_ts).unwrap();
         }
         let p = update_threshold(&store, "eth", 50, 99999).unwrap();
         assert!(p.is_some());
@@ -192,7 +192,7 @@ mod tests {
         // 仅 5 期样本:仍算(冷启动),sample_size=5
         let store = Store::open(":memory:").unwrap();
         for i in 0..5 {
-            store.insert_comeback_dist(1000 + i * 300, "eth", "up", 0.20 + i as f64 * 0.01, 1.0, 1000).unwrap();
+            store.insert_comeback_dist(1000 + i * 300, "eth", "up", 0.20 + i as f64 * 0.01, None, 1.0, 1000).unwrap();
         }
         let p = update_threshold(&store, "eth", 50, 2000).unwrap();
         assert!(p.is_some());
