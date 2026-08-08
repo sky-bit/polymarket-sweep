@@ -120,6 +120,7 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
 .chart-head h2{margin:0; font-size:12px; font-weight:700; letter-spacing:.14em; text-transform:uppercase}
 .chart-sub{font-size:10.5px; color:var(--muted); letter-spacing:.04em}
 #eqChart{height:260px; min-height:220px}
+#distChart{height:260px; min-height:220px}
 
 /* trades table */
 .tbl-panel{
@@ -278,6 +279,15 @@ td.dim{color:var(--muted)}
     <span class="chart-sub" id="eqSub">USDC · 按结算时间累计</span>
   </div>
   <div id="eqChart"></div>
+</div>
+
+<!-- WINNER LOWEST DISTRIBUTION (1~99%) -->
+<div class="chart-panel">
+  <div class="chart-head">
+    <h2>获胜方最低胜率分布 · 1~99%</h2>
+    <span class="chart-sub" id="distSub">读取中</span>
+  </div>
+  <div id="distChart"></div>
 </div>
 
 <!-- ORDERFLOW GATE PANEL (C 路:深度失衡 + 中间价动量反转门) -->
@@ -467,6 +477,33 @@ function renderEq(stats){
   }, true);
 }
 
+var distChart = null;
+function renderDistribution(data){
+  var dist = data && Array.isArray(data.dist) ? data.dist : [];
+  if(!distChart){
+    distChart = echarts.init($('distChart'));
+    window.addEventListener('resize', function(){ distChart && distChart.resize(); });
+  }
+  var pcts = dist.map(function(d){ return d.pct; });
+  var counts = dist.map(function(d){ return d.count; });
+  var yesC = dist.map(function(d){ return d.yesCount; });
+  var noC = dist.map(function(d){ return d.noCount; });
+  $('distSub').textContent = '总期数 ' + (data.total||0) + ' · up赢 ' + (data.yesWins||0) + ' · down赢 ' + (data.noWins||0)
+    + ' · 深度回撤(<40%) ' + (data.deepDrawdowns||0) + ' 次(' + ((data.deepDrawdownRate||0)*100).toFixed(1) + '%)';
+  distChart.setOption({
+    grid:{left:44, right:16, top:30, bottom:34},
+    tooltip:{trigger:'axis', axisPointer:{type:'shadow'}, backgroundColor:'#1B2330', borderColor:'#232C3C', textStyle:{color:'#E7EAF2'}},
+    legend:{data:['出现次数','up赢','down赢'], textStyle:{color:'#8B93A7', fontSize:10}, top:4},
+    xAxis:{type:'category', data:pcts, name:'获胜方最低胜率%', nameTextStyle:{color:'#8B93A7', fontSize:10}, axisLabel:{color:'#8B93A7', fontSize:9, interval:9}, axisLine:{lineStyle:{color:'#232C3C'}}},
+    yAxis:{type:'value', axisLabel:{color:'#8B93A7', fontSize:10}, splitLine:{lineStyle:{color:'#232C3C', type:'dashed'}}},
+    series:[
+      {name:'出现次数', type:'bar', data:counts, itemStyle:{color:'#A78BFA', opacity:0.7}},
+      {name:'up赢', type:'bar', data:yesC, itemStyle:{color:'#34D399', opacity:0.5}},
+      {name:'down赢', type:'bar', data:noC, itemStyle:{color:'#FF5D6C', opacity:0.5}}
+    ]
+  }, true);
+}
+
 function renderGates(data){
   var c = data && data.counts ? data.counts : {};
   var buys = (data && data.buys) || {};
@@ -502,7 +539,8 @@ async function load(){
     var results = await Promise.allSettled([
       getJSON('/api/comeback/stats'),
       getJSON('/api/comeback/trades'),
-      getJSON('/api/comeback/gates')
+      getJSON('/api/comeback/gates'),
+      getJSON('/api/comeback/distribution')
     ]);
     var errs = [];
     if(results[0].status==='fulfilled'){ renderHero(results[0].value); renderEq(results[0].value); }
@@ -511,6 +549,8 @@ async function load(){
     else errs.push('trades');
     if(results[2].status==='fulfilled') renderGates(results[2].value);
     else errs.push('gates');
+    if(results[3].status==='fulfilled') renderDistribution(results[3].value);
+    else errs.push('distribution');
     var d = new Date();
     var ok = errs.length===0;
     $('fresh').textContent = d.toTimeString().slice(0,8) + ' · ' + (ok?'已刷新':'失败: '+errs.join(','));

@@ -215,6 +215,47 @@ def comeback_dist(limit: int = 100):
     return {"dist": [dict(r) for r in rows]}
 
 
+@app.get("/api/comeback/distribution")
+def comeback_distribution():
+    """获胜方最低胜率分布(1~99%):每期 winner 盘中最低 YES 概率,按百分位统计出现次数。
+    对齐 eth-options-monitor 的 getDistribution。winner_lowest_ask=winner 盘中最低 best_ask。
+    """
+    try:
+        with db.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT underlying, winner_side, winner_lowest_ask FROM comeback_dist "
+                "WHERE winner_lowest_ask > 0"
+            ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return {"dist": [], "total": 0, "yesWins": 0, "noWins": 0, "deepDrawdowns": 0, "deepDrawdownRate": 0}
+        raise
+    dist = [{"pct": i+1, "count": 0, "yesCount": 0, "noCount": 0} for i in range(99)]
+    total = yes_wins = no_wins = deep = 0
+    for r in rows:
+        pct = max(1, min(99, int(round(r["winner_lowest_ask"] * 100))))
+        d = dist[pct - 1]
+        d["count"] += 1
+        if r["winner_side"] == "up":
+            d["yesCount"] += 1
+            yes_wins += 1
+        else:
+            d["noCount"] += 1
+            no_wins += 1
+        total += 1
+        if r["winner_lowest_ask"] < 0.40:
+            deep += 1
+    return {
+        "dist": dist,
+        "total": total,
+        "yesWins": yes_wins,
+        "noWins": no_wins,
+        "deepDrawdowns": deep,
+        "deepDrawdownRate": round(deep / total, 4) if total else 0,
+    }
+
+
 @app.get("/api/comeback/fills")
 def comeback_fills():
     """Comeback 触发成交(sim_fills 中 side LIKE 'CM%' 的行,含 CMA_/CMB_ 两策略)。
