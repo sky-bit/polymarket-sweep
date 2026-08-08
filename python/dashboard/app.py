@@ -413,7 +413,8 @@ def comeback_stats():
              ("CMDB", "CMDB"), ("CMDE", "CMDE"), ("CMDBS", "CMDBS"),
              ("CMDES", "CMDES"), ("CMDSO", "CMDSO"), ("CMDXR", "CMDXR"),
              ("DSDB", "DSDB"), ("DSDE", "DSDE"), ("DSDBS", "DSDBS"),
-             ("DSDES", "DSDES"), ("DSDSO", "DSDSO"), ("DSDXR", "DSDXR")]
+             ("DSDES", "DSDES"), ("DSDSO", "DSDSO"), ("DSDXR", "DSDXR"),
+             ("REV", "REV")]
     with db.connect() as conn:
         conn.row_factory = sqlite3.Row
         avg_thr = None
@@ -498,7 +499,7 @@ def comeback_gates():
       CMB_SKIP_TWAP_UNAVAIL — 策略B TWAP 服务不可达
     返回 A/B 各自成交数 + 门控计数 + 最近 TWAP 拦截明细。
     """
-    MARKERS = ["CMCB", "CMCE", "CMCBS", "CMCES", "CMSO", "CMXR", "CMDB", "CMDE", "CMDBS", "CMDES", "CMDSO", "CMDXR", "DSDB", "DSDE", "DSDBS", "DSDES", "DSDSO", "DSDXR"]
+    MARKERS = ["CMCB", "CMCE", "CMCBS", "CMCES", "CMSO", "CMXR", "CMDB", "CMDE", "CMDBS", "CMDES", "CMDSO", "CMDXR", "DSDB", "DSDE", "DSDBS", "DSDES", "DSDSO", "DSDXR", "REV"]
     try:
         with db.connect() as conn:
             conn.row_factory = sqlite3.Row

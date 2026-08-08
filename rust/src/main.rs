@@ -1064,11 +1064,12 @@ async fn main() -> Result<()> {
     // down 顺势:down_streak[(underlying, marker)] = 该路连续 down 赢次数(>=2 时顺势买 down)。
     let mut down_streak: HashMap<(String, String), u32> = HashMap::new();
     let mut cmd_trig: HashSet<(i64, String, String)> = HashSet::new();
-    // 启动恢复:已有反向/顺势 fill(side=CMDA../DSDA..)的 (window_end, underlying, marker) 标记已触发。
+    // 启动恢复:已有反向/顺势/REV fill 的 (window_end, underlying, marker) 标记已触发。
     if let Ok(rows) = store.recent_comeback_fills_today() {
         for fill in rows {
             let s = &fill.2;
-            if REVERSE_MARKERS.contains(&s.as_str()) || DSD_MARKERS.contains(&s.as_str()) {
+            if REVERSE_MARKERS.contains(&s.as_str()) || DSD_MARKERS.contains(&s.as_str())
+               || s == "REV" {
                 cmd_trig.insert((fill.0, fill.1, s.clone()));
             }
         }
@@ -1336,6 +1337,27 @@ async fn main() -> Result<()> {
                     } else {
                         true // 无 Trade 或拐点未确认 → 不涉及
                     };
+                    // (5.8) 反买 down(REV):up 跌破阈值 + 拐点确认时,直接反买 down。
+                    // 数据:跌破 p15 的 up 93% 输(down 赢),反买 down 期望 +15%/份。
+                    // 不做 Chainlink 方向判断(用户要求直接反买)。
+                    if has_trade && bottom_confirmed && sd_cfg.enabled {
+                        let rev_combo = (w.end_ts, w.underlying.clone(), "REV".to_string());
+                        if !cmd_trig.contains(&rev_combo) && trading_enabled {
+                            // 找同窗口 down token(asset_to_ctx 里 side=="down")
+                            let down_info = asset_to_ctx.iter().find(|(_, (_, w2, s2))| {
+                                w2.underlying == w.underlying && w2.end_ts == w.end_ts && s2 == "down"
+                            }).map(|(a, (c, _, _))| (a.clone(), c.clone()));
+                            if let Some((down_asset, down_cond)) = down_info {
+                                let down_ask = 1.0 - ask; // 5m 盘 up+down≈1
+                                if down_ask > 0.0 && down_ask < 1.0 {
+                                    sd_buy_down(&mut pb, &mut store, now, &down_asset, &down_cond,
+                                                &w.underlying, w.minutes, down_ask, 0.0, 0.0,
+                                                1e9, w.end_ts, "REV", sd_cfg.shares as f64,
+                                                "down", &mut cmd_trig, &mut bought, 1).await;
+                                }
+                            }
+                        }
+                    }
                     // (5.7) 尾盘时间门:已放开(2026-08-08)。数据证明 winner 深跌反弹多发生在
                     // 窗口早中期(前段/中段 >120s),尾盘门(60s)拦掉了早中期深跌确认的机会(693次)。
                     // 不再限制下单时间,让阈值/拐点/Chainlink 方向门决定入场。
@@ -1707,7 +1729,8 @@ async fn main() -> Result<()> {
                         // strategy 列值:marker(CMA/CMAS/CMCB/CMCE/CMCBS/CMCES/CMD + 反向 marker);恢复兜底/非 CM → "A"。
                         let strat = if matrix::ALL_MARKERS.contains(&tag.as_str())
                             || REVERSE_MARKERS.contains(&tag.as_str())
-                            || DSD_MARKERS.contains(&tag.as_str()) {
+                            || DSD_MARKERS.contains(&tag.as_str())
+                            || tag == "REV" {
                             tag.as_str()
                         } else { "A" };
                         // 策略 D 每路独立 streak/countdown:只对 6 路 comeback(非反向)的仓位更新。
