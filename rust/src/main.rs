@@ -1324,6 +1324,19 @@ async fn main() -> Result<()> {
                         // 无 Trade(未跌破/已触发/深跌)→ 不涉及拐点门,放行(让 Skip 记录)
                         true
                     };
+                    // (5.6) Chainlink 方向交叉确认(原扫尾 compute_signal 逻辑):
+                    // comeback 只买 up → Chainlink 也应涨(cl >= ref)。跌 → 方向矛盾 → 整窗跳过。
+                    // 无 Chainlink/ref → fail-closed 不买(方向未确认)。
+                    let cl_dir_ok = if has_trade && bottom_confirmed {
+                        let sym = symbol_for(&w.underlying);
+                        let cl_now = prices.lock().unwrap().prices.get(&sym).copied();
+                        match (cl_now, w.reference_price) {
+                            (Some(cl), Some(rp)) if rp > 0.0 => cl >= rp,
+                            _ => false,
+                        }
+                    } else {
+                        true // 无 Trade 或拐点未确认 → 不涉及
+                    };
                     // (6) 遍历 6 路结果:Skip 记信号;Trade 下单 + 成交后 mark_triggered。
                     for o in &outcomes {
                         let marker = matrix::outcome_marker(o);
@@ -1337,6 +1350,17 @@ async fn main() -> Result<()> {
                                 );
                             }
                             matrix::MatrixOutcome::Trade(act) => {
+                                // Chainlink 方向门: comeback 买 up,Chainlink 也应涨。
+                                // 方向矛盾或无数据 → 跳过(fail-closed)。
+                                if !cl_dir_ok {
+                                    let _ = Store::record_signal_conn(
+                                        &store.conn, now, &cond, &asset_id, &format!("{}_T{}", act.marker, act.tier),
+                                        ask, book.cum_bid_depth, book.cum_ask_depth,
+                                        &format!("{}_SKIP", act.marker), "chainlink方向矛盾/无数据",
+                                        &w.underlying, w.minutes,
+                                    );
+                                    continue;
+                                }
                                 // 拐点门:跌破阈值但未触底回升 → 不买,记 pending 等下个 book 事件。
                                 if !bottom_confirmed {
                                     let _ = Store::record_signal_conn(
