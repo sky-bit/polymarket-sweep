@@ -431,7 +431,7 @@ def comeback_stats():
             # marker 归属在 Python 侧精确判定:CMA/CMAS/CMCB/... 用 split('_T')[0];
             # CMD 是裸 marker(无 _T 后缀)直接相等。CM% 粗筛覆盖 comeback,CMD 单独 OR。
             fills = [f for f in conn.execute(
-                "SELECT asset, price, size, underlying, side FROM sim_fills "
+                "SELECT condition_id, asset, price, size, underlying, side FROM sim_fills "
                 "WHERE side LIKE 'CM%' OR side LIKE 'DSD%' OR side IN ('REV','REVM')"
             ).fetchall() if (f["side"] or "") == marker or (f["side"] or "").split("_T")[0] == marker]
             settled_pnl = 0.0
