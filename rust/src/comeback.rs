@@ -68,7 +68,7 @@ pub fn shares_for_tier(tier: u8) -> u32 {
     }
 }
 
-/// 完整信号决策:幂等检查 + 三档判定。返回 stake_usdc(USDC 名义额)。
+/// 完整信号决策:幂等检查 + 阈值门 + 三档判定。返回 stake_usdc(USDC 名义额)。
 pub fn decide_buy(best_ask: f64, threshold: Option<f64>, already_triggered: bool,
                   cfg: &ComebackCfg) -> ComebackDecision {
     if already_triggered {
@@ -76,6 +76,14 @@ pub fn decide_buy(best_ask: f64, threshold: Option<f64>, already_triggered: bool
     }
     if best_ask < cfg.min_entry_price {
         return ComebackDecision::Skip { reason: "深跌死区(< min_entry_price)".into() };
+    }
+    // 阈值门:动态阈值(p15)存在时,它是唯一入场上限 —— best_ask >= threshold → Skip。
+    // tier 的绝对边界(tier1_max/tier2_max)只在冷启动(threshold=None)时生效。
+    // 修复:之前 tier2_max=0.25 > threshold=0.14,导致 0.15-0.25 的价格绕过阈值直接买入。
+    if let Some(th) = threshold {
+        if best_ask >= th {
+            return ComebackDecision::Skip { reason: "best_ask 未跌破动态阈值(p15)".into() };
+        }
     }
     match tier_size(best_ask, threshold, cfg.tier1_max, cfg.tier2_max,
                     cfg.tier1_size, cfg.tier2_size, cfg.tier3_size) {
