@@ -604,8 +604,7 @@ async function load(){
       getJSON('/api/comeback/gates'),
       getJSON('/api/comeback/distribution')
     ]);
-    var errs = [  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
-];
+    var errs = [];
     if(results[0].status==='fulfilled'){ renderHero(results[0].value); renderEq(results[0].value); }
     else errs.push('stats');
     if(results[1].status==='fulfilled') renderTrades(results[1].value);
