@@ -1032,6 +1032,9 @@ async fn main() -> Result<()> {
     // ask 触底回升(>running_min+revert)才放行买入。窗口滚动时旧 asset 退订,
     // running_min 随之失效(下次该 asset 出现是新窗口,or_insert 重置)。
     let mut running_min: HashMap<String, f64> = HashMap::new();
+    // REV/REVM 的 down 触底跟踪:down token 盘中最低 best_ask。
+    // 信号(up 跌破 p15)出现后,等 down 触底(不再创新低)才买,抓 down 最低入场价。
+    let mut down_running_min: HashMap<String, f64> = HashMap::new();
     // 启动时从 sim_fills 恢复本期已触发的 marker(side 列前缀含 marker)。
     // DB 可能冷启动(空库 / sim_fills 表不存在)→ recent_comeback_fills_today 返回空 vec 安全跳过。
     match store.recent_comeback_fills_today() {
@@ -1231,6 +1234,13 @@ async fn main() -> Result<()> {
                     //     但策略 D 例外(每路独立):某路连胜中断激活后,down 跌入深跌区(<=max_ask)
                     //     时该路买 down shares 股(顺势追反转)。每路各自 marker(CMDA/CMDAS/...)。
                     if side != "up" {
+                        // 跟踪 down token 盘中最低价(REV/REVM 触底判断用)。
+                        if sd_cfg.enabled {
+                            let drmin = down_running_min.entry(asset_id.clone()).or_insert(ask);
+                            if ask < *drmin {
+                                *drmin = ask;
+                            }
+                        }
                         if sd_cfg.enabled {
                             let shares = sd_cfg.shares as f64;
                             // 遍历 6 路,各自检查 countdown + 幂等 + 买入(同 down token,不同 marker 归因)。
@@ -1349,7 +1359,11 @@ async fn main() -> Result<()> {
                             }).map(|(a, (c, _, _))| (a.clone(), c.clone()));
                             if let Some((down_asset, down_cond)) = down_info {
                                 let down_ask = 1.0 - ask; // 5m 盘 up+down≈1
-                                if down_ask > 0.0 && down_ask < 1.0 {
+                                // down 触底确认:方向已定(up 跌破 p15=down 赢),等 down 触底回升
+                                // (down_ask >= down_running_min + revert)再买,抓 down 最低入场价。
+                                let drmin = down_running_min.get(&down_asset).copied().unwrap_or(down_ask);
+                                let down_bottom = down_ask >= drmin + cb.revert;
+                                if down_bottom && down_ask > 0.0 && down_ask < 1.0 {
                                     sd_buy_down(&mut pb, &mut store, now, &down_asset, &down_cond,
                                                 &w.underlying, w.minutes, down_ask, 0.0, 0.0,
                                                 1e9, w.end_ts, "REV", sd_cfg.shares as f64,
@@ -1358,8 +1372,8 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    // (5.9) REVM:复制 REV,但下单节点在最低位置 —— up 跌破 p15 即买 down,
-                    // **不做拐点确认**(不等触底回升,在深跌区直接反买)。仅条件更宽松。
+                    // (5.9) REVM:复制 REV,但仅 down 触底确认(不做 up 拐点)。方向已定,
+                    // 等 down 触底回升再买(抓 down 最低入场价),比 REV 少 up 拐点条件。
                     if has_trade && sd_cfg.enabled {
                         let revm_combo = (w.end_ts, w.underlying.clone(), "REVM".to_string());
                         if !cmd_trig.contains(&revm_combo) && trading_enabled {
@@ -1368,7 +1382,9 @@ async fn main() -> Result<()> {
                             }).map(|(a, (c, _, _))| (a.clone(), c.clone()));
                             if let Some((down_asset, down_cond)) = down_info {
                                 let down_ask = 1.0 - ask;
-                                if down_ask > 0.0 && down_ask < 1.0 {
+                                let drmin = down_running_min.get(&down_asset).copied().unwrap_or(down_ask);
+                                let down_bottom = down_ask >= drmin + cb.revert;
+                                if down_bottom && down_ask > 0.0 && down_ask < 1.0 {
                                     sd_buy_down(&mut pb, &mut store, now, &down_asset, &down_cond,
                                                 &w.underlying, w.minutes, down_ask, 0.0, 0.0,
                                                 1e9, w.end_ts, "REVM", sd_cfg.shares as f64,
