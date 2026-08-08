@@ -217,8 +217,9 @@ def comeback_dist(limit: int = 100):
 
 @app.get("/api/comeback/distribution")
 def comeback_distribution():
-    """获胜方最低胜率分布(1~99%):每期 winner 盘中最低 YES 概率,按百分位统计出现次数。
-    对齐 eth-options-monitor 的 getDistribution。winner_lowest_ask=winner 盘中最低 best_ask。
+    """获胜方最低胜率分布,按回撤深度分 5 档:
+    ≤20% 极端回撤 / 21~30% 深度回撤 / 31~40% 中度回撤 / 41~50% 轻度回撤 / >50% 未回撤。
+    winner_lowest_ask=winner 盘中最低 best_ask(越低=回撤越深)。每档统计出现期数 + up/down赢拆分。
     """
     try:
         with db.connect() as conn:
@@ -229,25 +230,32 @@ def comeback_distribution():
             ).fetchall()
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc).lower():
-            return {"dist": [], "total": 0, "yesWins": 0, "noWins": 0, "deepDrawdowns": 0, "deepDrawdownRate": 0}
+            return {"buckets": [], "total": 0, "yesWins": 0, "noWins": 0, "deepDrawdowns": 0, "deepDrawdownRate": 0}
         raise
-    dist = [{"pct": i+1, "count": 0, "yesCount": 0, "noCount": 0} for i in range(99)]
-    total = yes_wins = no_wins = deep = 0
+    buckets = [
+        {"level": "极端回撤", "range": "≤20%", "lo": 1, "hi": 20, "count": 0, "yesCount": 0, "noCount": 0},
+        {"level": "深度回撤", "range": "21~30%", "lo": 21, "hi": 30, "count": 0, "yesCount": 0, "noCount": 0},
+        {"level": "中度回撤", "range": "31~40%", "lo": 31, "hi": 40, "count": 0, "yesCount": 0, "noCount": 0},
+        {"level": "轻度回撤", "range": "41~50%", "lo": 41, "hi": 50, "count": 0, "yesCount": 0, "noCount": 0},
+        {"level": "未回撤", "range": ">50%", "lo": 51, "hi": 99, "count": 0, "yesCount": 0, "noCount": 0},
+    ]
+    total = yes_wins = no_wins = 0
     for r in rows:
         pct = max(1, min(99, int(round(r["winner_lowest_ask"] * 100))))
-        d = dist[pct - 1]
-        d["count"] += 1
-        if r["winner_side"] == "up":
-            d["yesCount"] += 1
-            yes_wins += 1
-        else:
-            d["noCount"] += 1
-            no_wins += 1
+        for b in buckets:
+            if b["lo"] <= pct <= b["hi"]:
+                b["count"] += 1
+                if r["winner_side"] == "up":
+                    b["yesCount"] += 1
+                    yes_wins += 1
+                else:
+                    b["noCount"] += 1
+                    no_wins += 1
+                break
         total += 1
-        if r["winner_lowest_ask"] < 0.40:
-            deep += 1
+    deep = buckets[0]["count"] + buckets[1]["count"] + buckets[2]["count"]  # ≤40% 三档
     return {
-        "dist": dist,
+        "buckets": buckets,
         "total": total,
         "yesWins": yes_wins,
         "noWins": no_wins,
