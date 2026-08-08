@@ -1069,7 +1069,7 @@ async fn main() -> Result<()> {
         for fill in rows {
             let s = &fill.2;
             if REVERSE_MARKERS.contains(&s.as_str()) || DSD_MARKERS.contains(&s.as_str())
-               || s == "REV" {
+               || s == "REV" || s == "REVM" {
                 cmd_trig.insert((fill.0, fill.1, s.clone()));
             }
         }
@@ -1353,6 +1353,25 @@ async fn main() -> Result<()> {
                                     sd_buy_down(&mut pb, &mut store, now, &down_asset, &down_cond,
                                                 &w.underlying, w.minutes, down_ask, 0.0, 0.0,
                                                 1e9, w.end_ts, "REV", sd_cfg.shares as f64,
+                                                "down", &mut cmd_trig, &mut bought, 1).await;
+                                }
+                            }
+                        }
+                    }
+                    // (5.9) REVM:复制 REV,但下单节点在最低位置 —— up 跌破 p15 即买 down,
+                    // **不做拐点确认**(不等触底回升,在深跌区直接反买)。仅条件更宽松。
+                    if has_trade && sd_cfg.enabled {
+                        let revm_combo = (w.end_ts, w.underlying.clone(), "REVM".to_string());
+                        if !cmd_trig.contains(&revm_combo) && trading_enabled {
+                            let down_info = asset_to_ctx.iter().find(|(_, (_, w2, s2))| {
+                                w2.underlying == w.underlying && w2.end_ts == w.end_ts && s2 == "down"
+                            }).map(|(a, (c, _, _))| (a.clone(), c.clone()));
+                            if let Some((down_asset, down_cond)) = down_info {
+                                let down_ask = 1.0 - ask;
+                                if down_ask > 0.0 && down_ask < 1.0 {
+                                    sd_buy_down(&mut pb, &mut store, now, &down_asset, &down_cond,
+                                                &w.underlying, w.minutes, down_ask, 0.0, 0.0,
+                                                1e9, w.end_ts, "REVM", sd_cfg.shares as f64,
                                                 "down", &mut cmd_trig, &mut bought, 1).await;
                                 }
                             }
@@ -1730,7 +1749,7 @@ async fn main() -> Result<()> {
                         let strat = if matrix::ALL_MARKERS.contains(&tag.as_str())
                             || REVERSE_MARKERS.contains(&tag.as_str())
                             || DSD_MARKERS.contains(&tag.as_str())
-                            || tag == "REV" {
+                            || tag == "REV" || tag == "REVM" {
                             tag.as_str()
                         } else { "A" };
                         // 策略 D 每路独立 streak/countdown:只对 6 路 comeback(非反向)的仓位更新。

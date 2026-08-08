@@ -339,7 +339,7 @@ def comeback_trades():
         buys = conn.execute(
             "SELECT ts, condition_id, asset, side AS tier, size, price, outcome AS direction, "
             "window_end_ts, underlying, minutes "
-            "FROM sim_fills WHERE side LIKE 'CM%' OR side = 'REV' ORDER BY ts DESC LIMIT 200"
+            "FROM sim_fills WHERE side LIKE 'CM%' OR side IN ('REV','REVM') ORDER BY ts DESC LIMIT 200"
         ).fetchall()
         thr = {}
         try:
@@ -414,7 +414,7 @@ def comeback_stats():
              ("CMDES", "CMDES"), ("CMDSO", "CMDSO"), ("CMDXR", "CMDXR"),
              ("DSDB", "DSDB"), ("DSDE", "DSDE"), ("DSDBS", "DSDBS"),
              ("DSDES", "DSDES"), ("DSDSO", "DSDSO"), ("DSDXR", "DSDXR"),
-             ("REV", "REV")]
+             ("REV", "REV"), ("REVM", "REVM")]
     with db.connect() as conn:
         conn.row_factory = sqlite3.Row
         avg_thr = None
@@ -433,7 +433,7 @@ def comeback_stats():
             # CMD 是裸 marker(无 _T 后缀)直接相等。CM% 粗筛覆盖 comeback,CMD 单独 OR。
             fills = [f for f in conn.execute(
                 "SELECT asset, price, size, underlying, side FROM sim_fills "
-                "WHERE side LIKE 'CM%' OR side LIKE 'DSD%' OR side = 'REV'"
+                "WHERE side LIKE 'CM%' OR side LIKE 'DSD%' OR side IN ('REV','REVM')"
             ).fetchall() if (f["side"] or "") == marker or (f["side"] or "").split("_T")[0] == marker]
             settled_pnl = 0.0
             wins = losses = open_n = 0
@@ -499,7 +499,7 @@ def comeback_gates():
       CMB_SKIP_TWAP_UNAVAIL — 策略B TWAP 服务不可达
     返回 A/B 各自成交数 + 门控计数 + 最近 TWAP 拦截明细。
     """
-    MARKERS = ["CMCB", "CMCE", "CMCBS", "CMCES", "CMSO", "CMXR", "CMDB", "CMDE", "CMDBS", "CMDES", "CMDSO", "CMDXR", "DSDB", "DSDE", "DSDBS", "DSDES", "DSDSO", "DSDXR", "REV"]
+    MARKERS = ["CMCB", "CMCE", "CMCBS", "CMCES", "CMSO", "CMXR", "CMDB", "CMDE", "CMDBS", "CMDES", "CMDSO", "CMDXR", "DSDB", "DSDE", "DSDBS", "DSDES", "DSDSO", "DSDXR", "REV", "REVM"]
     try:
         with db.connect() as conn:
             conn.row_factory = sqlite3.Row

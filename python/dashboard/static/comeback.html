@@ -91,7 +91,7 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
   border-radius:10px; overflow:hidden; margin-bottom:18px;
   display:flex; flex-direction:column; gap:1px;
 }
-.cmp-row{display:grid; grid-template-columns:1.0fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr; gap:1px; background:var(--line)}
+.cmp-row{display:grid; grid-template-columns:0.9fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr; gap:1px; background:var(--line)}
 .cmp-cell{background:var(--panel); padding:11px 12px; min-width:0; font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:15px; font-weight:600; white-space:nowrap}
 .cmp-cell.label, .cmp-cell .cmp-label{text-align:left}
 .cmp-row .cmp-label{font-family:var(--sans); font-size:10px; letter-spacing:.16em; color:var(--muted); text-transform:uppercase; font-weight:600}
@@ -256,6 +256,7 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell">CMSO<div class="cmp-head-sub">SOL·股数</div></div>
     <div class="cmp-cell">CMXR<div class="cmp-head-sub">XRP·股数</div></div>
     <div class="cmp-cell">REV<div class="cmp-head-sub">反买·down</div></div>
+    <div class="cmp-cell">REVM<div class="cmp-head-sub">最低反买·down</div></div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">累计盈亏 USDC</div>
@@ -266,6 +267,7 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kPnl-CMSO"><span id="kPnlVal-CMSO"></span><div class="rev-pnl" id="kRev-CMSO"></div><div class="rev-pnl" id="kDsd-CMSO"></div></div>
     <div class="cmp-cell" id="kPnl-CMXR"><span id="kPnlVal-CMXR"></span><div class="rev-pnl" id="kRev-CMXR"></div><div class="rev-pnl" id="kDsd-CMXR"></div></div>
     <div class="cmp-cell" id="kPnl-REV"><span id="kPnlVal-REV"></span></div>
+    <div class="cmp-cell" id="kPnl-REVM"><span id="kPnlVal-REVM"></span></div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">胜率</div>
@@ -276,6 +278,7 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kWin-CMSO">-</div>
     <div class="cmp-cell" id="kWin-CMXR">-</div>
     <div class="cmp-cell" id="kWin-REV">-</div>
+    <div class="cmp-cell" id="kWin-REVM">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">已结算 / 持仓</div>
@@ -286,6 +289,7 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kSet-CMSO">-</div>
     <div class="cmp-cell" id="kSet-CMXR">-</div>
     <div class="cmp-cell" id="kSet-REV">-</div>
+    <div class="cmp-cell" id="kSet-REVM">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">最佳 / 最差</div>
@@ -296,6 +300,7 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kBest-CMSO">-</div>
     <div class="cmp-cell" id="kBest-CMXR">-</div>
     <div class="cmp-cell" id="kBest-REV">-</div>
+    <div class="cmp-cell" id="kBest-REVM">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">阈值 · P15/N50</div>
@@ -402,7 +407,8 @@ var LANES = [
   {m:'CMCES', rev:'CMDES', dsd:'DSDES', color:'#10B981', dash:true,  label:'CMCES · ETH·股数'},
   {m:'CMSO',  rev:'CMDSO', dsd:'DSDSO', color:'#F59E0B', dash:true,  label:'CMSO  · SOL·股数'},
   {m:'CMXR',  rev:'CMDXR', dsd:'DSDXR', color:'#EF4444', dash:true,  label:'CMXR  · XRP·股数'},
-  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
+  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'},
+  {m:'REVM', color:'#F472B6', dash:true, label:'REVM · 最低反买'}
 ];
 var LANE_NAME = {};
 LANES.forEach(function(L){ LANE_NAME[L.m] = L.name; });
