@@ -131,18 +131,13 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
 .chart-sub{font-size:10.5px; color:var(--muted); letter-spacing:.04em}
 #eqChart{height:260px; min-height:220px}
 #distByUnder{padding:12px 16px 14px}
-.dist-grid{display:grid; grid-template-columns:repeat(4,1fr); gap:14px}
-.dist-col{border:1px solid var(--line); border-radius:8px; background:var(--panel); padding:10px 12px; min-width:0}
-.dist-col-head{display:flex; justify-content:space-between; align-items:baseline; font-size:12px; font-weight:700; letter-spacing:.08em; margin-bottom:8px}
+.dist-grid{display:grid; grid-template-columns:repeat(4,1fr); gap:12px}
+.dist-col{border:1px solid var(--line); border-radius:8px; background:var(--panel); padding:10px 12px 12px; min-width:0}
+.dist-col-head{display:flex; justify-content:space-between; align-items:baseline; font-size:12px; font-weight:700; letter-spacing:.08em; margin-bottom:4px}
 .dist-col-head b{font-weight:700}
 .dist-col-head span{color:var(--muted); font-weight:400; font-family:var(--mono); font-size:10.5px}
-.dc-row{display:flex; align-items:center; gap:7px; padding:4px 0}
-.dc-dot{width:9px; height:9px; border-radius:2px; flex-shrink:0}
-.dc-name{font-size:10.5px; flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
-.dc-count{font-family:var(--mono); font-size:13px; font-weight:600; flex-shrink:0}
-.dc-sub{font-size:9.5px; color:var(--muted); padding:0 0 3px 16px}
-.dist-col-foot{border-top:1px dashed var(--line); margin-top:6px; padding-top:6px; font-size:10px; color:var(--muted)}
-@media(max-width:900px){.dist-grid{grid-template-columns:1fr 1fr}}
+.dist-chart{height:150px; width:100%}
+.dist-col-foot{border-top:1px dashed var(--line); margin-top:4px; padding-top:5px; font-size:10px; color:var(--muted)}
 @media(max-width:560px){.dist-grid{grid-template-columns:1fr}}
 
 /* trades table */
@@ -500,6 +495,7 @@ function renderEq(stats){
   }, true);
 }
 
+var distCharts = [];
 function renderDistribution(data){
   var uls = data && Array.isArray(data.underlyings) ? data.underlyings : [];
   var colors = {'极端回撤':'#FF5D6C','深度回撤':'#F97316','中度回撤':'#F59E0B','轻度回撤':'#60A5FA','未回撤':'#34D399'};
@@ -507,26 +503,34 @@ function renderDistribution(data){
   var yesT = 0, noT = 0, deepT = 0;
   uls.forEach(function(u){ yesT += u.yesWins; noT += u.noWins; deepT += u.deepDrawdowns; });
   $('distSub').textContent = '共' + total + '期 · up赢' + yesT + ' · down赢' + noT + ' · 深度回撤(≤40%) ' + deepT + '期(' + (total? (deepT/total*100).toFixed(1) : 0) + '%)';
+  // 清理旧 chart
+  distCharts.forEach(function(c){ try{c.dispose();}catch(e){} });
+  distCharts = [];
   var html = '<div class="dist-grid">';
   uls.forEach(function(u){
-    var max = Math.max.apply(null, u.buckets.map(function(b){return b.count;}).concat([1]));
-    html += '<div class="dist-col">';
-    html += '<div class="dist-col-head"><b>' + u.underlying.toUpperCase() + '</b><span>' + u.total + '期</span></div>';
-    u.buckets.forEach(function(b){
-      var pct = Math.round(b.count/max*100);
-      var c = colors[b.level] || '#A78BFA';
-      html += '<div class="dc-row">'
-        + '<span class="dc-dot" style="background:'+c+'"></span>'
-        + '<span class="dc-name">'+b.level+'</span>'
-        + '<span class="dc-count">'+b.count+'</span>'
-        + '</div>'
-        + '<div class="dc-sub">'+b.range+' · up'+b.yesCount+'/down'+b.noCount+'</div>';
-    });
-    html += '<div class="dist-col-foot">深度回撤≤40% ' + u.deepDrawdowns + '期(' + ((u.deepDrawdownRate||0)*100).toFixed(1) + '%)</div>';
-    html += '</div>';
+    html += '<div class="dist-col">'
+      + '<div class="dist-col-head"><b>' + u.underlying.toUpperCase() + '</b><span>' + u.total + '期</span></div>'
+      + '<div class="dist-chart" id="distC-' + u.underlying + '"></div>'
+      + '<div class="dist-col-foot">深度回撤≤40% ' + u.deepDrawdowns + '期(' + ((u.deepDrawdownRate||0)*100).toFixed(1) + '%)</div>'
+      + '</div>';
   });
   html += '</div>';
   $('distByUnder').innerHTML = html;
+  uls.forEach(function(u){
+    var el = document.getElementById('distC-' + u.underlying);
+    if(!el) return;
+    var chart = echarts.init(el);
+    distCharts.push(chart);
+    chart.setOption({
+      grid:{left:32, right:6, top:20, bottom:8},
+      tooltip:{trigger:'axis', axisPointer:{type:'shadow'}, backgroundColor:'#1B2330', borderColor:'#232C3C', textStyle:{color:'#E7EAF2', fontSize:11},
+        formatter:function(p){ var b=u.buckets[p[0].dataIndex]; return b.level+' ('+b.range+')<br/>'+p[0].value+'期 · up'+b.yesCount+'/down'+b.noCount; }},
+      xAxis:{type:'category', data:u.buckets.map(function(b){return b.level;}), axisLabel:{color:'#8B93A7', fontSize:8.5, interval:0, rotate:32}, axisLine:{lineStyle:{color:'#232C3C'}}, axisTick:{show:false}},
+      yAxis:{type:'value', show:false},
+      series:[{type:'bar', data:u.buckets.map(function(b){return {value:b.count, itemStyle:{color:colors[b.level]||'#A78BFA'}};}), barWidth:16, label:{show:true, position:'top', color:'#E7EAF2', fontSize:11, fontWeight:600}}]
+    });
+    window.addEventListener('resize', function(){ chart.resize(); });
+  });
 }
 
 function renderGates(data){
