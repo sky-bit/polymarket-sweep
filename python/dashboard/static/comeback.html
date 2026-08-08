@@ -488,14 +488,15 @@ function renderDistribution(data){
   var counts = dist.map(function(d){ return d.count; });
   var yesC = dist.map(function(d){ return d.yesCount; });
   var noC = dist.map(function(d){ return d.noCount; });
-  $('distSub').textContent = '总期数 ' + (data.total||0) + ' · up赢 ' + (data.yesWins||0) + ' · down赢 ' + (data.noWins||0)
-    + ' · 深度回撤(<40%) ' + (data.deepDrawdowns||0) + ' 次(' + ((data.deepDrawdownRate||0)*100).toFixed(1) + '%)';
+  $('distSub').textContent = '横轴=获胜方(winner)盘中最低胜率% · 纵轴=出现期数(每期1次) · 共' + (data.total||0) + '期 · up赢' + (data.yesWins||0) + ' · down赢' + (data.noWins||0)
+    + ' · 深度回撤(<40%) ' + (data.deepDrawdowns||0) + '期(' + ((data.deepDrawdownRate||0)*100).toFixed(1) + '%)';
   distChart.setOption({
     grid:{left:44, right:16, top:30, bottom:34},
-    tooltip:{trigger:'axis', axisPointer:{type:'shadow'}, backgroundColor:'#1B2330', borderColor:'#232C3C', textStyle:{color:'#E7EAF2'}},
+    tooltip:{trigger:'axis', axisPointer:{type:'shadow'}, backgroundColor:'#1B2330', borderColor:'#232C3C', textStyle:{color:'#E7EAF2'},
+        formatter:function(p){ var d=p[0].dataIndex+1; var rows=p.map(function(x){return x.marker+'<span style=\"display:inline-block;width:4px;margin-right:6px;margin-left:8px;background:'+x.color+';height:10px\"></span>'+x.value+' 期';}); return '获胜方最低胜率 '+d+'%<br/>'+rows.join('<br/>'); }},
     legend:{data:['出现次数','up赢','down赢'], textStyle:{color:'#8B93A7', fontSize:10}, top:4},
     xAxis:{type:'category', data:pcts, name:'获胜方最低胜率%', nameTextStyle:{color:'#8B93A7', fontSize:10}, axisLabel:{color:'#8B93A7', fontSize:9, interval:9}, axisLine:{lineStyle:{color:'#232C3C'}}},
-    yAxis:{type:'value', axisLabel:{color:'#8B93A7', fontSize:10}, splitLine:{lineStyle:{color:'#232C3C', type:'dashed'}}},
+    yAxis:{type:'value', name:'出现期数', nameTextStyle:{color:'#8B93A7', fontSize:10}, axisLabel:{color:'#8B93A7', fontSize:10}, splitLine:{lineStyle:{color:'#232C3C', type:'dashed'}}},
     series:[
       {name:'出现次数', type:'bar', data:counts, itemStyle:{color:'#A78BFA', opacity:0.7}},
       {name:'up赢', type:'bar', data:yesC, itemStyle:{color:'#34D399', opacity:0.5}},
