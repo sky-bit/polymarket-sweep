@@ -187,6 +187,95 @@ fn reverse_marker(marker: &str) -> &'static str {
     }
 }
 
+/// 策略 D down 顺势 marker(每路独立):down 连胜>=2 期间买 down。
+/// DSDA/DSDAS/DSDB/DSDE/DSDBS/DSDES(对应 CMA/CMAS/CMCB/CMCE/CMCBS/CMCES)。
+const DSD_MARKERS: [&str; 6] = ["DSDA", "DSDAS", "DSDB", "DSDE", "DSDBS", "DSDES"];
+
+/// 原 comeback marker -> down 顺势 marker。兜底返回 DSDA(理论上不可达)。
+fn dsd_marker(marker: &str) -> &'static str {
+    match marker {
+        "CMA" => "DSDA", "CMAS" => "DSDAS",
+        "CMCB" => "DSDB", "CMCE" => "DSDE",
+        "CMCBS" => "DSDBS", "CMCES" => "DSDES",
+        _ => "DSDA",
+    }
+}
+
+/// 策略 D 买 down 通用 helper(顺势 DSDA.. 和 连胜中断 CMDA.. 共用)。
+/// place_buy_stake 统一 paper/sidecar 语义(Paper 内部 shares=stake/price=(shares*ask)/ask=shares 股;
+/// Sidecar 下 shares*ask USDC 市价单)。≥5 股约束:深度不足 <5 → 撤单回滚。
+async fn sd_buy_down(
+    pb: &mut AnyBroker,
+    store: &mut Store,
+    now: i64,
+    asset_id: &str,
+    cond: &str,
+    underlying: &str,
+    minutes: i64,
+    ask: f64,
+    cum_bid: f64,
+    cum_ask: f64,
+    available: f64,
+    end_ts: i64,
+    marker: &str,   // 反向/顺势 marker(CMDA/DSDA...)
+    shares: f64,
+    outcome: &str,
+    cmd_trig: &mut HashSet<(i64, String, String)>,
+    bought: &mut HashMap<String, Positions>,
+    active: u32,
+) {
+    let stake_usdc = shares * ask;
+    match pb.place_buy_stake(asset_id, cond, stake_usdc, ask, available).await {
+        Ok(f) => {
+            if f.size < 5.0 {
+                pb.set_cash(pb.cash() + f.size * f.price);
+                let _ = Store::record_signal_conn(
+                    &store.conn, now, cond, asset_id, marker,
+                    f.price, cum_bid, cum_ask,
+                    "CMD_SKIP", &format!("成交{:.0}股<5(深度不足)", f.size),
+                    underlying, minutes,
+                );
+            } else {
+                let fill = Fill {
+                    ts: f.ts, condition_id: cond.to_string(), asset: asset_id.to_string(),
+                    side: marker.to_string(), size: f.size, price: f.price,
+                    outcome: outcome.to_string(), window_end_ts: end_ts,
+                    underlying: underlying.to_string(), minutes,
+                };
+                match store.transaction(|conn| {
+                    Store::insert_fill_conn(conn, &fill)?;
+                    Store::upsert_position_conn(conn, cond, asset_id, marker,
+                                                f.size, f.price, "OPEN", f.ts, 0)?;
+                    Ok(())
+                }) {
+                    Ok(()) => {
+                        cmd_trig.insert((end_ts, underlying.to_string(), marker.to_string()));
+                        bought.entry(asset_id.to_string())
+                            .or_insert_with(Vec::new)
+                            .push((f.size, f.price, f.ts, marker.to_string()));
+                        tracing::info!(
+                            "strategy_d {} BUY down {:.2}sh@{:.3} {} end={} win_left={} cash={:.2}",
+                            marker, f.size, f.price, underlying, end_ts, active, pb.cash(),
+                        );
+                    }
+                    // H3:事务失败 → 退回已扣现金。
+                    Err(e) => {
+                        pb.set_cash(pb.cash() + f.size * f.price);
+                        tracing::warn!("strategy_d {} buy writes failed (rolled back, cash refunded): {e}", marker);
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!("strategy_d {} place_buy failed: {e}", marker);
+            let _ = Store::record_signal_conn(
+                &store.conn, now, cond, asset_id, marker,
+                ask, cum_bid, cum_ask, "CMD_SKIP", "place_buy失败", underlying, minutes,
+            );
+        }
+    }
+}
+
 /// 多路持仓:同一 asset 可能被 6 路 marker 各买一笔(Vec),每笔带 marker 标签。
 /// (size, price, opened_ts, marker) —— marker="CMA"/"CMAS"/"CMCB"/"CMCE"/"CMCBS"/"CMCES",
 /// 或 "A"(sweep 路径/恢复兜底)。tag 是运行时 String(matrix marker 非 'static)。
@@ -973,12 +1062,14 @@ async fn main() -> Result<()> {
     // cmd_trig 幂等: (window_end, underlying, reverse_marker) 一产品一周期一路一单。
     let mut won_countdown: HashMap<(String, String), u8> = HashMap::new();
     let mut won_streak: HashMap<(String, String), u32> = HashMap::new();
+    // down 顺势:down_streak[(underlying, marker)] = 该路连续 down 赢次数(>=2 时顺势买 down)。
+    let mut down_streak: HashMap<(String, String), u32> = HashMap::new();
     let mut cmd_trig: HashSet<(i64, String, String)> = HashSet::new();
-    // 启动恢复:已有反向 fill(side=CMDA/CMDAS/...)的 (window_end, underlying, marker) 标记已触发。
+    // 启动恢复:已有反向/顺势 fill(side=CMDA../DSDA..)的 (window_end, underlying, marker) 标记已触发。
     if let Ok(rows) = store.recent_comeback_fills_today() {
         for fill in rows {
             let s = &fill.2;
-            if REVERSE_MARKERS.contains(&s.as_str()) {
+            if REVERSE_MARKERS.contains(&s.as_str()) || DSD_MARKERS.contains(&s.as_str()) {
                 cmd_trig.insert((fill.0, fill.1, s.clone()));
             }
         }
@@ -1145,80 +1236,48 @@ async fn main() -> Result<()> {
                             // 遍历 6 路,各自检查 countdown + 幂等 + 买入(同 down token,不同 marker 归因)。
                             for marker in matrix::ALL_MARKERS {
                                 let key = (w.underlying.clone(), marker.to_string());
+                                let ds = down_streak.get(&key).copied().unwrap_or(0);
                                 let active = won_countdown.get(&key).copied().unwrap_or(0);
-                                if active == 0 { continue; }
-                                let rmarker = reverse_marker(marker);
-                                let combo_d = (w.end_ts, w.underlying.clone(), rmarker.to_string());
-                                if ask > 0.0 && ask <= sd_cfg.max_ask
-                                   && !cmd_trig.contains(&combo_d) && trading_enabled
-                                {
-                                    // 买 down shares 股。H6:走 place_buy_stake 统一 paper/sidecar 语义
-                                    // (Paper 内部 shares=stake/price=(shares*ask)/ask=shares 股;
-                                    //  Sidecar 下 shares*ask USDC 市价单)。
-                                    let stake_usdc = shares * ask;
-                                    match pb.place_buy_stake(&asset_id, &cond, stake_usdc, ask, book.best_ask_size).await {
-                                        Ok(f) => {
-                                            // ≥5 股约束(实盘最小手数):深度不足 <5 → 撤单回滚。
-                                            if f.size < 5.0 {
-                                                pb.set_cash(pb.cash() + f.size * f.price);
-                                                tracing::debug!(
-                                                    "strategy_d {} 撤单 {u} {sh:.2}sh@{p:.3} < 5 股",
-                                                    rmarker, u = w.underlying, sh = f.size, p = f.price,
-                                                );
-                                                let _ = Store::record_signal_conn(
-                                                    &store.conn, now, &cond, &asset_id, rmarker,
-                                                    f.price, book.cum_bid_depth, book.cum_ask_depth,
-                                                    "CMD_SKIP", &format!("成交{:.0}股<5(深度不足)", f.size),
-                                                    &w.underlying, w.minutes,
-                                                );
-                                            } else {
-                                                let fill = Fill {
-                                                    ts: f.ts, condition_id: cond.clone(), asset: asset_id.clone(),
-                                                    side: rmarker.to_string(), size: f.size, price: f.price,
-                                                    outcome: side.clone(), window_end_ts: w.end_ts,
-                                                    underlying: w.underlying.clone(), minutes: w.minutes,
-                                                };
-                                                match store.transaction(|conn| {
-                                                    Store::insert_fill_conn(conn, &fill)?;
-                                                    Store::upsert_position_conn(conn, &cond, &asset_id, rmarker,
-                                                                                f.size, f.price, "OPEN", f.ts, 0)?;
-                                                    Ok(())
-                                                }) {
-                                                    Ok(()) => {
-                                                        cmd_trig.insert(combo_d.clone());
-                                                        bought.entry(asset_id.clone())
-                                                            .or_insert_with(Vec::new)
-                                                            .push((f.size, f.price, f.ts, rmarker.to_string()));
-                                                        tracing::info!(
-                                                            "strategy_d {} BUY down {:.2}sh@{:.3} {} end={} win_left={} cash={:.2}",
-                                                            rmarker, f.size, f.price, w.underlying, w.end_ts, active, pb.cash(),
-                                                        );
-                                                    }
-                                                    // H3:事务失败 → 退回已扣现金。
-                                                    Err(e) => {
-                                                        pb.set_cash(pb.cash() + f.size * f.price);
-                                                        tracing::warn!("strategy_d {} buy writes failed (rolled back, cash refunded): {e}", rmarker);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!("strategy_d {} place_buy failed: {e}", rmarker);
-                                            let _ = Store::record_signal_conn(
-                                                &store.conn, now, &cond, &asset_id, rmarker,
-                                                ask, book.cum_bid_depth, book.cum_ask_depth,
-                                                "CMD_SKIP", "place_buy失败", &w.underlying, w.minutes,
-                                            );
-                                        }
+                                // ── 顺势:该路 down 连胜>=2 → 买 DSD marker(持续到 down 输)──
+                                if ds >= 2 {
+                                    let dmarker = dsd_marker(marker);
+                                    let combo_ds = (w.end_ts, w.underlying.clone(), dmarker.to_string());
+                                    if ask > 0.0 && ask <= sd_cfg.max_ask
+                                       && !cmd_trig.contains(&combo_ds) && trading_enabled
+                                    {
+                                        sd_buy_down(&mut pb, &mut store, now, &asset_id, &cond, &w.underlying,
+                                                    w.minutes, ask, book.cum_bid_depth, book.cum_ask_depth,
+                                                    book.best_ask_size, w.end_ts, dmarker, shares, &side,
+                                                    &mut cmd_trig, &mut bought, ds).await;
+                                    } else if ask > sd_cfg.max_ask {
+                                        let _ = Store::record_signal_conn(
+                                            &store.conn, now, &cond, &asset_id, dmarker,
+                                            ask, book.cum_bid_depth, book.cum_ask_depth,
+                                            "DSD_SKIP", &format!("down ask={:.3}>max_ask(未深跌)", ask),
+                                            &w.underlying, w.minutes,
+                                        );
                                     }
-                                } else if ask > sd_cfg.max_ask {
-                                    // 窗口激活但 down 未跌入深跌区 → 记 skip(诊断用,限频避免刷屏)。
-                                    let _ = Store::record_signal_conn(
-                                        &store.conn, now, &cond, &asset_id, rmarker,
-                                        ask, book.cum_bid_depth, book.cum_ask_depth,
-                                        "CMD_SKIP", &format!("down ask={:.3}>max_ask(未深跌)", ask),
-                                        &w.underlying, w.minutes,
-                                    );
+                                }
+                                // ── 策略 D:连胜中断 countdown>0 → 买 reverse marker ──
+                                if active > 0 {
+                                    let rmarker = reverse_marker(marker);
+                                    let combo_d = (w.end_ts, w.underlying.clone(), rmarker.to_string());
+                                    if ask > 0.0 && ask <= sd_cfg.max_ask
+                                       && !cmd_trig.contains(&combo_d) && trading_enabled
+                                    {
+                                        sd_buy_down(&mut pb, &mut store, now, &asset_id, &cond, &w.underlying,
+                                                    w.minutes, ask, book.cum_bid_depth, book.cum_ask_depth,
+                                                    book.best_ask_size, w.end_ts, rmarker, shares, &side,
+                                                    &mut cmd_trig, &mut bought, active as u32).await;
+                                    } else if ask > sd_cfg.max_ask {
+                                        // 窗口激活但 down 未跌入深跌区 → 记 skip(诊断用,限频避免刷屏)。
+                                        let _ = Store::record_signal_conn(
+                                            &store.conn, now, &cond, &asset_id, rmarker,
+                                            ask, book.cum_bid_depth, book.cum_ask_depth,
+                                            "CMD_SKIP", &format!("down ask={:.3}>max_ask(未深跌)", ask),
+                                            &w.underlying, w.minutes,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1621,7 +1680,8 @@ async fn main() -> Result<()> {
                         let cond_for_redeem = asset_to_ctx.get(asset_id).map(|(cond, _, _)| cond.clone());
                         // strategy 列值:marker(CMA/CMAS/CMCB/CMCE/CMCBS/CMCES/CMD + 反向 marker);恢复兜底/非 CM → "A"。
                         let strat = if matrix::ALL_MARKERS.contains(&tag.as_str())
-                            || REVERSE_MARKERS.contains(&tag.as_str()) {
+                            || REVERSE_MARKERS.contains(&tag.as_str())
+                            || DSD_MARKERS.contains(&tag.as_str()) {
                             tag.as_str()
                         } else { "A" };
                         // 策略 D 每路独立 streak/countdown:只对 6 路 comeback(非反向)的仓位更新。
@@ -1646,6 +1706,13 @@ async fn main() -> Result<()> {
                                 // 统一递减该路 countdown(激活当期 2→1,之后每期 -1 到 0)
                                 if let Some(c) = won_countdown.get_mut(&key) {
                                     if *c > 0 { *c -= 1; }
+                                }
+                                // down 顺势 streak:该路 up 输(=down 赢)→ down_streak++;
+                                // up 赢(=down 输)→ down_streak=0(down 连胜断)。>=2 时 Book 顺势买 down。
+                                if won {
+                                    down_streak.insert(key.clone(), 0);
+                                } else {
+                                    *down_streak.entry(key.clone()).or_insert(0) += 1;
                                 }
                             }
                         }

@@ -232,12 +232,12 @@ td.dim{color:var(--muted)}
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">累计盈亏 USDC</div>
-    <div class="cmp-cell" id="kPnl-CMA"><span id="kPnlVal-CMA"></span><div class="rev-pnl" id="kRev-CMA"></div></div>
-    <div class="cmp-cell" id="kPnl-CMAS"><span id="kPnlVal-CMAS"></span><div class="rev-pnl" id="kRev-CMAS"></div></div>
-    <div class="cmp-cell" id="kPnl-CMCB"><span id="kPnlVal-CMCB"></span><div class="rev-pnl" id="kRev-CMCB"></div></div>
-    <div class="cmp-cell" id="kPnl-CMCE"><span id="kPnlVal-CMCE"></span><div class="rev-pnl" id="kRev-CMCE"></div></div>
-    <div class="cmp-cell" id="kPnl-CMCBS"><span id="kPnlVal-CMCBS"></span><div class="rev-pnl" id="kRev-CMCBS"></div></div>
-    <div class="cmp-cell" id="kPnl-CMCES"><span id="kPnlVal-CMCES"></span><div class="rev-pnl" id="kRev-CMCES"></div></div>
+    <div class="cmp-cell" id="kPnl-CMA"><span id="kPnlVal-CMA"></span><div class="rev-pnl" id="kRev-CMA"></div><div class="rev-pnl" id="kDsd-CMA"></div></div>
+    <div class="cmp-cell" id="kPnl-CMAS"><span id="kPnlVal-CMAS"></span><div class="rev-pnl" id="kRev-CMAS"></div><div class="rev-pnl" id="kDsd-CMAS"></div></div>
+    <div class="cmp-cell" id="kPnl-CMCB"><span id="kPnlVal-CMCB"></span><div class="rev-pnl" id="kRev-CMCB"></div><div class="rev-pnl" id="kDsd-CMCB"></div></div>
+    <div class="cmp-cell" id="kPnl-CMCE"><span id="kPnlVal-CMCE"></span><div class="rev-pnl" id="kRev-CMCE"></div><div class="rev-pnl" id="kDsd-CMCE"></div></div>
+    <div class="cmp-cell" id="kPnl-CMCBS"><span id="kPnlVal-CMCBS"></span><div class="rev-pnl" id="kRev-CMCBS"></div><div class="rev-pnl" id="kDsd-CMCBS"></div></div>
+    <div class="cmp-cell" id="kPnl-CMCES"><span id="kPnlVal-CMCES"></span><div class="rev-pnl" id="kRev-CMCES"></div><div class="rev-pnl" id="kDsd-CMCES"></div></div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">胜率</div>
@@ -356,12 +356,12 @@ function esc(s){ return String(s==null?'':s).replace(/[&<>]/g,function(c){
 }); }
 
 var LANES = [
-  {m:'CMA',  rev:'CMDA',  color:'#9CA3AF', dash:false, label:'CMA  · baseline·USDC'},
-  {m:'CMAS', rev:'CMDAS', color:'#6B7280', dash:true,  label:'CMAS · baseline·股数'},
-  {m:'CMCB', rev:'CMDB',  color:'#60A5FA', dash:false, label:'CMCB · BTC·USDC'},
-  {m:'CMCE', rev:'CMDE',  color:'#34D399', dash:false, label:'CMCE · ETH·USDC'},
-  {m:'CMCBS',rev:'CMDBS', color:'#3B82F6', dash:true,  label:'CMCBS·BTC·股数'},
-  {m:'CMCES',rev:'CMDES', color:'#10B981', dash:true,  label:'CMCES·ETH·股数'}
+  {m:'CMA', rev:'CMDA', dsd:'DSDA',  color:'#9CA3AF', dash:false, label:'CMA  · baseline·USDC'},
+  {m:'CMAS', rev:'CMDAS', dsd:'DSDAS', color:'#6B7280', dash:true,  label:'CMAS · baseline·股数'},
+  {m:'CMCB', rev:'CMDB', dsd:'DSDB',  color:'#60A5FA', dash:false, label:'CMCB · BTC·USDC'},
+  {m:'CMCE', rev:'CMDE', dsd:'DSDE',  color:'#34D399', dash:false, label:'CMCE · ETH·USDC'},
+  {m:'CMCBS', rev:'CMDBS', dsd:'DSDBS', color:'#3B82F6', dash:true,  label:'CMCBS·BTC·股数'},
+  {m:'CMCES', rev:'CMDES', dsd:'DSDES', color:'#10B981', dash:true,  label:'CMCES·ETH·股数'}
 ];
 var LANE_NAME = {};
 LANES.forEach(function(L){ LANE_NAME[L.m] = L.name; });
@@ -383,6 +383,10 @@ function renderHero(stats){
     var rev = lanes[L.rev] || {};
     var rpnl = rev.cumulative_pnl || 0;
     var re2 = $('kRev-'+L.m); if(re2){ re2.textContent = '反:'+(rpnl>=0?'+':'')+rpnl.toFixed(2); re2.className = 'rev-pnl '+(rpnl>0?'pos':(rpnl<0?'neg':'dim')); }
+    // 该路 down 顺势 pnl(子行,对应 dsd marker)
+    var dsd = lanes[L.dsd] || {};
+    var dpnl = dsd.cumulative_pnl || 0;
+    var de = $('kDsd-'+L.m); if(de){ de.textContent = '顺:'+(dpnl>=0?'+':'')+dpnl.toFixed(2); de.className = 'rev-pnl '+(dpnl>0?'pos':(dpnl<0?'neg':'dim')); }
     var wr = s.win_rate || 0;
     var we = $('kWin-'+L.m); if(we){ we.textContent = (wr*100).toFixed(1)+'%'; we.className = 'cmp-cell ' + (wr>=0.5?'pos':(wr>0?'dim':'neg')); }
     var st = $('kSet-'+L.m); if(st){ st.textContent = (s.settled||0) + ' / ' + (s.open||0); st.className = 'cmp-cell dim'; }
