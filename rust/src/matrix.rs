@@ -180,7 +180,7 @@ mod tests {
             &TriggerState::default(), &cb(), &of(), true);
         let kind = out.iter().find_map(|o| match o {
             MatrixOutcome::Trade(a) if a.marker == "CMCBS" => Some(a.kind), _ => None }).unwrap();
-        assert_eq!(kind, BuyKind::Shares(15)); // tier2 -> 15 股
+        assert_eq!(kind, BuyKind::Shares(10)); // tier2 -> 15 股
     }
 
     #[test]

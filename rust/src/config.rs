@@ -326,7 +326,7 @@ mode = "paper"
         assert_eq!(c.orderflow.mid_window, 10);
         assert!((c.comeback.min_entry_price - 0.02).abs() < 1e-9);
         assert!((c.comeback.revert - 0.005).abs() < 1e-9);
-        assert_eq!(c.comeback.t2_shares, 15);
+        assert_eq!(c.comeback.t2_shares, 10);
     }
 
     #[test]

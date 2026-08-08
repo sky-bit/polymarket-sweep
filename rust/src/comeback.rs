@@ -62,8 +62,8 @@ pub fn shares_for_usdc(stake_usdc: f64, price: f64) -> Option<f64> {
 /// 股数档固定股数(镜像 USDC $5/$3/$1 成本结构;T1 因 min_entry_price 实际不触发)。
 pub fn shares_for_tier(tier: u8) -> u32 {
     match tier {
-        1 => 50,
-        2 => 15,
+        1 => 15,
+        2 => 10,
         _ => 5,
     }
 }
@@ -284,8 +284,8 @@ mod tests {
 
     #[test]
     fn shares_for_tier_mapping() {
-        assert_eq!(shares_for_tier(1), 50);
-        assert_eq!(shares_for_tier(2), 15);
+        assert_eq!(shares_for_tier(1), 15);
+        assert_eq!(shares_for_tier(2), 10);
         assert_eq!(shares_for_tier(3), 5);
     }
 }

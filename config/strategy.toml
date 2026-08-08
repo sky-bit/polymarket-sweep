@@ -34,8 +34,8 @@ tier2_max = 0.25
 tier2_size = 3.0
 tier3_size = 1.0
 # 股数档(镜像 USDC $5/$3/$1 成本结构;T1 因 min_entry_price=0.15 实际不触发)
-t1_shares = 50
-t2_shares = 15
+t1_shares = 15
+t2_shares = 10
 t3_shares = 5
 
 [orderflow]
