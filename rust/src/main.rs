@@ -1336,9 +1336,9 @@ async fn main() -> Result<()> {
                     } else {
                         true // 无 Trade 或拐点未确认 → 不涉及
                     };
-                    // (5.7) 尾盘时间门:仅在最后 60 秒放行(距窗口结束 ≤ 60s)。
-                    // 越接近结算,结果越确定,方向信号/深跌反弹都更可靠。
-                    let in_last_60s = w.end_ts - now <= 60;
+                    // (5.7) 尾盘时间门:已放开(2026-08-08)。数据证明 winner 深跌反弹多发生在
+                    // 窗口早中期(前段/中段 >120s),尾盘门(60s)拦掉了早中期深跌确认的机会(693次)。
+                    // 不再限制下单时间,让阈值/拐点/Chainlink 方向门决定入场。
                     // (6) 遍历 6 路结果:Skip 记信号;Trade 下单 + 成交后 mark_triggered。
                     for o in &outcomes {
                         let marker = matrix::outcome_marker(o);
@@ -1352,17 +1352,6 @@ async fn main() -> Result<()> {
                                 );
                             }
                             matrix::MatrixOutcome::Trade(act) => {
-                                // 尾盘时间门:最后 60 秒才放行。
-                                if !in_last_60s {
-                                    let _ = Store::record_signal_conn(
-                                        &store.conn, now, &cond, &asset_id, &format!("{}_T{}", act.marker, act.tier),
-                                        ask, book.cum_bid_depth, book.cum_ask_depth,
-                                        &format!("{}_SKIP", act.marker),
-                                        &format!("非尾盘(剩{}s>60)", w.end_ts - now),
-                                        &w.underlying, w.minutes,
-                                    );
-                                    continue;
-                                }
                                 // Chainlink 方向门: comeback 买 up,Chainlink 也应涨。
                                 // 方向矛盾或无数据 → 跳过(fail-closed)。
                                 if !cl_dir_ok {
