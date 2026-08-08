@@ -57,6 +57,20 @@ impl SidecarBroker {
         Ok(Fill { asset: asset.into(), size: filled, price: avg, ts })
     }
 
+    /// 按 USDC 名义额下注(comeback 路径专用):size 参数即 USDC 金额,直接发市价单。
+    /// **下单前预检本地 cash**(F2:避免链上成交后本地拒绝留裸仓),fail-closed。
+    /// 参考价 price 仅为记账参考(市价路径忽略,sidecar 用成交均价 avg_price 记账)。
+    /// 返回 Fill.size = 成交 USDC 额(filled_size),price = avg_price。
+    pub async fn place_buy_usdc(&mut self, asset: &str, condition_id: &str,
+                                stake_usdc: f64, price: f64) -> Result<Fill> {
+        // F2 修复:下单前预检 —— 链上成交后本地拒绝会留不可见裸仓。
+        // stake_usdc 是请求数额,实际成交 cost 可能因滑点略高,故留 10% 缓冲。
+        if stake_usdc > self.cash * 0.9 + 1e-9 {
+            return Err(anyhow!("insufficient local cash pre-check: want {stake_usdc:.2} have {:.2}", self.cash));
+        }
+        self.place_buy(asset, condition_id, stake_usdc, price).await
+    }
+
     pub fn cash(&self) -> f64 { self.cash }
     pub fn set_cash(&mut self, c: f64) { self.cash = c; }
 

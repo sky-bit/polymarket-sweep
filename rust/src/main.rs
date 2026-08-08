@@ -1437,8 +1437,13 @@ async fn main() -> Result<()> {
                                     matrix::BuyKind::Usdc(stake) => {
                                         pb.place_buy_stake(&asset_id, &cond, stake, ask, book.best_ask_size).await
                                     }
+                                    // C1 修复:股数档也走 place_buy_stake(stake=n*ask)。
+                                    // 旧代码 pb.place_buy(n as f64) 在 sidecar 把 n 当 USDC 额
+                                    // → 15股变 $15 单 → @0.10 买 150 股(超买 10 倍)。
+                                    // place_buy_stake 统一语义:Paper 内部 shares=stake/price=n*ask/ask=n 股;
+                                    // Sidecar 下 n*ask USDC 市价单(@0.10 → $1.50 → 15 股)。
                                     matrix::BuyKind::Shares(n) => {
-                                        pb.place_buy(&asset_id, &cond, n as f64, ask, book.best_ask_size).await
+                                        pb.place_buy_stake(&asset_id, &cond, n as f64 * ask, ask, book.best_ask_size).await
                                     }
                                 };
                                 let f = match f {
