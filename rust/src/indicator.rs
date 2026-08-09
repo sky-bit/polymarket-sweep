@@ -104,12 +104,15 @@ fn vol_adjust(vol_ratio: f64) -> f64 {
     }
 }
 
-/// 无量价背离:做 up 时要求收盘价不下跌(K 线方向与 EMA 方向一致)。
-/// 近似实现:up → last_close >= prev_close;down → last_close <= prev_close。
+/// 无量价背离(用户规格"无量价背离"是**量能**维度):价格方向与量能方向一致才无背离。
+/// 做 up 时"上涨但缩量"(last_close>=prev_close 且 vol_ratio<1)= 量价背离 → 拦。
+/// **价格回调不构成背离**(EMA 向上的趋势中回调是常态,不是背离)——之前误用单根 K 线
+/// 方向判背离,导致 btc 趋势中回调被永久拦截(4h 不下单根因)。vol_ratio>0.8 已在条件3
+/// 主检查拦严重缩量,这里只拦"缩量推价"这种真正的量价背离。
 fn price_not_diverging(ind: &Indicators, dir: &str) -> bool {
     match dir {
-        "up" => ind.last_close >= ind.prev_close,
-        _ => ind.last_close <= ind.prev_close,
+        "up" => !(ind.last_close >= ind.prev_close && ind.vol_ratio.unwrap_or(0.0) < 1.0),
+        _ => !(ind.last_close <= ind.prev_close && ind.vol_ratio.unwrap_or(0.0) < 1.0),
     }
 }
 
@@ -279,16 +282,33 @@ mod tests {
     }
 
     #[test]
-    fn price_divergence_blocks_up_when_closing_down() {
+    fn volume_price_divergence_blocks_shrinking_rise() {
         let c = cfg();
         let mut ind = ind_up();
-        ind.last_close = 98.0; // K 线在跌,EMA 却向上 → 背离
+        // 上涨(last>=prev)但缩量(vol<1)→ 量价背离 → 拦
+        ind.last_close = 101.0;
         ind.prev_close = 100.0;
+        ind.vol_ratio = Some(0.9);
         let mut st = IndicatorState::new();
         assert_eq!(
             indicator_decide(&c, &ind, 0.30, 0.70, &mut st, 1_000_000, 1_000_000 + 14400),
             IndicatorDecision::None
         );
+    }
+
+    #[test]
+    fn price_pullback_not_divergence_when_trend_up() {
+        let c = cfg();
+        let mut ind = ind_up();
+        // EMA 向上但最后一根回调(last<prev)+ 量能正常 → 不判背离(趋势中回调是常态)。
+        ind.last_close = 98.0;
+        ind.prev_close = 100.0;
+        ind.vol_ratio = Some(1.5);
+        let mut st = IndicatorState::new();
+        match indicator_decide(&c, &ind, 0.30, 0.70, &mut st, 1_000_000, 1_000_000 + 14400) {
+            IndicatorDecision::Open { .. } => {}
+            d => panic!("expected Open, got {d:?}"),
+        }
     }
 
     #[test]
