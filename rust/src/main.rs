@@ -625,6 +625,86 @@ async fn fetch_resolution_winner(condition_id: &str) -> Option<String> {
     resolution_winner(&body, &["Up".into(), "Down".into()])
 }
 
+/// 解析指定 condition 的获胜**方向**("Up"/"Down")。hongmeng 孤儿结算用:同 fetch_resolution_winner
+/// 请求形态,但返回 outcome 名而非 token id(红盟方向是 Yes/No,需要 Up/Down)。
+/// 失败 / 未结算(无 winner 标志) → None,调用方回退退款。
+async fn fetch_resolution_direction(condition_id: &str) -> Option<String> {
+    let url = format!("https://clob.polymarket.com/markets/{condition_id}");
+    let body = tokio::time::timeout(
+        Duration::from_secs(ORPHAN_RESOLVE_TIMEOUT_S),
+        async {
+            let resp = reqwest::get(&url).await.ok()?;
+            resp.text().await.ok()
+        },
+    )
+    .await
+    .ok()??;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let tokens = v.get("tokens")?.as_array()?;
+    for t in tokens {
+        if t.get("winner").and_then(|w| w.as_bool()) == Some(true) {
+            if let Some(outcome) = t.get("outcome").and_then(|o| o.as_str()) {
+                return Some(outcome.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// hongmeng 孤儿结算:引擎错过 MarketResolved(重启/断连)时,窗口不会触发 settle_hongmeng_window,
+/// 成交卡 OPEN。启动时扫描过期窗口:有 condition 则 CLOB 解析真实方向补结算(WON/LOST),
+/// 解析失败 → REFUND 退回成本(PnL=0)。hm_pb.cash 一并回补(与 settle_orphan 同口径)。
+async fn settle_hongmeng_orphans(
+    store: &mut Store,
+    hm_pb: &mut AnyBroker,
+    now: i64,
+) -> Result<()> {
+    // 窗口结算 lag 300s:end_ts 后 5min 仍未结算视为孤儿(5m 市场 settle-window)。
+    let orphans = store.stale_hongmeng_trades(now - 300)?;
+    if orphans.is_empty() {
+        return Ok(());
+    }
+    tracing::info!(
+        "hongmeng orphan settle: {} stale window(s) with OPEN trades",
+        orphans.len()
+    );
+    let mut total_realized = 0.0;
+    for (we, underlying, _trades) in orphans {
+        let cond = store.condition_for_window(&underlying, we)?;
+        let direction = match &cond {
+            Some(c) => fetch_resolution_direction(c).await,
+            None => None,
+        };
+        match direction {
+            Some(d) => {
+                let winner_side = if d == "Up" { "Yes" } else { "No" };
+                match store.settle_hongmeng_window(we, &underlying, winner_side) {
+                    Ok((sn, realized)) => {
+                        total_realized += realized;
+                        tracing::info!(
+                            "hongmeng orphan {underlying} end={we} winner={winner_side} settled={sn} realized={realized:.2}"
+                        );
+                    }
+                    Err(e) => tracing::warn!("hongmeng orphan settle {underlying} {we}: {e}"),
+                }
+            }
+            None => match store.refund_hongmeng_trades(we, &underlying) {
+                Ok((rn, cost)) => {
+                    total_realized += cost; // REFUND:退回成本,PnL=0
+                    tracing::warn!(
+                        "hongmeng orphan {underlying} end={we}: 解析失败,REFUND {rn} 笔退回成本 {cost:.2}"
+                    );
+                }
+                Err(e) => tracing::warn!("hongmeng orphan refund {underlying} {we}: {e}"),
+            },
+        }
+    }
+    if total_realized != 0.0 {
+        hm_pb.set_cash(hm_pb.cash() + total_realized);
+    }
+    Ok(())
+}
+
 /// 孤儿持仓入账的落库 + 内存提交部分(与 CLOB 解析解耦,便于单测)。
 /// **先写库、成功提交后才改动内存**(pb.cash / risk)—— 写库失败(事务整体回滚)时:
 ///   - 现金不记(杜绝双记:位置保持 OPEN,重启 `recover_session` 会重新按孤儿结算);
@@ -1186,6 +1266,14 @@ async fn main() -> Result<()> {
     let mut kill_tick = tokio::time::interval(STALE_CHECK_INTERVAL);
     kill_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     kill_tick.tick().await;
+
+    // hongmeng 孤儿结算:引擎重启/断连错过 MarketResolved 的窗口,成交卡 OPEN 永不结算。
+    // 启动时扫描过期窗口 → CLOB 解析真实方向补结算;解析失败 REFUND 退回成本。见 settle_hongmeng_orphans。
+    if hm_enabled {
+        if let Err(e) = settle_hongmeng_orphans(&mut store, &mut hm_pb, now_ts()).await {
+            tracing::warn!("hongmeng orphan settle startup failed: {e}");
+        }
+    }
 
     loop {
         // 盘口数据新鲜度看门狗(audit P1 "data freshness 门控",实测确认):CLOB WSS 经代理会

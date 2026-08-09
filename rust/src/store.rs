@@ -9,6 +9,7 @@
 
 use anyhow::Result;
 use rusqlite::Connection;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// A recovered OPEN position from `sim_positions` (P0-03 restart state).
@@ -474,6 +475,62 @@ impl Store {
         Ok((n, realized))
     }
 
+    /// 孤儿结算:所有 status='OPEN' 且窗口已过期(cutoff)的红盟成交,按 (window_end_ts, underlying) 分组。
+    /// 引擎错过 MarketResolved(重启/断连)时窗口不会触发 settle_hongmeng_window,成交卡 OPEN。
+    pub fn stale_hongmeng_trades(
+        &self,
+        cutoff: i64,
+    ) -> Result<Vec<(i64, String, Vec<(i64, String, String, f64, f64, f64)>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, window_end_ts, underlying, marker, direction, entry_price, bet_amount, shares
+             FROM hongmeng_trades WHERE status='OPEN' AND window_end_ts < ?1 ORDER BY window_end_ts",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![cutoff], |r| Ok((
+            r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, String>(4)?,
+            r.get::<_, f64>(5)?, r.get::<_, f64>(6)?, r.get::<_, f64>(7)?,
+        )))?;
+        let mut groups: HashMap<(i64, String), Vec<(i64, String, String, f64, f64, f64)>> = HashMap::new();
+        for row in rows {
+            let (id, we, u, m, d, e, b, s) = row?;
+            groups.entry((we, u)).or_default().push((id, m, d, e, b, s));
+        }
+        let mut out: Vec<(i64, String, Vec<(i64, String, String, f64, f64, f64)>)> =
+            groups.into_iter().map(|((we, u), v)| (we, u, v)).collect();
+        out.sort_by_key(|(we, _, _)| *we);
+        Ok(out)
+    }
+
+    /// 某 (underlying, window) 的 5m 市场 condition_id(从 sim_fills 找,孤儿结算 CLOB 解析用)。
+    /// 无记录(该窗口无人成交)→ None,调用方回退 REFUND。
+    pub fn condition_for_window(&self, underlying: &str, window_end_ts: i64) -> Result<Option<String>> {
+        match self.conn.query_row(
+            "SELECT condition_id FROM sim_fills WHERE underlying=?1 AND window_end_ts=?2 LIMIT 1",
+            rusqlite::params![underlying, window_end_ts],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(c) => Ok(Some(c)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// 孤儿结算回退:找不到 condition 时把 OPEN 成交标记 REFUND(pnl=0),退回成本(Σbet)。
+    /// 返回 (笔数, 退回成本)——调用方须把成本回补 hm_pb.cash。
+    pub fn refund_hongmeng_trades(&self, window_end_ts: i64, underlying: &str) -> Result<(usize, f64)> {
+        let open = self.open_hongmeng_trades(window_end_ts, underlying)?;
+        let n = open.len();
+        let mut cost = 0.0;
+        for (id, _m, _d, _e, bet, _s) in open {
+            cost += bet;
+            self.conn.execute(
+                "UPDATE hongmeng_trades SET status='REFUND', pnl=0 WHERE id=?1",
+                rusqlite::params![id],
+            )?;
+        }
+        Ok((n, cost))
+    }
+
     /// 读取今日 sim_fills 中 side 以 "CM" 开头的(comeback 双策略触发记录:
     /// CMA_T* 策略 A / CMB_T* 策略 B),返回 (window_end_ts, underlying, side)
     /// 用于恢复幂等集。调用方按 side 前缀(CMA_/CMB_)路由到 cb_trig_a / cb_trig_b。
@@ -788,6 +845,43 @@ mod tests {
     );";
 
     #[test]
+    #[test]
+    fn stale_hongmeng_trades_groups_and_refund_returns_cost() {
+        let store = Store::open(":memory:").unwrap();
+        // 两笔过期窗口(we=1000)+ 一笔未过期(we=5000)。
+        store.insert_hongmeng_trade(100, "btc", "RLD", "No", 0.10, 5.0, 50.0, 1000).unwrap();
+        store.insert_hongmeng_trade(100, "btc", "RLD", "No", 0.20, 3.0, 15.0, 1000).unwrap();
+        store.insert_hongmeng_trade(200, "btc", "RLD", "No", 0.10, 5.0, 50.0, 5000).unwrap();
+        // cutoff=2000:we=1000 过期入孤儿,we=5000 保留。
+        let stale = store.stale_hongmeng_trades(2000).unwrap();
+        assert_eq!(stale.len(), 1);
+        let (we, u, trades) = &stale[0];
+        assert_eq!(*we, 1000);
+        assert_eq!(u, "btc");
+        assert_eq!(trades.len(), 2);
+        // refund:退回成本 Σbet = 8.0,PnL=0。
+        let (n, cost) = store.refund_hongmeng_trades(1000, "btc").unwrap();
+        assert_eq!(n, 2);
+        assert!((cost - 8.0).abs() < 1e-9);
+        assert!(store.open_hongmeng_trades(1000, "btc").unwrap().is_empty());
+        // 未过期窗口不受影响。
+        assert_eq!(store.open_hongmeng_trades(5000, "btc").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn condition_for_window_finds_fill_condition() {
+        let store = Store::open(":memory:").unwrap();
+        store.conn.execute_batch(TEST_SCHEMA).unwrap();
+        let fill = Fill {
+            ts: 1, condition_id: "condX".into(), asset: "a".into(), side: "CDB".into(),
+            size: 1.0, price: 0.1, outcome: "down".into(),
+            window_end_ts: 1000, underlying: "btc".into(), minutes: 5,
+        };
+        store.insert_fill(&fill).unwrap();
+        assert_eq!(store.condition_for_window("btc", 1000).unwrap().as_deref(), Some("condX"));
+        assert_eq!(store.condition_for_window("eth", 1000).unwrap(), None);
+    }
+
     fn roundtrip_pnl() {
         let store = Store::open(":memory:").unwrap();
         store.conn.execute_batch(PNL_SCHEMA).unwrap();
