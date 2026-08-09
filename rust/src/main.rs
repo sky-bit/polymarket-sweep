@@ -1335,6 +1335,12 @@ async fn main() -> Result<()> {
                         hm_eval_min.insert(eval_key, minute);
                     }
                     if first_of_minute {
+                        if hm_ctx[&ctx_key].is_none() {
+                            tracing::warn!(
+                                "hongmeng eval {} end={}: hm_ctx None(threshold/ma 未就绪),跳过评估",
+                                w.underlying, w.end_ts,
+                            );
+                        }
                         if let Some((threshold, ma, momentum_yes)) = hm_ctx[&ctx_key] {
                         for marker in ["RLD", "RLT", "RLM"] {
                             let combo = (w.end_ts, w.underlying.clone(), marker.to_string());
@@ -1353,15 +1359,21 @@ async fn main() -> Result<()> {
                                 }
                                 _ => hongmeng::decide_momentum(momentum_yes, ma, yes_prob, threshold, &pref, false),
                             };
+                            if marker == "RLD" {
+                                tracing::debug!("hongmeng eval {0} end={1} yes={yes_prob:.3} thr={threshold:.3} → {decision:?}",
+                                    w.underlying, w.end_ts);
+                            }
                             if let hongmeng::HmDecision::Buy { direction, bet } = decision {
-                                // 买单侧 asset:方向与当前事件同侧直接用 asset_id,否则找同 condition 的另一侧。
-                                let buy_asset: Option<String> = if side == direction {
+                                // 红盟方向("Yes"/"No") → 资产方向("up"/"down")。asset_to_ctx 的 side 存 up/down,
+                                // 直接比较 "Yes"=="up" 恒 false → 买入资产永远找不到 → Buy 静默丢弃(hongmeng 0 成交根因)。
+                                let asset_dir = if direction == "Yes" { "up" } else { "down" };
+                                let buy_asset: Option<String> = if side == asset_dir {
                                     Some(asset_id.clone())
                                 } else {
                                     asset_to_ctx.iter()
                                         .find(|(aid, entry)| {
                                             let (c, _w2, s) = entry;
-                                            s.as_str() == direction && aid.as_str() != asset_id.as_str() && c.as_str() == cond.as_str()
+                                            s.as_str() == asset_dir && aid.as_str() != asset_id.as_str() && c.as_str() == cond.as_str()
                                         })
                                         .map(|(aid, _)| aid.clone())
                                 };
