@@ -53,6 +53,10 @@ pub fn mark_triggered(t: &mut TriggerState, marker: &str) {
         "CMCE" => t.ce = true,
         "CMCBS" => t.cbs = true,
         "CMCES" => t.ces = true,
+        // CMSO/CMXR 复用 as_/a 字段(对齐 decide_matrix lanes 映射)。历史 bug:缺这两个
+        // 分支 → 成交后幂等位不更新 → 同一窗口每个 book 事件重复下单(SOL/XRP 一窗口买 N 次)。
+        "CMSO" => t.as_ = true,
+        "CMXR" => t.a = true,
         _ => {}
     }
 }
@@ -200,5 +204,22 @@ mod tests {
         assert!(t.ce && !t.cb);
         let o = MatrixOutcome::Skip { marker: "CMA", reason: "x".into() };
         assert_eq!(outcome_marker(&o), "CMA");
+    }
+
+    #[test]
+    fn mark_triggered_prevents_repeat_buy_all_lanes() {
+        // 回归:每个 marker 成交后必须标记幂等位,否则同一窗口每个 book 事件重复下单
+        // (历史 bug:mark_triggered 缺 CMSO/CMXR 分支 → SOL/XRP 一窗口被买 N 次)。
+        for &(m, u) in &[
+            ("CMCB", "btc"), ("CMCE", "eth"), ("CMCBS", "btc"),
+            ("CMCES", "eth"), ("CMSO", "sol"), ("CMXR", "xrp"),
+        ] {
+            let mut t = TriggerState::default();
+            mark_triggered(&mut t, m);
+            let out = decide_matrix(0.20, 300.0, 100.0, &rising_mids(), Some(0.345), u,
+                &t, &cb(), &of(), true);
+            let repeats = out.iter().any(|o| matches!(o, MatrixOutcome::Trade(a) if a.marker == m));
+            assert!(!repeats, "{m} 成交后仍重复下单 — mark_triggered 遗漏该 marker");
+        }
     }
 }

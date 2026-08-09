@@ -72,6 +72,8 @@ impl Store {
         // 看板 missed_windows(未成交窗口):bot-owned 表,与 risk_state 同模式建表。
         Self::create_missed_windows(&conn)?;
         Self::create_comeback_tables(&conn)?;
+        // 红盟量化(hongmeng)独立引擎表:periods(期结算,阈值/均线数据源)+ threshold + trades(独立记账)。
+        Self::create_hongmeng_tables(&conn)?;
         // 双策略:sim_pnl 加 strategy 列 + 自增 PK(同一秒 A/B 两笔结算不再冲突)。
         // 旧表 PK 是 ts(单策略),迁移为 id AUTOINCREMENT + strategy DEFAULT 'A'。
         Self::migrate_sim_pnl_dual_strategy(&conn)?;
@@ -316,6 +318,162 @@ impl Store {
         }
     }
 
+    // ═══════════ 红盟量化(hongmeng)独立引擎表 ═══════════
+
+    /// hongmeng_periods:每期结算一行(窗口 winner + 概率轨迹),阈值(P15 of winnerMinProb)
+    /// 与策略三(动量均线,需 yes_open_prob 历史)的数据源。winner_min_prob 口径 = 红盟
+    /// (每分钟粒度):winner=Yes 取 yes_min,winner=No 取 1-yes_max。
+    /// hongmeng_threshold:每 underlying 一行(红盟口径 P15 ≈34-38%,非 comeback 的插值 p15)。
+    /// hongmeng_trades:红盟 3 策略独立记账(RLD/RLT/RLM),不混入 sim_fills/signals。
+    fn create_hongmeng_tables(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS hongmeng_periods (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               window_end_ts INTEGER NOT NULL,
+               underlying TEXT NOT NULL,
+               winner_side TEXT NOT NULL,
+               yes_open_prob REAL,
+               yes_min REAL,
+               yes_max REAL,
+               winner_min_prob REAL NOT NULL,
+               ts INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_hm_periods_uw
+               ON hongmeng_periods(underlying, window_end_ts);
+             CREATE TABLE IF NOT EXISTS hongmeng_threshold (
+               underlying TEXT PRIMARY KEY,
+               p15 REAL,
+               sample_size INTEGER,
+               updated_ts INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS hongmeng_trades (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               ts INTEGER NOT NULL,
+               underlying TEXT NOT NULL,
+               marker TEXT NOT NULL,
+               direction TEXT NOT NULL,
+               entry_price REAL NOT NULL,
+               bet_amount REAL NOT NULL,
+               shares REAL NOT NULL,
+               status TEXT NOT NULL DEFAULT 'OPEN',
+               pnl REAL,
+               window_end_ts INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_hm_trades_uw
+               ON hongmeng_trades(underlying, window_end_ts);",
+        )?;
+        Ok(())
+    }
+
+    /// 写一期 hongmeng 结算记录(每窗口结算后调用,永久累积)。
+    pub fn insert_hongmeng_period(&self, window_end_ts: i64, underlying: &str, winner_side: &str,
+                                  yes_open_prob: Option<f64>, yes_min: Option<f64>, yes_max: Option<f64>,
+                                  winner_min_prob: f64, ts: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO hongmeng_periods (window_end_ts, underlying, winner_side, yes_open_prob, yes_min, yes_max, winner_min_prob, ts)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            rusqlite::params![window_end_ts, underlying, winner_side, yes_open_prob, yes_min, yes_max, winner_min_prob, ts],
+        )?;
+        Ok(())
+    }
+
+    /// 某 underlying 最近 N 期(升序)的 winner_min_prob(过滤 >0:窗口无盘口时写 0 不参与阈值)。
+    pub fn recent_winner_min_probs(&self, underlying: &str, window: i64) -> Result<Vec<f64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT winner_min_prob FROM hongmeng_periods
+             WHERE underlying = ?1 AND winner_min_prob > 0
+             ORDER BY window_end_ts DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![underlying, window], |r| r.get::<_, f64>(0))?;
+        let mut out: Vec<f64> = rows.collect::<Result<_, _>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// 某 underlying 最近 N 期的 yes_open_prob(策略三动量均线的 MA 输入,升序)。
+    pub fn recent_yes_open_probs(&self, underlying: &str, window: i64) -> Result<Vec<f64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT yes_open_prob FROM hongmeng_periods
+             WHERE underlying = ?1 AND yes_open_prob IS NOT NULL
+             ORDER BY window_end_ts DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![underlying, window], |r| r.get::<_, f64>(0))?;
+        let mut out: Vec<f64> = rows.collect::<Result<_, _>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// upsert 红盟阈值缓存(每 underlying 一行)。
+    pub fn upsert_hongmeng_threshold(&self, underlying: &str, p15: f64,
+                                     sample_size: i64, updated_ts: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO hongmeng_threshold (underlying, p15, sample_size, updated_ts)
+             VALUES (?1,?2,?3,?4)
+             ON CONFLICT(underlying) DO UPDATE SET p15=?2, sample_size=?3, updated_ts=?4",
+            rusqlite::params![underlying, p15, sample_size, updated_ts],
+        )?;
+        Ok(())
+    }
+
+    /// 读红盟阈值。无记录返回 None(冷启动)。
+    pub fn load_hongmeng_threshold(&self, underlying: &str) -> Result<Option<(f64, i64)>> {
+        match self.conn.query_row(
+            "SELECT p15, sample_size FROM hongmeng_threshold WHERE underlying = ?1",
+            [underlying], |r| Ok((r.get(0)?, r.get(1)?)),
+        ) {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// 红盟成交写入(hongmeng_trades,独立记账)。
+    pub fn insert_hongmeng_trade(&self, ts: i64, underlying: &str, marker: &str, direction: &str,
+                                 entry_price: f64, bet_amount: f64, shares: f64, window_end_ts: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO hongmeng_trades (ts, underlying, marker, direction, entry_price, bet_amount, shares, status, window_end_ts)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'OPEN',?8)",
+            rusqlite::params![ts, underlying, marker, direction, entry_price, bet_amount, shares, window_end_ts],
+        )?;
+        Ok(())
+    }
+
+    /// 某窗口的 OPEN 红盟成交(结算用,恢复时也读)。
+    pub fn open_hongmeng_trades(&self, window_end_ts: i64, underlying: &str) -> Result<Vec<(i64, String, String, f64, f64, f64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, marker, direction, entry_price, bet_amount, shares FROM hongmeng_trades
+             WHERE window_end_ts = ?1 AND underlying = ?2 AND status = 'OPEN'",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![window_end_ts, underlying],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                    r.get::<_, f64>(3)?, r.get::<_, f64>(4)?, r.get::<_, f64>(5)?)))?;
+        let mut out = Vec::new();
+        for row in rows { out.push(row?); }
+        Ok(out)
+    }
+
+    /// 结算某窗口红盟成交:winner_side 匹配 direction → WON(pnl=shares×(1-entry)),
+    /// 否则 LOST(pnl=-bet_amount)。返回 (笔数, 已实现盈亏)。
+    pub fn settle_hongmeng_window(&self, window_end_ts: i64, underlying: &str, winner_side: &str) -> Result<(usize, f64)> {
+        let open = self.open_hongmeng_trades(window_end_ts, underlying)?;
+        let n = open.len();
+        let mut realized = 0.0;
+        for (id, _m, dir, entry, bet, shares) in open {
+            let (status, pnl) = if dir == winner_side {
+                let p = shares * (1.0 - entry);
+                ("WON", p)
+            } else {
+                ("LOST", -bet)
+            };
+            self.conn.execute(
+                "UPDATE hongmeng_trades SET status=?1, pnl=?2 WHERE id=?3",
+                rusqlite::params![status, pnl, id],
+            )?;
+            realized += pnl;
+        }
+        Ok((n, realized))
+    }
+
     /// 读取今日 sim_fills 中 side 以 "CM" 开头的(comeback 双策略触发记录:
     /// CMA_T* 策略 A / CMB_T* 策略 B),返回 (window_end_ts, underlying, side)
     /// 用于恢复幂等集。调用方按 side 前缀(CMA_/CMB_)路由到 cb_trig_a / cb_trig_b。
@@ -331,7 +489,7 @@ impl Store {
         }
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT window_end_ts, underlying, side FROM sim_fills
-             WHERE side LIKE 'CM%' ORDER BY window_end_ts DESC",
+             WHERE side LIKE 'CM%' OR side LIKE 'CD%' ORDER BY window_end_ts DESC",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let mut out = Vec::new();
@@ -544,7 +702,7 @@ impl Store {
             "SELECT p.condition_id, p.asset, p.side, p.size, p.avg_price, p.opened_ts,
                     COALESCE((SELECT f.window_end_ts FROM sim_fills f
                               WHERE f.condition_id = p.condition_id
-                                AND (f.side = 'BUY' OR f.side LIKE 'CM%')
+                                AND (f.side = 'BUY' OR f.side LIKE 'CM%' OR f.side LIKE 'CD%')
                               ORDER BY f.ts DESC LIMIT 1), 0) AS window_end_ts
              FROM sim_positions p
              WHERE p.status = 'OPEN'

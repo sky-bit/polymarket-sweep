@@ -19,6 +19,8 @@ mod comeback;
 mod recorder;
 mod matrix;
 mod orderflow;
+mod fourh;
+mod hongmeng;
 mod ws;
 
 use anyhow::Result;
@@ -125,7 +127,7 @@ fn set_miss_reason(
     }
 }
 
-fn now_ts() -> i64 {
+pub fn now_ts() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -150,7 +152,7 @@ fn prices_stale(now: i64, last_rtds_ts: i64, timeout: i64) -> bool {
 ///   胜者:赎回 $1/股 → `cash + size*(1-price)`(净利)
 ///   败者:赎回 $0   → `cash - size*price`(全损)
 /// 调用方当前现金是买入后的,需先把本次成本加回再调用。
-fn settle_cash(cash: f64, size: f64, price: f64, won: bool) -> f64 {
+pub fn settle_cash(cash: f64, size: f64, price: f64, won: bool) -> f64 {
     if won {
         cash + size * (1.0 - price)
     } else {
@@ -166,7 +168,9 @@ fn marker_prefix(side: &str) -> &str {
     // 优先匹配长前缀。CMSO/CMXR 必须在 CMA/CMB 等短前缀前(虽不冲突,但保持一致性)。
     for m in ["CMCBS", "CMCES", "CMAS", "CMCB", "CMCE", "CMSO", "CMXR", "CMA", "CMD",
               "CMDSO", "CMDXR", "CMDA", "CMDAS", "CMDB", "CMDE", "CMDBS", "CMDES",
-              "DSDSO", "DSDXR", "DSDA", "DSDAS", "DSDB", "DSDE", "DSDBS", "DSDES"] {
+              "DSDSO", "DSDXR", "DSDA", "DSDAS", "DSDB", "DSDE", "DSDBS", "DSDES",
+              "CDSO", "CDXR", "CDB", "CDE",
+              "T4B", "T4E", "T4S", "T4X", "F4B", "F4E", "F4S", "F4X"] {
         if side.starts_with(m) {
             return m;
         }
@@ -197,6 +201,50 @@ fn dsd_marker(marker: &str) -> &'static str {
         "CMCBS" => "DSDBS", "CMCES" => "DSDES",
         "CMSO" => "DSDSO", "CMXR" => "DSDXR",
         _ => "DSDB",
+    }
+}
+
+/// comeback down 路(午盘/深夜买 down 深跌反弹,按时段选方向):品种专属 marker。
+/// 前缀 CD 与 CM(up)/CMD(策略D)/DSD(顺势)/REV 都不冲突。
+const DOWN_COMEBACK_MARKERS: [&str; 4] = ["CDB", "CDE", "CDSO", "CDXR"];
+
+/// 品种 -> comeback down marker。兜底 CDB。
+fn down_marker(underlying: &str) -> &'static str {
+    match underlying {
+        "btc" => "CDB", "eth" => "CDE",
+        "sol" => "CDSO", "xrp" => "CDXR",
+        _ => "CDB",
+    }
+}
+
+/// ET 小时(美东;8 月夏令时按 UTC-4 简化)。用于 comeback 按时段选方向:
+/// 早盘 06-09ET 买 up,午盘 12-18ET 买 down(00-06ET 全停)。
+fn et_hour(now: i64) -> i64 {
+    ((now / 3600 - 4) % 24 + 24) % 24
+}
+
+/// 把持仓 tag / sim_positions.side 统一映射到 sim_pnl.strategy 与 signals.side 用的裸 marker。
+///
+/// 用于三处结算/恢复路径,消除历史重复与遗漏(orphan settle 曾漏认 CD*、恢复路径曾漏认 CD 前缀):
+///   - 正常 settle(`MarketResolved` per-position 循环)
+///   - 孤儿结算(`settle_orphan_commit`)
+///   - 重启恢复(`recover_session` 的 tag 推导)
+///
+/// 认得 ALL_MARKERS(CM*)+ REVERSE_MARKERS(CMD*)+ DSD_MARKERS + DOWN_COMEBACK_MARKERS(CD*)
+/// + REV/REVM;sweep 路径 tag=="A" -> "SWEEP";其余未知 -> "CMA"(恢复兜底,与旧行为一致)。
+fn position_marker(tag: &str) -> &'static str {
+    match tag {
+        "CMCB" => "CMCB", "CMCE" => "CMCE", "CMCBS" => "CMCBS", "CMCES" => "CMCES",
+        "CMSO" => "CMSO", "CMXR" => "CMXR",
+        "CMDB" => "CMDB", "CMDE" => "CMDE", "CMDBS" => "CMDBS", "CMDES" => "CMDES",
+        "CMDSO" => "CMDSO", "CMDXR" => "CMDXR",
+        "DSDB" => "DSDB", "DSDE" => "DSDE", "DSDBS" => "DSDBS", "DSDES" => "DSDES",
+        "DSDSO" => "DSDSO", "DSDXR" => "DSDXR",
+        "CDB" => "CDB", "CDE" => "CDE", "CDSO" => "CDSO", "CDXR" => "CDXR",
+                "T4B" => "T4B", "T4E" => "T4E", "T4S" => "T4S", "T4X" => "T4X",
+        "F4B" => "F4B", "F4E" => "F4E", "F4S" => "F4S", "F4X" => "F4X",
+        "A" => "SWEEP",
+        _ => "CMA",
     }
 }
 
@@ -610,16 +658,18 @@ fn settle_orphan_commit(
     // sim_positions side 列:策略 marker(CMA/CMAS/CMCB/CMCE/CMCBS/CMCES);OUTCOME 字段仍为方向(up/down)。
     // 孤儿来源:sweep 路径(strategy="A")→ "SWEEP";6 路 marker 直接用 op.strategy;
     // 恢复兜底(strategy 未知)→ "CMA"。
-    let marker: &str = if op.strategy == "A" { "SWEEP" }
-                       else if matrix::ALL_MARKERS.contains(&op.strategy.as_str()) { op.strategy.as_str() }
-                       else { "CMA" };
+    // **必须用 marker 而非 op.side**:BUY 时 sim_positions.side 写裸 marker(如 CDXR),
+    // 而 op.side 可能是方向("down",来自 ctx winner 方向字段)或 marker(恢复路径)。
+    // 用 op.side 写 REFUND/WON/LOST -> 新建 side=down 幻影行,真实买仓 side=CDXR 卡 OPEN。
+    // position_marker 统一认 CM*/CMD*/DSD*/CD*/REV/REVM;sweep("A")->"SWEEP";未知->"CMA"。
+    let marker: &str = position_marker(&op.strategy);
     store.transaction(|conn| {
         Store::record_pnl_conn(conn, now, realized, equity, marker)?;
         // risk 快照仅存 risk_a(daily_stop=0,非阻塞)。
         Store::save_risk_conn(conn, rday, rpnl, rcool)?;
         Store::record_signal_conn(conn, now, &op.condition_id, &op.asset, marker,
                                   op.price, 0.0, 0.0, status, reason, &op.underlying, op.minutes)?;
-        Store::upsert_position_conn(conn, &op.condition_id, &op.asset, &op.side,
+        Store::upsert_position_conn(conn, &op.condition_id, &op.asset, marker,
                                     op.size, op.price, status, op.opened_ts, now)?;
         Ok(())
     })?;
@@ -864,10 +914,14 @@ async fn recover_session(
 
     let mut to_subscribe: Vec<String> = Vec::new();
     for op in open_positions {
+        // 4h 双策略持仓(T4*/F4*)由 fourh 引擎独立恢复,5m 恢复不处理,避免误入 bought。
+        if op.side.starts_with("T4") || op.side.starts_with("F4") {
+            continue;
+        }
         // 恢复的 OPEN 持仓:op.side(simb_positions.side)在 comeback 路径写入的是 marker_tier
         // (如 "CMA_T2"),提取 marker 前缀作为 bought tag;非 CM 前缀(sweep 路径 "up"/"down")→ "A"。
         // cb_trig 的幂等位恢复在 main() 的 recent_comeback_fills_today 块统一处理(此处不涉及)。
-        let tag = if op.side.starts_with("CM") {
+        let tag = if op.side.starts_with("CM") || op.side.starts_with("CD") {
             marker_prefix(&op.side).to_string()
         } else {
             "A".to_string()
@@ -952,6 +1006,19 @@ async fn main() -> Result<()> {
     let prices: Arc<Mutex<PriceState>> = Arc::new(Mutex::new(PriceState::new()));
     tracing::info!("spawning RTDS pump loop for [{}]", syms.join(", "));
     tokio::spawn(rtds_loop(prices.clone(), syms));
+
+    // 4.5) 4h 双策略引擎(独立于 5m 系统)。独立 Store 连接(WAL 允许多写)与独立
+    //     AnyBroker(paper 各记各账)。four_h_loop 内部 own 它们,不共享 5m 的 pb/store。
+    if cfg.fourh.enabled {
+        let starting_cash4 = store.last_equity()?.unwrap_or(10_000.0);
+        let fourh_pb = AnyBroker::from_mode(&cfg.broker.mode, &cfg.broker.sidecar_url, &cfg.broker.live_tif, starting_cash4);
+        let fourh_store = Store::open(db_path)?;
+        let fourh_cfg = cfg.clone();
+        tracing::info!("spawning fourh engine (4h trend + follow), cash seed ${starting_cash4:.2}");
+        tokio::spawn(fourh::four_h_loop(fourh_store, fourh_cfg, fourh_pb));
+    } else {
+        tracing::info!("fourh disabled (config [fourh].enabled=false); not spawning");
+    }
 
     // 5) 主循环。PaperBroker 以最近一次持久化的 equity 为起始现金,避免每次进程
     //    重置回 $10,000 造成看板 equity 锯齿;无历史记录时回退初始 $10,000。
@@ -1072,14 +1139,31 @@ async fn main() -> Result<()> {
         for fill in rows {
             let s = &fill.2;
             if REVERSE_MARKERS.contains(&s.as_str()) || DSD_MARKERS.contains(&s.as_str())
-               || s == "REV" || s == "REVM" {
+               || s.starts_with("CD") {
                 cmd_trig.insert((fill.0, fill.1, s.clone()));
             }
         }
     }
     let sd_cfg = &cfg.strategy_d;
-    tracing::info!("strategy_d: enabled={} max_ask={} shares={} periods={}",
-                   sd_cfg.enabled, sd_cfg.max_ask, sd_cfg.shares, sd_cfg.periods);
+    tracing::info!("strategy_d: enabled={} reverse_enabled={} max_ask={} shares={} periods={}",
+                   sd_cfg.enabled, sd_cfg.reverse_enabled, sd_cfg.max_ask, sd_cfg.shares, sd_cfg.periods);
+
+    // ── 红盟量化(hongmeng)独立引擎:独立 PaperBroker + 独立记账(hongmeng_* 表)──
+    // 3 策略 RLD(动态阈值)/ RLT(趋势追踪)/ RLM(动量均线),阈值 = 红盟 P15(floor 取整)。
+    // in-loop 复用 5m book 事件(不重连 WSS),但下单走 hm_pb(own $10000),结算写 hongmeng_*。
+    let hm_enabled = cfg.hongmeng.enabled;
+    let mut hm_pb = AnyBroker::from_mode(&cfg.broker.mode, &cfg.broker.sidecar_url, &cfg.broker.live_tif, 10_000.0);
+    let mut hm_periods = hongmeng::PeriodTracker::new();
+    let mut hm_trig: HashSet<(i64, String, String)> = HashSet::new(); // (window_end, underlying, marker)
+    let mut hm_streak: HashMap<String, (String, u32)> = HashMap::new(); // underlying -> (last_winner, count)
+    // 每窗口一次的上下文缓存:(window_end, underlying) -> (threshold, ma, momentum_yes)。
+    // 阈值/均线仅在结算后变化,每窗口首个 book 事件算一次即可,避免高频 DB 查询。
+    let mut hm_ctx: HashMap<(i64, String), Option<(f64, f64, bool)>> = HashMap::new();
+    // 红盟 heartbeat 每分钟扫一次信号:记录每窗口最后评估的分钟,同分钟只评估一次。
+    let mut hm_eval_min: HashMap<(i64, String), i64> = HashMap::new();
+    if hm_enabled {
+        tracing::info!("hongmeng engine enabled (RLD/RLT/RLM), paper cash seed $10000 (own ledger)");
+    }
 
     let mut ref_captured_at: HashMap<String, i64> = HashMap::new(); // asset -> 基准价捕获时刻
     // (underlying, start_ts) -> (ref_price, captured_at):同一窗口 up/down 两 asset 共享同一
@@ -1217,6 +1301,86 @@ async fn main() -> Result<()> {
                     continue;
                 };
 
+                // ── 红盟量化(hongmeng)独立引擎:每 book 事件更新 yes 概率轨迹 + 3 策略检测 ──
+                // 独立 PaperBroker(hm_pb)+ 独立 hongmeng_* 表;阈值 = 红盟 P15(floor 取整)。
+                // 本块与 comeback 完全独立,不共享 pb/store 记账。
+                if hm_enabled {
+                    let mid = (book.best_bid + ask) / 2.0;
+                    let yes_prob = if side == "up" { mid } else { 1.0 - mid };
+                    // 每分钟采样轨迹(忠实红盟:同分钟瞬态深跌不计入 winnerMinProb)。
+                    hm_periods.update(&w.underlying, w.end_ts, yes_prob, now);
+                    let ctx_key = (w.end_ts, w.underlying.clone());
+                    if !hm_ctx.contains_key(&ctx_key) {
+                        let threshold = store.load_hongmeng_threshold(&w.underlying)
+                            .ok().flatten().map(|(p, _)| p);
+                        let open_probs = store.recent_yes_open_probs(&w.underlying, 15).unwrap_or_default();
+                        let ctx = if open_probs.len() >= 15 {
+                            // MA = 最近 10 期 yes_open 均值;动量 = 近 5 均值 vs 前 5 均值(正=YES 强)。
+                            let ma: f64 = open_probs[5..].iter().sum::<f64>() / 10.0;
+                            let recent5: f64 = open_probs[10..].iter().sum::<f64>() / 5.0;
+                            let prev5: f64 = open_probs[5..10].iter().sum::<f64>() / 5.0;
+                            threshold.map(|t| (t, ma, recent5 > prev5))
+                        } else {
+                            threshold.map(|t| (t, 0.0, true))
+                        };
+                        hm_ctx.insert(ctx_key.clone(), ctx);
+                    }
+                    // 红盟 heartbeat:每分钟只评估一次信号(非连续扫)。
+                    let eval_key = (w.end_ts, w.underlying.clone());
+                    let minute = now / 60;
+                    let first_of_minute = hm_eval_min.get(&eval_key).copied().unwrap_or(-1) != minute;
+                    if first_of_minute {
+                        hm_eval_min.insert(eval_key, minute);
+                    }
+                    if first_of_minute {
+                        if let Some((threshold, ma, momentum_yes)) = hm_ctx[&ctx_key] {
+                        for marker in ["RLD", "RLT", "RLM"] {
+                            let combo = (w.end_ts, w.underlying.clone(), marker.to_string());
+                            if hm_trig.contains(&combo) { continue; }
+                            let pref = hongmeng::time_pref(et_hour(now));
+                            let decision = match marker {
+                                "RLD" => hongmeng::decide_dynamic(yes_prob, threshold, &pref, false),
+                                "RLT" => {
+                                    let (trend_dir, streak) = hm_streak.get(&w.underlying)
+                                        .cloned().unwrap_or(("Yes".to_string(), 0));
+                                    if streak >= 2 {
+                                        hongmeng::decide_trend(&trend_dir, yes_prob, threshold, &pref, false)
+                                    } else {
+                                        hongmeng::HmDecision::Skip { reason: "趋势未确认" }
+                                    }
+                                }
+                                _ => hongmeng::decide_momentum(momentum_yes, ma, yes_prob, threshold, &pref, false),
+                            };
+                            if let hongmeng::HmDecision::Buy { direction, bet } = decision {
+                                // 买单侧 asset:方向与当前事件同侧直接用 asset_id,否则找同 condition 的另一侧。
+                                let buy_asset: Option<String> = if side == direction {
+                                    Some(asset_id.clone())
+                                } else {
+                                    asset_to_ctx.iter()
+                                        .find(|(aid, entry)| {
+                                            let (c, _w2, s) = entry;
+                                            s.as_str() == direction && aid.as_str() != asset_id.as_str() && c.as_str() == cond.as_str()
+                                        })
+                                        .map(|(aid, _)| aid.clone())
+                                };
+                                let Some(buy_asset) = buy_asset else { continue; };
+                                let entry_price = if direction == "Yes" { yes_prob } else { 1.0 - yes_prob };
+                                match hm_pb.place_buy_stake(&buy_asset, &cond, bet, entry_price, 1e9).await {
+                                    Ok(f) => {
+                                        let _ = store.insert_hongmeng_trade(now, &w.underlying, marker, direction,
+                                            f.price, bet, f.size, w.end_ts);
+                                        hm_trig.insert(combo);
+                                        tracing::info!("hongmeng {marker} BUY {direction} {:.2}sh@{:.3} ${bet:.2} end={} (thr={threshold:.3} yes={yes_prob:.3})",
+                                            f.size, f.price, w.end_ts);
+                                    }
+                                    Err(e) => tracing::warn!("hongmeng {marker} buy failed: {e}"),
+                                }
+                            }
+                        }
+                    }
+                    }
+                }
+
                 // --- comeback 6 路矩阵路径(cb_enabled=true 时走此分支,跳过扫尾信号链路)---
                 // recorder 跟踪每期每方向盘中最低 best_ask(数据积累,无论是否交易都跑);
                 // 6 路并行:CMA/CMAS(无门 baseline) + CMCB/CMCE/CMCBS/CMCES(订单流反转门,品种专属)。
@@ -1268,8 +1432,8 @@ async fn main() -> Result<()> {
                                         );
                                     }
                                 }
-                                // ── 策略 D:连胜中断 countdown>0 → 买 reverse marker ──
-                                if active > 0 {
+                                // ── 策略 D:连胜中断 countdown>0 → 买 reverse marker(reverse_enabled 关)──
+                                if active > 0 && sd_cfg.reverse_enabled {
                                     let rmarker = reverse_marker(marker);
                                     let combo_d = (w.end_ts, w.underlying.clone(), rmarker.to_string());
                                     if ask > 0.0 && ask <= sd_cfg.max_ask
@@ -1291,6 +1455,46 @@ async fn main() -> Result<()> {
                                 }
                             }
                         }
+                        // ── down comeback:仅午盘 12-18ET 买 down 深跌反弹(00-06ET 已证伪停掉)──
+                        // 回测(08-10):CD* down 00-06ET 成交 -175 全红(红盟数据凌晨=YES,方向反了),
+                        // 午盘 12-17ET 才打平 +15。up 仅 06-09ET(10-11ET up 亏 -62)。
+                        if let Some(cb) = cb_cfg.as_ref() {
+                            let eh = et_hour(now);
+                            if (eh >= 12 && eh < 18) && trading_enabled {
+                                let thr_d = match store.load_comeback_threshold(&w.underlying) {
+                                    Ok(opt) => opt.map(|(p, _)| p),
+                                    Err(e) => { tracing::warn!("down-comeback load threshold {e}"); None }
+                                };
+                                if let comeback::ComebackDecision::Buy { stake_usdc, tier: _ } =
+                                    comeback::decide_buy(ask, thr_d, false, cb)
+                                {
+                                    let dm = down_marker(&w.underlying);
+                                    let rmin = down_running_min.entry(asset_id.clone()).or_insert(ask);
+                                    if ask < *rmin { *rmin = ask; }
+                                    let combo_d = (w.end_ts, w.underlying.clone(), dm.to_string());
+                                    if ask >= *rmin + cb.revert && !cmd_trig.contains(&combo_d) {
+                                        if let Some(shares) = comeback::shares_for_usdc(stake_usdc, ask) {
+                                            sd_buy_down(&mut pb, &mut store, now, &asset_id, &cond,
+                                                &w.underlying, w.minutes, ask, book.cum_bid_depth,
+                                                book.cum_ask_depth, book.best_ask_size, w.end_ts,
+                                                dm, shares, &side, &mut cmd_trig, &mut bought, 1).await;
+                                        }
+                                    } else if ask < *rmin + cb.revert {
+                                        let _ = Store::record_signal_conn(
+                                            &store.conn, now, &cond, &asset_id, dm,
+                                            ask, book.cum_bid_depth, book.cum_ask_depth,
+                                            "CD_SKIP", &format!("down拐点未确认 min={:.3}", rmin),
+                                            &w.underlying, w.minutes,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // ── up comeback 时段门:仅早盘 06-09ET(回测 10-11ET up 亏 -62,收紧到 09)──
+                    if !(et_hour(now) >= 6 && et_hour(now) < 9) {
+                        tracing::debug!("comeback up skip: 非早盘 et_hour={}", et_hour(now));
                         continue;
                     }
                     // (4) 阈值读取(动态 p15)。
@@ -1338,52 +1542,6 @@ async fn main() -> Result<()> {
                     // (底层跌 → up 跌),方向门要求涨 = 矛盾 → 拦截 1523+ 次致 ETH/SOL/XRP 0 成交。
                     // 去掉后 comeback 三道门:阈值 p15 + 拐点 + 订单流。
                     let cl_dir_ok = true;
-                    // (5.8) 反买 down(REV):up 跌破阈值 + 拐点确认时,直接反买 down。
-                    // 数据:跌破 p15 的 up 93% 输(down 赢),反买 down 期望 +15%/份。
-                    // 不做 Chainlink 方向判断(用户要求直接反买)。
-                    if has_trade && bottom_confirmed && sd_cfg.enabled {
-                        let rev_combo = (w.end_ts, w.underlying.clone(), "REV".to_string());
-                        if !cmd_trig.contains(&rev_combo) && trading_enabled {
-                            // 找同窗口 down token(asset_to_ctx 里 side=="down")
-                            let down_info = asset_to_ctx.iter().find(|(_, (_, w2, s2))| {
-                                w2.underlying == w.underlying && w2.end_ts == w.end_ts && s2 == "down"
-                            }).map(|(a, (c, _, _))| (a.clone(), c.clone()));
-                            if let Some((down_asset, down_cond)) = down_info {
-                                let down_ask = 1.0 - ask; // 5m 盘 up+down≈1
-                                // down 触底确认:方向已定(up 跌破 p15=down 赢),等 down 触底回升
-                                // (down_ask >= down_running_min + revert)再买,抓 down 最低入场价。
-                                let drmin = down_running_min.get(&down_asset).copied().unwrap_or(down_ask);
-                                let down_bottom = down_ask >= drmin + cb.revert;
-                                if down_bottom && down_ask > 0.0 && down_ask < 1.0 {
-                                    sd_buy_down(&mut pb, &mut store, now, &down_asset, &down_cond,
-                                                &w.underlying, w.minutes, down_ask, 0.0, 0.0,
-                                                1e9, w.end_ts, "REV", sd_cfg.shares as f64,
-                                                "down", &mut cmd_trig, &mut bought, 1).await;
-                                }
-                            }
-                        }
-                    }
-                    // (5.9) REVM:复制 REV,但仅 down 触底确认(不做 up 拐点)。方向已定,
-                    // 等 down 触底回升再买(抓 down 最低入场价),比 REV 少 up 拐点条件。
-                    if has_trade && sd_cfg.enabled {
-                        let revm_combo = (w.end_ts, w.underlying.clone(), "REVM".to_string());
-                        if !cmd_trig.contains(&revm_combo) && trading_enabled {
-                            let down_info = asset_to_ctx.iter().find(|(_, (_, w2, s2))| {
-                                w2.underlying == w.underlying && w2.end_ts == w.end_ts && s2 == "down"
-                            }).map(|(a, (c, _, _))| (a.clone(), c.clone()));
-                            if let Some((down_asset, down_cond)) = down_info {
-                                let down_ask = 1.0 - ask;
-                                let drmin = down_running_min.get(&down_asset).copied().unwrap_or(down_ask);
-                                let down_bottom = down_ask >= drmin + cb.revert;
-                                if down_bottom && down_ask > 0.0 && down_ask < 1.0 {
-                                    sd_buy_down(&mut pb, &mut store, now, &down_asset, &down_cond,
-                                                &w.underlying, w.minutes, down_ask, 0.0, 0.0,
-                                                1e9, w.end_ts, "REVM", sd_cfg.shares as f64,
-                                                "down", &mut cmd_trig, &mut bought, 1).await;
-                                }
-                            }
-                        }
-                    }
                     // (5.7) 尾盘时间门:已放开(2026-08-08)。数据证明 winner 深跌反弹多发生在
                     // 窗口早中期(前段/中段 >120s),尾盘门(60s)拦掉了早中期深跌确认的机会(693次)。
                     // 不再限制下单时间,让阈值/拐点/Chainlink 方向门决定入场。
@@ -1736,6 +1894,56 @@ async fn main() -> Result<()> {
                         recorder.evict(w.end_ts);
                     }
                 }
+                // ── 红盟量化(hongmeng)结算:记录期轨迹(winnerMinProb)+ 结算成交 + 更新 streak/阈值 ──
+                if hm_enabled {
+                    if let Some((_cond, w, side)) = asset_to_ctx.get(&winning_asset_id) {
+                        let winner_side = if side == "up" { "Yes" } else { "No" };
+                        let period = hm_periods.take(&w.underlying, w.end_ts);
+                        let (yes_open, yes_min, yes_max) = match period {
+                            Some(p) => (p.yes_open, Some(p.yes_min), Some(p.yes_max)),
+                            None => (None, None, None),
+                        };
+                        // winnerMinProb 口径 = 红盟:winner=Yes → yes_min;winner=No → 1-yes_max。
+                        let winner_min_prob = match (winner_side, yes_min, yes_max) {
+                            ("Yes", Some(m), _) => m,
+                            ("No", _, Some(mx)) => 1.0 - mx,
+                            _ => 0.0,
+                        };
+                        if let Err(e) = store.insert_hongmeng_period(
+                            w.end_ts, &w.underlying, winner_side, yes_open, yes_min, yes_max,
+                            winner_min_prob, now,
+                        ) {
+                            tracing::warn!("hongmeng period insert failed {} end={}: {e}", w.underlying, w.end_ts);
+                        } else {
+                            match store.settle_hongmeng_window(w.end_ts, &w.underlying, winner_side) {
+                                Ok((n, realized)) => {
+                                    // CRITICAL-FIX:赢单必须回补 hm_pb.cash(否则只扣不增,资金单调枯竭)。
+                                    hm_pb.set_cash(hm_pb.cash() + realized);
+                                    if n > 0 {
+                                        tracing::info!(
+                                            "hongmeng settle {} end={} winner={} settled={n} realized={realized:.2} cash={:.2}",
+                                            w.underlying, w.end_ts, winner_side, hm_pb.cash(),
+                                        );
+                                    }
+                                }
+                                Err(e) => tracing::warn!("hongmeng settle failed {} end={}: {e}", w.underlying, w.end_ts),
+                            }
+                        }
+                        // 趋势策略 streak:最近连续同方向 winner 数(≥2 确认趋势)。
+                        let dir = winner_side.to_string();
+                        let (last, count) = hm_streak.get(&w.underlying).cloned().unwrap_or(("Yes".to_string(), 0));
+                        let new_count = if last == dir { count + 1 } else { 1 };
+                        hm_streak.insert(w.underlying.clone(), (dir, new_count));
+                        // 更新红盟阈值(P15 of winnerMinProb,50 期)。
+                        if let Err(e) = hongmeng::update_threshold(&store, &w.underlying, 50, now) {
+                            tracing::warn!("hongmeng threshold update failed {}: {e}", w.underlying);
+                        }
+                        hm_ctx.remove(&(w.end_ts, w.underlying.clone()));
+                        hm_eval_min.remove(&(w.end_ts, w.underlying.clone()));
+                        tracing::info!("hongmeng settle {} end={} winner={} wmp={:.3} streak={}",
+                            w.underlying, w.end_ts, winner_side, winner_min_prob, new_count);
+                    }
+                }
                 // 策略 D 每路独立 streak/countdown 维护 —— 在下方 per-position 结算循环里,
                 // 按各 marker 实际成交的 WON/LOST 更新(未成交的路不计入,体现各路真实表现)。
                 // 一个 market_resolved 覆盖窗口内全部 token(up/down);逐个结算 bought 中命中的
@@ -1761,7 +1969,7 @@ async fn main() -> Result<()> {
                         let strat = if matrix::ALL_MARKERS.contains(&tag.as_str())
                             || REVERSE_MARKERS.contains(&tag.as_str())
                             || DSD_MARKERS.contains(&tag.as_str())
-                            || tag == "REV" || tag == "REVM" {
+                            || tag.starts_with("CD") {
                             tag.as_str()
                         } else { "A" };
                         // 策略 D 每路独立 streak/countdown:只对 6 路 comeback(非反向)的仓位更新。
@@ -1775,7 +1983,7 @@ async fn main() -> Result<()> {
                                 } else {
                                     let s = won_streak.get(&key).copied().unwrap_or(0);
                                     won_streak.insert(key.clone(), 0);
-                                    if s >= 1 {
+                                    if s >= 1 && sd_cfg.reverse_enabled {
                                         won_countdown.insert(key.clone(), 2);
                                         tracing::info!(
                                             "strategy_d: {} {} 连胜{}中断 → 激活反向{}",
@@ -2333,6 +2541,70 @@ mod tests {
         assert_eq!(risk_a.cooldown_until, 0);
     }
 
+    // 回归:CD(down comeback)持仓走 settle_orphan_commit 必须关闭 side=CDXR 的 OPEN 行,
+    // 而非新建 side=down 幻影 REFUND 行(历史 bug:upsert 用了 op.side=方向"down",
+    // 真实买仓 side=CDXR 卡 OPEN、重启重复结算)。验证 signals.side/sim_pnl.strategy=CDXR。
+    // 覆盖两来源:(a) roll 路径 op.side="down"(ctx 方向);(b) 恢复路径 op.side="CDXR"(marker)。
+    #[test]
+    fn settle_orphan_commit_closes_cd_position_via_marker_not_direction() {
+        let mk_op = |op_side: &str| OrphanPosition {
+            asset: "tokCD".into(), condition_id: "condCD".into(), side: op_side.into(),
+            size: 16.72, price: 0.11, opened_ts: 1000, end_ts: 1300,
+            underlying: "xrp".into(), minutes: 5, strategy: "CDXR".to_string(),
+        };
+        for (label, op_side) in [("roll-path", "down"), ("recover-path", "CDXR")] {
+            let mut store = Store::open(":memory:").unwrap();
+            store.create_python_tables().unwrap();
+            // 模拟 comeback down BUY:side=CDXR 的 OPEN 持仓(与生产 BUY 一致)。
+            store.upsert_position("condCD", "tokCD", "CDXR", 16.72, 0.11, "OPEN", 1000, 0).unwrap();
+            let mut risk_a = RiskState::new();
+            let mut risk_b = RiskState::new();
+            let mut pb = AnyBroker::Paper(PaperBroker { cash: 10000.0 });
+            let op = mk_op(op_side);
+            let res = settle_orphan_commit(&mut store, &mut risk_a, &mut risk_b, &mut pb,
+                                           &test_strategy(), 1400, &op, "REFUND", "orphan-refund",
+                                           16.72 * 0.11, 0.0);
+            assert!(res.is_ok(), "{label}: settle should succeed");
+
+            // (1) side=CDXR 行已关闭,无 OPEN。
+            assert!(store.load_open_positions().unwrap().is_empty(),
+                    "{label}: CDXR position must be closed");
+            // (2) 仅 side=CDXR 一行,无 side=down 幻影行。
+            let rows: Vec<(String, String)> = store.conn
+                .prepare("SELECT side, status FROM sim_positions WHERE condition_id='condCD'").unwrap()
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap()
+                .map(|r| r.unwrap()).collect();
+            assert_eq!(rows.len(), 1, "{label}: expected 1 row, got {rows:?}");
+            assert_eq!(rows[0], ("CDXR".to_string(), "REFUND".to_string()),
+                       "{label}: row must be (CDXR, REFUND), got {rows:?}");
+            // (3) signals.side=CDXR(非 fallback CMA)。
+            let sig_side: String = store.conn.query_row(
+                "SELECT side FROM signals WHERE condition_id='condCD' AND decision='REFUND'", [], |r| r.get(0)).unwrap();
+            assert_eq!(sig_side, "CDXR", "{label}: signals.side={sig_side}");
+            // (4) sim_pnl.strategy=CDXR。
+            let pnl_strat: String = store.conn.query_row(
+                "SELECT strategy FROM sim_pnl WHERE strategy='CDXR'", [], |r| r.get(0)).unwrap();
+            assert_eq!(pnl_strat, "CDXR", "{label}: sim_pnl.strategy={pnl_strat}");
+        }
+    }
+
+    // 回归:marker_prefix 必须识别 CD*(down comeback)前缀。历史 bug:列表缺 CD* → 恢复路径
+    // `op.side.starts_with("CD")` 命中后调 marker_prefix 返回兜底 "CMCB" → CD 持仓 orphan
+    // settle 写 side=CMCB 行,真实买仓 side=CDB/CDXR 仍卡 OPEN(double-row 复现)。
+    #[test]
+    fn marker_prefix_recognizes_cd_down_comeback_markers() {
+        assert_eq!(marker_prefix("CDB"), "CDB");
+        assert_eq!(marker_prefix("CDE"), "CDE");
+        assert_eq!(marker_prefix("CDSO"), "CDSO");
+        assert_eq!(marker_prefix("CDXR"), "CDXR");
+        // 非 CD 前缀行为不变(sweep 方向 → 兜底)。
+        assert_eq!(marker_prefix("up"), "CMCB");
+        assert_eq!(marker_prefix("down"), "CMCB");
+        // 原 CM 前缀仍正确。
+        assert_eq!(marker_prefix("CMCB"), "CMCB");
+        assert_eq!(marker_prefix("CMSO"), "CMSO");
+    }
+
     // Minor 4: 第一枚 token 缺 token_id(畸形)→ 不得整场中止;继续扫描直到拿到
     // 携带 winner:true 的 token。全畸形 / 无胜者 → None(不 panic)。
     #[test]
@@ -2529,5 +2801,23 @@ mod tests {
         // best_ask=0.40 > 阈值 -> Skip
         let d2 = comeback::decide_buy(0.40, Some(0.345), false, &cb_cfg);
         assert!(matches!(d2, comeback::ComebackDecision::Skip{..}));
+    }
+
+    #[test]
+    fn et_hour_edt_conversion() {
+        // EDT = UTC-4(8 月夏令时简化)。now/3600 的 UTC 整点 -> ET = (UTC-4) mod 24。
+        assert_eq!(et_hour(10 * 3600), 6);   // UTC 10 -> ET 06(早盘 up 起)
+        assert_eq!(et_hour(16 * 3600), 12);  // UTC 16 -> ET 12(午盘 down 起)
+        assert_eq!(et_hour(3 * 3600), 23);   // UTC 03 -> ET 23(跨日 -4)
+        assert_eq!(et_hour(0), 20);          // UTC 00 -> ET 20
+    }
+
+    #[test]
+    fn down_marker_by_underlying() {
+        assert_eq!(down_marker("btc"), "CDB");
+        assert_eq!(down_marker("eth"), "CDE");
+        assert_eq!(down_marker("sol"), "CDSO");
+        assert_eq!(down_marker("xrp"), "CDXR");
+        assert_eq!(down_marker("???"), "CDB");  // 兜底
     }
 }

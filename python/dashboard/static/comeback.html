@@ -91,7 +91,7 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
   border-radius:10px; overflow:hidden; margin-bottom:18px;
   display:flex; flex-direction:column; gap:1px;
 }
-.cmp-row{display:grid; grid-template-columns:0.9fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr; gap:1px; background:var(--line)}
+.cmp-row{display:grid; grid-template-columns:0.9fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr; gap:1px; background:var(--line)}
 .cmp-cell{background:var(--panel); padding:11px 12px; min-width:0; font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:15px; font-weight:600; white-space:nowrap}
 .cmp-cell.label, .cmp-cell .cmp-label{text-align:left}
 .cmp-row .cmp-label{font-family:var(--sans); font-size:10px; letter-spacing:.16em; color:var(--muted); text-transform:uppercase; font-weight:600}
@@ -102,7 +102,7 @@ a.nav:hover{color:var(--ink); border-color:#2E3A50}
 .cmp-cell.neg{color:var(--loss); text-shadow:0 0 10px var(--lossGlow)}
 .cmp-cell.dim{color:var(--muted)}
 .cmp-cell.violet{color:var(--violet); text-shadow:0 0 10px var(--violetGlow)}
-.cmp-cell.cmp-span{grid-column:span 8; text-align:left; color:var(--violet); text-shadow:0 0 10px var(--violetGlow); font-size:16px}
+.cmp-cell.cmp-span{grid-column:span 10; text-align:left; color:var(--violet); text-shadow:0 0 10px var(--violetGlow); font-size:16px}
 .cmp-head-sub{font-family:var(--sans); font-size:9px; font-weight:500; color:var(--muted); opacity:.85; margin-top:3px; letter-spacing:.02em; text-transform:none; white-space:nowrap}
 .rev-pnl{font-family:var(--sans); font-size:10px; font-weight:400; margin-top:3px; letter-spacing:.02em}
 .rev-pnl.pos{color:var(--win)} .rev-pnl.neg{color:var(--loss)} .rev-pnl.dim{color:var(--muted)}
@@ -241,6 +241,8 @@ td.dim{color:var(--muted)}
   </div>
   <div class="topbar-right">
     <a class="nav" href="/">← 扫尾看板</a>
+    <a class="nav" href="/fourh">4H →</a>
+    <a class="nav" href="/hongmeng">红盟 →</a>
     <span class="chip live"><span class="pulse"></span><span id="fresh">--:--:-- · 待刷新</span></span>
   </div>
 </div>
@@ -255,8 +257,10 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell">CMCES<div class="cmp-head-sub">ETH·股数</div></div>
     <div class="cmp-cell">CMSO<div class="cmp-head-sub">SOL·股数</div></div>
     <div class="cmp-cell">CMXR<div class="cmp-head-sub">XRP·股数</div></div>
-    <div class="cmp-cell">REV<div class="cmp-head-sub">反买·down</div></div>
-    <div class="cmp-cell">REVM<div class="cmp-head-sub">最低反买·down</div></div>
+    <div class="cmp-cell">CDB<div class="cmp-head-sub">BTC·Down</div></div>
+    <div class="cmp-cell">CDE<div class="cmp-head-sub">ETH·Down</div></div>
+    <div class="cmp-cell">CDSO<div class="cmp-head-sub">SOL·Down</div></div>
+    <div class="cmp-cell">CDXR<div class="cmp-head-sub">XRP·Down</div></div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">累计盈亏 USDC</div>
@@ -266,8 +270,10 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kPnl-CMCES"><span id="kPnlVal-CMCES"></span><div class="rev-pnl" id="kRev-CMCES"></div><div class="rev-pnl" id="kDsd-CMCES"></div></div>
     <div class="cmp-cell" id="kPnl-CMSO"><span id="kPnlVal-CMSO"></span><div class="rev-pnl" id="kRev-CMSO"></div><div class="rev-pnl" id="kDsd-CMSO"></div></div>
     <div class="cmp-cell" id="kPnl-CMXR"><span id="kPnlVal-CMXR"></span><div class="rev-pnl" id="kRev-CMXR"></div><div class="rev-pnl" id="kDsd-CMXR"></div></div>
-    <div class="cmp-cell" id="kPnl-REV"><span id="kPnlVal-REV"></span></div>
-    <div class="cmp-cell" id="kPnl-REVM"><span id="kPnlVal-REVM"></span></div>
+    <div class="cmp-cell" id="kPnl-CDB"><span id="kPnlVal-CDB"></span></div>
+    <div class="cmp-cell" id="kPnl-CDE"><span id="kPnlVal-CDE"></span></div>
+    <div class="cmp-cell" id="kPnl-CDSO"><span id="kPnlVal-CDSO"></span></div>
+    <div class="cmp-cell" id="kPnl-CDXR"><span id="kPnlVal-CDXR"></span></div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">胜率</div>
@@ -277,8 +283,10 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kWin-CMCES">-</div>
     <div class="cmp-cell" id="kWin-CMSO">-</div>
     <div class="cmp-cell" id="kWin-CMXR">-</div>
-    <div class="cmp-cell" id="kWin-REV">-</div>
-    <div class="cmp-cell" id="kWin-REVM">-</div>
+    <div class="cmp-cell" id="kWin-CDB">-</div>
+    <div class="cmp-cell" id="kWin-CDE">-</div>
+    <div class="cmp-cell" id="kWin-CDSO">-</div>
+    <div class="cmp-cell" id="kWin-CDXR">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">已结算 / 持仓</div>
@@ -288,8 +296,10 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kSet-CMCES">-</div>
     <div class="cmp-cell" id="kSet-CMSO">-</div>
     <div class="cmp-cell" id="kSet-CMXR">-</div>
-    <div class="cmp-cell" id="kSet-REV">-</div>
-    <div class="cmp-cell" id="kSet-REVM">-</div>
+    <div class="cmp-cell" id="kSet-CDB">-</div>
+    <div class="cmp-cell" id="kSet-CDE">-</div>
+    <div class="cmp-cell" id="kSet-CDSO">-</div>
+    <div class="cmp-cell" id="kSet-CDXR">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">最佳 / 最差</div>
@@ -299,12 +309,14 @@ td.dim{color:var(--muted)}
     <div class="cmp-cell" id="kBest-CMCES">-</div>
     <div class="cmp-cell" id="kBest-CMSO">-</div>
     <div class="cmp-cell" id="kBest-CMXR">-</div>
-    <div class="cmp-cell" id="kBest-REV">-</div>
-    <div class="cmp-cell" id="kBest-REVM">-</div>
+    <div class="cmp-cell" id="kBest-CDB">-</div>
+    <div class="cmp-cell" id="kBest-CDE">-</div>
+    <div class="cmp-cell" id="kBest-CDSO">-</div>
+    <div class="cmp-cell" id="kBest-CDXR">-</div>
   </div>
   <div class="cmp-row">
     <div class="cmp-cell cmp-label">阈值 · P15/N50</div>
-    <div class="cmp-cell cmp-span" id="kThr" colspan="6">-</div>
+    <div class="cmp-cell cmp-span" id="kThr" colspan="10">-</div>
   </div>
 </div>
 <!-- EQUITY CURVE -->
@@ -407,8 +419,10 @@ var LANES = [
   {m:'CMCES', rev:'CMDES', dsd:'DSDES', color:'#10B981', dash:true,  label:'CMCES · ETH·股数'},
   {m:'CMSO',  rev:'CMDSO', dsd:'DSDSO', color:'#F59E0B', dash:true,  label:'CMSO  · SOL·股数'},
   {m:'CMXR',  rev:'CMDXR', dsd:'DSDXR', color:'#EF4444', dash:true,  label:'CMXR  · XRP·股数'},
-  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'},
-  {m:'REVM', color:'#A78BFA', dash:true, label:'REVM · 最低反买'}
+  {m:'CDB',  color:'#F97316', dash:false, label:'CDB  · BTC·Down'},
+  {m:'CDE',  color:'#F97316', dash:true,  label:'CDE  · ETH·Down'},
+  {m:'CDSO', color:'#EA580C', dash:false, label:'CDSO · SOL·Down'},
+  {m:'CDXR', color:'#EA580C', dash:true,  label:'CDXR · XRP·Down'}
 ];
 var LANE_NAME = {};
 LANES.forEach(function(L){ LANE_NAME[L.m] = L.name; });
@@ -445,8 +459,7 @@ function renderHero(stats){
 }
 
 function renderTrades(data){
-  var list = data && Array.isArray(data.trades) ? data.trades : [  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
-];
+  var list = data && Array.isArray(data.trades) ? data.trades : []
   $('tblSub').textContent = list.length + ' 笔 · marker / 信号时间 / 品种 / 入场价 / 阈值 / 下注额 / 份数 / 方向 / 获胜方 / 盈亏 / 收益率 / 状态';
   if(!list.length){ $('tbody').innerHTML = '<tr><td colspan="12" class="empty">暂无 comeback 触发 - best_ask 跌破阈值后写入</td></tr>'; return; }
   var html = '';
@@ -488,14 +501,12 @@ function renderEq(stats){
   }
   var xs = [], set = {};
   LANES.forEach(function(L){
-    var pts = (lanes[L.m] && lanes[L.m].equity_curve) || [  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
-];
+    var pts = (lanes[L.m] && lanes[L.m].equity_curve) || []
     pts.forEach(function(p){ if(!set[p.ts]){ set[p.ts]=1; xs.push(p.ts); } });
   });
   xs.sort(function(a,b){return a-b;});
   function buildSeries(L){
-    var pts = (lanes[L.m] && lanes[L.m].equity_curve) || [  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
-];
+    var pts = (lanes[L.m] && lanes[L.m].equity_curve) || []
     var m = {}; pts.forEach(function(p){ m[p.ts]=p.cumulative; });
     var prev = null;
     var data = xs.map(function(t){ if(m[t]!=null) prev=m[t]; return prev; });
@@ -517,11 +528,9 @@ function renderEq(stats){
   }, true);
 }
 
-var distCharts = [  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
-];
+var distCharts = []
 function renderDistribution(data){
-  var uls = data && Array.isArray(data.underlyings) ? data.underlyings : [  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
-];
+  var uls = data && Array.isArray(data.underlyings) ? data.underlyings : []
   var colors = {'极端回撤':'#FF5D6C','深度回撤':'#F97316','中度回撤':'#F59E0B','轻度回撤':'#60A5FA','未回撤':'#34D399'};
   var total = data.total || 0;
   var yesT = 0, noT = 0, deepT = 0;
@@ -529,8 +538,7 @@ function renderDistribution(data){
   $('distSub').textContent = '共' + total + '期 · up赢' + yesT + ' · down赢' + noT + ' · 深度回撤(≤40%) ' + deepT + '期(' + (total? (deepT/total*100).toFixed(1) : 0) + '%)';
   // 清理旧 chart
   distCharts.forEach(function(c){ try{c.dispose();}catch(e){} });
-  distCharts = [  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
-];
+  distCharts = []
   var html = '<div class="dist-grid">';
   uls.forEach(function(u){
     html += '<div class="dist-col">'
@@ -576,8 +584,7 @@ function renderGates(data){
   $('gSkip').textContent = c['CM_SKIP'] || 0;
   $('gBase').textContent = ((buys['CMA']||0) + (buys['CMAS']||0));
   $('gateSub').textContent = 'C 路成交 ' + (cbBuy+ceBuy+cbsBuy+cesBuy) + ' · 订单流拦截 ' + ofSkip + ' · fail-closed';
-  var recent = data && data.recent ? data.recent : [  {m:'REV', color:'#F472B6', dash:false, label:'REV  · 反买down'}
-];
+  var recent = data && data.recent ? data.recent : []
   if(!recent.length){
     $('gateRecent').innerHTML = '<div class="gr-row" style="color:var(--muted);justify-content:center">暂无订单流门拦截记录</div>';
     return;

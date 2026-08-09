@@ -15,6 +15,10 @@ pub struct Config {
     pub orderflow: OrderFlow,
     #[serde(default)]
     pub strategy_d: StrategyD,
+    #[serde(default)]
+    pub fourh: Fourh,
+    #[serde(default)]
+    pub hongmeng: Hongmeng,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -122,6 +126,11 @@ impl Default for OrderFlow {
 pub struct StrategyD {
     #[serde(default = "default_sd_enabled")]
     pub enabled: bool,
+    // reverse 子策略(连胜中断反向买 down,marker CMD*):数据证伪全亏
+    // (CMDB/CMDBS -10.65, CMDE/CMDES -7.8, 胜率 10-20%),默认关。
+    // false 时掐 Book 下单 + settle 激活;DSD 顺势(down_streak)不受影响。
+    #[serde(default = "default_sd_reverse_enabled")]
+    pub reverse_enabled: bool,
     #[serde(default = "default_sd_max_ask")]
     pub max_ask: f64,    // down best_ask <= 此值才买(深跌区上限)
     #[serde(default = "default_sd_shares")]
@@ -130,15 +139,88 @@ pub struct StrategyD {
     pub periods: u8,     // 盈利后激活的期数窗口
 }
 fn default_sd_enabled() -> bool { true }
+fn default_sd_reverse_enabled() -> bool { true }
 fn default_sd_max_ask() -> f64 { 0.1 }
 fn default_sd_shares() -> u32 { 5 }
 fn default_sd_periods() -> u8 { 5 }
 impl Default for StrategyD {
     fn default() -> Self {
         Self {
-            enabled: default_sd_enabled(), max_ask: default_sd_max_ask(),
+            enabled: default_sd_enabled(),
+            reverse_enabled: default_sd_reverse_enabled(),
+            max_ask: default_sd_max_ask(),
             shares: default_sd_shares(), periods: default_sd_periods(),
         }
+    }
+}
+
+/// 4h 双策略(独立于 5m comeback 系统):趋势(抽象外部账户玩法)+ 跟单(复制外部账户 4h 交易)。
+#[derive(Debug, Clone, Deserialize)]
+pub struct Fourh {
+    #[serde(default = "default_fh_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_fh_underlyings")]
+    pub underlyings: Vec<String>,
+    /// 跟单比例:外部 usdcSize * scale = 我下注金额(0.01 = 1/100)。
+    #[serde(default = "default_fh_scale")]
+    pub scale: f64,
+    /// 外部账户地址(跟单数据源)。
+    #[serde(default = "default_fh_wallet")]
+    pub follow_wallet: String,
+    /// 跟单轮询间隔(秒)。
+    #[serde(default = "default_fh_poll_s")]
+    pub follow_poll_s: u64,
+    /// 趋势策略:开局试探单笔金额(Up/Down 各一笔)。
+    #[serde(default = "default_fh_probe")]
+    pub trend_probe_usdc: f64,
+    /// 趋势策略:顺势加仓档位(favorite 价格突破这些值加仓)。
+    #[serde(default = "default_fh_tiers")]
+    pub trend_tiers: Vec<f64>,
+    /// 各档位对应下注金额(与 trend_tiers 等长)。
+    #[serde(default = "default_fh_tier_usdc")]
+    pub trend_tier_usdc: Vec<f64>,
+    /// 反向彩票对冲比例(档位金额 * 此值 = 反向下注)。
+    #[serde(default = "default_fh_hedge")]
+    pub trend_hedge_ratio: f64,
+}
+fn default_fh_enabled() -> bool { false }
+fn default_fh_underlyings() -> Vec<String> {
+    vec!["btc".into(), "eth".into(), "sol".into(), "xrp".into()]
+}
+fn default_fh_scale() -> f64 { 0.01 }
+fn default_fh_wallet() -> String { "0xb55fa1296e6ec55d0ce53d93b9237389f11764d4".into() }
+fn default_fh_poll_s() -> u64 { 30 }
+fn default_fh_probe() -> f64 { 1.0 }
+fn default_fh_tiers() -> Vec<f64> { vec![0.6, 0.7, 0.8, 0.9] }
+fn default_fh_tier_usdc() -> Vec<f64> { vec![2.0, 3.0, 4.0, 5.0] }
+fn default_fh_hedge() -> f64 { 0.1 }
+impl Default for Fourh {
+    fn default() -> Self {
+        Self {
+            enabled: default_fh_enabled(),
+            underlyings: default_fh_underlyings(),
+            scale: default_fh_scale(),
+            follow_wallet: default_fh_wallet(),
+            follow_poll_s: default_fh_poll_s(),
+            trend_probe_usdc: default_fh_probe(),
+            trend_tiers: default_fh_tiers(),
+            trend_tier_usdc: default_fh_tier_usdc(),
+            trend_hedge_ratio: default_fh_hedge(),
+        }
+    }
+}
+
+/// 红盟量化(hongmeng)3 策略引擎(独立于 comeback/4h):动态阈值 + 趋势追踪 + 动量均线,
+/// 独立 PaperBroker + 独立 hongmeng_* 表记账。详见 hongmeng.rs。
+#[derive(Debug, Clone, Deserialize)]
+pub struct Hongmeng {
+    #[serde(default = "default_hm_enabled")]
+    pub enabled: bool,
+}
+fn default_hm_enabled() -> bool { false }
+impl Default for Hongmeng {
+    fn default() -> Self {
+        Self { enabled: default_hm_enabled() }
     }
 }
 
@@ -324,9 +406,11 @@ mode = "paper"
         assert!(c.orderflow.enabled);
         assert!((c.orderflow.theta_depth - 1.5).abs() < 1e-9);
         assert_eq!(c.orderflow.mid_window, 10);
-        assert!((c.comeback.min_entry_price - 0.02).abs() < 1e-9);
+        assert!((c.comeback.min_entry_price - 0.0).abs() < 1e-9);
         assert!((c.comeback.revert - 0.005).abs() < 1e-9);
         assert_eq!(c.comeback.t2_shares, 10);
+        // CMD 反向(reverse)证伪全亏,strategy.toml 应置 false。
+        assert!(!c.strategy_d.reverse_enabled);
     }
 
     #[test]

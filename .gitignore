@@ -11,3 +11,12 @@ act_full/
 *.log
 python/data/state.json
 /.env.executor
+# 引擎/数据库备份与临时审计产物(不入库)
+engine.log.*
+engine.err.log.*
+*.db.backup-*
+*-backup-*
+*.docx
+make_audit_report.py
+make_tail_audit.py
+audit_extract.txt

@@ -104,6 +104,27 @@ def paper_pnl():
 _PNL_RE = re.compile(r"pnl=(-?\d+(?:\.\d+)?)")
 
 
+def _settle_pnl(decision: str, reason: str | None, size, price):
+    """结算盈亏:优先解析 reason 里的 `pnl=X`;孤儿结算(reason=orphan-recovered/-refund)
+    没有该字段,按 status 从 BUY 的 size/price 推算(与 Rust settle_orphan 口径一致):
+      WON   = size*(1-price)   (赎回 $1/股,净利)
+      LOST  = -size*price      (全损)
+      REFUND= 0.0              (退回成本,PnL=0)
+    """
+    m = _PNL_RE.search(reason or "")
+    if m:
+        return float(m.group(1))
+    if not size or not price:
+        return None
+    if decision == "WON":
+        return size * (1.0 - price)
+    if decision == "LOST":
+        return -size * price
+    if decision == "REFUND":
+        return 0.0
+    return None
+
+
 def _product_label(underlying: object, minutes: object) -> str:
     """'BTC'+5 -> 'BTC·5m'. NULL/empty underlying (pre-multi-product rows) -> '—'."""
     if not underlying:
@@ -143,7 +164,7 @@ def paper_ledger():
     for r in rows:
         ts, side, book, decision, reason, underlying, minutes, size, price, outcome = r
         settled = decision in ("WON", "LOST")
-        m = _PNL_RE.search(reason or "")
+        pnl = _settle_pnl(decision, reason, size, price)
         out.append({
             "ts": ts,
             "product": _product_label(underlying, minutes),
@@ -152,7 +173,7 @@ def paper_ledger():
             "size": size,
             "price": price if price is not None else book,
             "outcome": outcome or None,
-            "pnl": float(m.group(1)) if m else None,
+            "pnl": pnl,
             "status": decision if settled else None,
         })
     return out
@@ -322,7 +343,7 @@ def comeback_fills():
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             "SELECT ts, underlying, side, size, price, window_end_ts "
-            "FROM sim_fills WHERE side LIKE 'CM%' ORDER BY ts DESC LIMIT 100"
+            "FROM sim_fills WHERE side LIKE 'CM%' OR side LIKE 'CD%' ORDER BY ts DESC LIMIT 100"
         ).fetchall()
     return {"fills": [dict(r) for r in rows]}
 
@@ -339,7 +360,7 @@ def comeback_trades():
         buys = conn.execute(
             "SELECT ts, condition_id, asset, side AS tier, size, price, outcome AS direction, "
             "window_end_ts, underlying, minutes "
-            "FROM sim_fills WHERE side LIKE 'CM%' OR side IN ('REV','REVM') ORDER BY ts DESC LIMIT 200"
+            "FROM sim_fills WHERE side LIKE 'CM%' OR side LIKE 'CD%' ORDER BY ts DESC LIMIT 200"
         ).fetchall()
         thr = {}
         try:
@@ -368,8 +389,7 @@ def comeback_trades():
             if settle:
                 status = settle["decision"]
                 settle_ts = settle["ts"]
-                m = _PNL_RE.search(settle["reason"] or "")
-                pnl = float(m.group(1)) if m else None
+                pnl = _settle_pnl(status, settle["reason"], b["size"], b["price"])
                 won_side = b["direction"] if status == "WON" else (
                     "down" if b["direction"] == "up" else "up"
                 )
@@ -413,7 +433,7 @@ def comeback_stats():
              ("CMDES", "CMDES"), ("CMDSO", "CMDSO"), ("CMDXR", "CMDXR"),
              ("DSDB", "DSDB"), ("DSDE", "DSDE"), ("DSDBS", "DSDBS"),
              ("DSDES", "DSDES"), ("DSDSO", "DSDSO"), ("DSDXR", "DSDXR"),
-             ("REV", "REV"), ("REVM", "REVM")]
+             ("CDB", "CDB"), ("CDE", "CDE"), ("CDSO", "CDSO"), ("CDXR", "CDXR")]
     with db.connect() as conn:
         conn.row_factory = sqlite3.Row
         avg_thr = None
@@ -432,7 +452,7 @@ def comeback_stats():
             # CMD 是裸 marker(无 _T 后缀)直接相等。CM% 粗筛覆盖 comeback,CMD 单独 OR。
             fills = [f for f in conn.execute(
                 "SELECT condition_id, asset, price, size, underlying, side FROM sim_fills "
-                "WHERE side LIKE 'CM%' OR side LIKE 'DSD%' OR side IN ('REV','REVM')"
+                "WHERE side LIKE 'CM%' OR side LIKE 'DSD%' OR side LIKE 'CD%'"
             ).fetchall() if (f["side"] or "") == marker or (f["side"] or "").split("_T")[0] == marker]
             settled_pnl = 0.0
             wins = losses = open_n = 0
@@ -443,7 +463,7 @@ def comeback_stats():
                 # 精确匹配 marker,不用 LIKE 前缀(CMA⊂CMAS 会串味)。
                 fm = (f["side"] or "").split("_T")[0]
                 s = conn.execute(
-                    "SELECT reason, ts FROM signals "
+                    "SELECT decision, reason, ts FROM signals "
                     "WHERE condition_id = ? AND side = ? AND decision IN ('WON','LOST','REFUND') "
                     "ORDER BY ts LIMIT 1",
                     [f["condition_id"], fm],
@@ -451,8 +471,7 @@ def comeback_stats():
                 if not s:
                     open_n += 1
                     continue
-                m = _PNL_RE.search(s["reason"] or "")
-                pnl = float(m.group(1)) if m else 0.0
+                pnl = _settle_pnl(s["decision"], s["reason"], f["size"], f["price"]) or 0.0
                 settled.append((s["ts"], pnl))
                 settled_pnl += pnl
                 if pnl >= 0:
@@ -498,7 +517,7 @@ def comeback_gates():
       CMB_SKIP_TWAP_UNAVAIL — 策略B TWAP 服务不可达
     返回 A/B 各自成交数 + 门控计数 + 最近 TWAP 拦截明细。
     """
-    MARKERS = ["CMCB", "CMCE", "CMCBS", "CMCES", "CMSO", "CMXR", "CMDB", "CMDE", "CMDBS", "CMDES", "CMDSO", "CMDXR", "DSDB", "DSDE", "DSDBS", "DSDES", "DSDSO", "DSDXR", "REV", "REVM"]
+    MARKERS = ["CMCB", "CMCE", "CMCBS", "CMCES", "CMSO", "CMXR", "CMDB", "CMDE", "CMDBS", "CMDES", "CMDSO", "CMDXR", "DSDB", "DSDE", "DSDBS", "DSDES", "DSDSO", "DSDXR", "CDB", "CDE", "CDSO", "CDXR"]
     try:
         with db.connect() as conn:
             conn.row_factory = sqlite3.Row
@@ -531,6 +550,196 @@ def comeback_gates():
 @app.get("/")
 def index():
     return FileResponse(HERE / "static" / "index.html")
+
+
+@app.get("/fourh")
+def fourh_page():
+    return FileResponse(HERE / "static" / "fourh.html")
+
+
+@app.get("/api/fourh/stats")
+def fourh_stats():
+    """4h 双策略对比:趋势(T4*) vs 跟单(F4*)各自的胜率/盈亏/笔数/当前持仓。
+
+    side 列即 marker(T4B/T4E/T4S/T4X / F4B/F4E/F4S/F4X)。复用 _settle_pnl 计算 pnl。
+    """
+    STRATS = [("趋势", "T4"), ("跟单", "F4")]
+    out = {}
+    with db.connect() as conn:
+        conn.row_factory = sqlite3.Row
+        for label, prefix in STRATS:
+            # 从 sim_pnl 聚合(每笔已结算 realized,含正确方向)。sim_fills 逐笔 + signals 关联
+            # 会因同 condition 多 fill 关联同一 settle 而重复/错乱,故直接用 sim_pnl。
+            pnl_rows = [(r["ts"], r["realized"]) for r in conn.execute(
+                "SELECT ts, realized FROM sim_pnl WHERE strategy LIKE ?", [prefix + "%"]
+            ).fetchall()]
+            wins = sum(1 for _, p in pnl_rows if p >= 0)
+            losses = sum(1 for _, p in pnl_rows if p < 0)
+            settled_pnl = sum(p for _, p in pnl_rows)
+            # 权益曲线:累积 realized(与 comeback 口径一致,T4/F4 同图可比)
+            cum, curve = 0.0, []
+            for ts, p in sorted(pnl_rows):
+                cum += p
+                curve.append({"ts": ts, "cumulative": round(cum, 4)})
+            # open 数:fills 中还没有对应 sim_pnl 结算的
+            open_n = conn.execute(
+                "SELECT COUNT(DISTINCT condition_id) FROM sim_fills WHERE side LIKE ? AND "
+                "condition_id NOT IN (SELECT DISTINCT strategy FROM sim_pnl WHERE strategy LIKE ?)",
+                [prefix + "%", prefix + "%"]
+            ).fetchone()[0]
+            total = wins + losses
+            out[label] = {
+                "pnl": round(settled_pnl, 2),
+                "win_rate": round(wins / total, 4) if total else 0.0,
+                "settled": total,
+                "open": open_n,
+                "wins": wins,
+                "losses": losses,
+                "best": round(max(p for _, p in pnl_rows), 2) if pnl_rows else 0.0,
+                "worst": round(min(p for _, p in pnl_rows), 2) if pnl_rows else 0.0,
+                "equity_curve": curve,
+            }
+    return {"strategies": out}
+
+
+@app.get("/api/fourh/trades")
+def fourh_trades():
+    """4h 交易台账:最近 100 笔 T4*/F4* 成交,含盈亏与收益率。"""
+    with db.connect() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT ts, underlying, side, size, price, outcome, window_end_ts, condition_id, asset "
+            "FROM sim_fills WHERE side LIKE 'T4%' OR side LIKE 'F4%' ORDER BY ts DESC LIMIT 100"
+        ).fetchall()
+    out = []
+    with db.connect() as conn:
+        conn.row_factory = sqlite3.Row
+        for b in rows:
+            marker = (b["side"] or "").split("_T")[0]
+            # 按 condition_id + asset 精确关联:同一 condition 的 up/down 是两个 asset,
+            # 各自对应一条 signals(该 asset 的 WON 或 LOST)。按 marker 关联会取错方向。
+            settle = conn.execute(
+                "SELECT decision, reason, ts FROM signals "
+                "WHERE condition_id = ? AND asset = ? AND decision IN ('WON','LOST','REFUND') "
+                "ORDER BY ts DESC LIMIT 1",
+                [b["condition_id"], b["asset"]],
+            ).fetchone()
+            status = "OPEN"
+            pnl = None
+            if settle:
+                status = settle["decision"]
+                pnl = _settle_pnl(status, settle["reason"], b["size"], b["price"])
+            cost = (b["price"] or 0.0) * (b["size"] or 0.0)
+            ret = (pnl / cost) if (pnl is not None and cost > 0) else None
+            out.append({
+                "ts": b["ts"], "underlying": b["underlying"], "strategy": marker,
+                "size": b["size"], "entry_price": b["price"], "direction": b["outcome"],
+                "stake_usdc": round(cost, 2), "status": status,
+                "pnl": round(pnl, 2) if pnl is not None else None,
+                "return_pct": round(ret, 4) if ret is not None else None,
+                "window_end_ts": b["window_end_ts"],
+            })
+    return {"trades": out}
+
+
+@app.get("/api/hongmeng/stats")
+def hongmeng_stats():
+    """红盟 3 策略独立统计,按 (策略 × 品种) 拆开(RLD/RLT/RLM × btc/eth/sol/xrp)。
+
+    每个策略返回 {"all": 合并统计, "btc": 分品种, "eth": ..., "sol": ..., "xrp": ...}。
+    数据源 = Rust 引擎的 hongmeng_trades / hongmeng_periods / hongmeng_threshold 独立表。
+    表由 Rust 创建,冷启动/未跑时 catch OperationalError 返回空。
+    """
+    STRATS = [("动态阈值", "RLD"), ("趋势追踪", "RLT"), ("动量均线", "RLM")]
+    UNDERLYINGS = ["btc", "eth", "sol", "xrp"]
+
+    def _strat_stats(conn, marker, underlying=None):
+        where = "marker = ?"
+        args = [marker]
+        if underlying is not None:
+            where += " AND underlying = ?"
+            args.append(underlying)
+        rows = conn.execute(
+            "SELECT status, pnl FROM hongmeng_trades WHERE " + where, args
+        ).fetchall()
+        pnls = [r["pnl"] for r in rows if r["status"] in ("WON", "LOST") and r["pnl"] is not None]
+        wins = sum(1 for p in pnls if p >= 0)
+        losses = sum(1 for p in pnls if p < 0)
+        open_n = sum(1 for r in rows if r["status"] == "OPEN")
+        total = wins + losses
+        cum = 0.0
+        curve = []
+        for r in conn.execute(
+            "SELECT ts, pnl FROM hongmeng_trades WHERE " + where + " AND status IN ('WON','LOST') "
+            "AND pnl IS NOT NULL ORDER BY ts", args
+        ).fetchall():
+            cum += r["pnl"]
+            curve.append({"ts": r["ts"], "cumulative": round(cum, 2)})
+        return {
+            "pnl": round(sum(pnls), 2),
+            "win_rate": round(wins / total, 4) if total else 0.0,
+            "settled": total,
+            "open": open_n,
+            "wins": wins,
+            "losses": losses,
+            "best": round(max(pnls), 2) if pnls else 0.0,
+            "worst": round(min(pnls), 2) if pnls else 0.0,
+            "equity_curve": curve,
+        }
+
+    out = {}
+    meta = {"periods": 0, "thresholds": {}}
+    try:
+        with db.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            for label, marker in STRATS:
+                per = {"all": _strat_stats(conn, marker)}
+                for u in UNDERLYINGS:
+                    per[u] = _strat_stats(conn, marker, u)
+                out[label] = per
+            meta["periods"] = conn.execute("SELECT COUNT(*) c FROM hongmeng_periods").fetchone()["c"]
+            for r in conn.execute("SELECT underlying, p15, sample_size FROM hongmeng_threshold"):
+                meta["thresholds"][r["underlying"]] = {"p15": round(r["p15"], 4), "n": r["sample_size"]}
+    except sqlite3.OperationalError:
+        empty = {"pnl": 0, "win_rate": 0.0, "settled": 0, "open": 0, "wins": 0, "losses": 0,
+                 "best": 0.0, "worst": 0.0, "equity_curve": []}
+        for label, _ in STRATS:
+            out[label] = {"all": dict(empty)}
+            for u in UNDERLYINGS:
+                out[label][u] = dict(empty)
+    return {"strategies": out, "meta": meta}
+
+
+@app.get("/api/hongmeng/trades")
+def hongmeng_trades():
+    """红盟交易台账:最近 100 笔(pnl/status 直接来自 hongmeng_trades,独立记账)。"""
+    try:
+        with db.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT ts, underlying, marker, direction, entry_price, bet_amount, shares, status, pnl, window_end_ts "
+                "FROM hongmeng_trades ORDER BY ts DESC LIMIT 100"
+            ).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    out = []
+    for b in rows:
+        cost = b["bet_amount"]
+        ret = (b["pnl"] / cost) if (b["pnl"] is not None and cost > 0) else None
+        out.append({
+            "ts": b["ts"], "underlying": b["underlying"], "strategy": b["marker"],
+            "direction": b["direction"], "entry_price": b["entry_price"],
+            "bet": b["bet_amount"], "shares": round(b["shares"], 2), "status": b["status"],
+            "pnl": round(b["pnl"], 2) if b["pnl"] is not None else None,
+            "return_pct": round(ret, 4) if ret is not None else None,
+            "window_end_ts": b["window_end_ts"],
+        })
+    return {"trades": out}
+
+
+@app.get("/hongmeng")
+def hongmeng_page():
+    return FileResponse(HERE / "static" / "hongmeng.html")
 
 
 @app.get("/comeback")

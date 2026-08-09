@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>4H · 双策略对比终端</title>
+<script src="/static/echarts.min.js"></script>
+<style>
+:root{
+  --bg:#0B0E14;
+  --panel:#141922;
+  --panel2:#1B2330;
+  --line:#232C3C;
+  --ink:#E7EAF2;
+  --muted:#8B93A7;
+  --violet:#A78BFA;
+  --teal:#5FD4C8;
+  --win:#3DDC84;
+  --loss:#FF5D6C;
+  --mono:"JetBrains Mono","Consolas",monospace;
+  --sans:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+}
+*{box-sizing:border-box}
+body{margin:0; background:var(--bg); color:var(--ink); font-family:var(--sans)}
+.bg{position:fixed; inset:0; z-index:-1; overflow:hidden; pointer-events:none}
+.bg-grid{
+  position:absolute; inset:-20%; opacity:.5;
+  background-image:linear-gradient(rgba(35,44,60,.5) 1px,transparent 1px),
+                   linear-gradient(90deg,rgba(35,44,60,.5) 1px,transparent 1px);
+  background-size:34px 34px;
+  mask-image:radial-gradient(ellipse 70% 55% at 50% 0%,#000 20%,transparent 75%);
+}
+.bg-glow{position:absolute; border-radius:50%; filter:blur(90px); opacity:.16}
+.glow-a{width:480px;height:480px;background:var(--violet);top:-120px;left:-80px}
+.glow-b{width:420px;height:420px;background:var(--teal);top:-60px;right:-120px}
+.topbar{
+  display:flex; align-items:center; justify-content:space-between;
+  padding:16px 24px; border-bottom:1px solid var(--line); position:sticky; top:0; z-index:2;
+  background:rgba(11,14,20,.88); backdrop-filter:blur(8px);
+}
+.brand-kicker{font-family:var(--mono); font-size:10px; letter-spacing:.2em; color:var(--muted); display:block}
+.brand-cn{font-size:20px; font-weight:800; letter-spacing:.04em}
+.brand-en{font-size:11px; color:var(--muted); letter-spacing:.18em}
+.cb-dot{color:var(--violet); font-weight:900}
+.topbar-right{display:flex; align-items:center; gap:12px}
+.nav{font-size:12px; color:var(--muted); text-decoration:none; padding:6px 12px; border:1px solid var(--line); border-radius:6px}
+.nav:hover{color:var(--ink); border-color:var(--violet)}
+.chip{font-size:11px; color:var(--muted); padding:5px 11px; border:1px solid var(--line); border-radius:999px}
+.chip.live{color:var(--teal); border-color:rgba(95,212,200,.35); background:rgba(95,212,200,.07)}
+.pulse{display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--teal); margin-right:6px; animation:pulse 1.6s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
+.wrap{max-width:1180px; margin:0 auto; padding:22px 24px 40px}
+.hero{display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-bottom:18px}
+.hkpi{background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px 20px}
+.hkpi-head{display:flex; align-items:center; justify-content:space-between; margin-bottom:10px}
+.hkpi-title{font-size:13px; font-weight:800; letter-spacing:.12em}
+.hkpi-title.trend{color:var(--violet)}
+.hkpi-title.follow{color:var(--teal)}
+.hkpi-sub{font-size:10px; color:var(--muted); letter-spacing:.1em; text-transform:uppercase}
+.hkpi-nums{display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:8px}
+.hkpi-cell{background:var(--panel2); border:1px solid var(--line); border-radius:8px; padding:9px 12px}
+.hkpi-label{display:block; font-size:9px; color:var(--muted); letter-spacing:.12em; text-transform:uppercase; margin-bottom:4px}
+.hkpi-val{font-family:var(--mono); font-size:17px; font-weight:700; font-variant-numeric:tabular-nums}
+.hkpi-val.pos{color:var(--win)}
+.hkpi-val.neg{color:var(--loss)}
+.hkpi-val.dim{color:var(--muted)}
+.panel{background:var(--panel); border:1px solid var(--line); border-radius:10px; margin-bottom:18px; overflow:hidden}
+.panel-head{display:flex; align-items:baseline; justify-content:space-between; gap:8px; padding:12px 16px; border-bottom:1px solid var(--line)}
+.panel-head h2{margin:0; font-size:12px; font-weight:700; letter-spacing:.14em; text-transform:uppercase}
+.panel-sub{font-size:10.5px; color:var(--muted)}
+.tbl-wrap{overflow:auto; max-height:480px}
+table{border-collapse:collapse; width:100%; font-family:var(--mono); font-size:12px}
+thead th{position:sticky; top:0; background:var(--panel2); color:var(--muted); font-size:10px; letter-spacing:.1em; text-transform:uppercase; font-weight:600; padding:9px 10px; text-align:right; white-space:nowrap; border-bottom:1px solid var(--line)}
+thead th:first-child{text-align:left}
+tbody td{padding:7px 10px; text-align:right; white-space:nowrap; border-bottom:1px dashed var(--line)}
+tbody td:first-child{text-align:left; color:var(--muted)}
+td.r-pos{color:var(--win); font-weight:600}
+td.r-neg{color:var(--loss); font-weight:600}
+.tag{font-size:10px; padding:2px 8px; border-radius:3px; border:1px solid; letter-spacing:.1em; font-weight:600}
+.tag.won{color:var(--win); border-color:rgba(61,220,132,.45); background:rgba(61,220,132,.09)}
+.tag.lost{color:var(--loss); border-color:rgba(255,93,108,.45); background:rgba(255,93,108,.09)}
+.tag.open{color:var(--violet); border-color:rgba(167,139,250,.45); background:rgba(167,139,250,.09)}
+.tag.trend{color:var(--violet); border-color:rgba(167,139,250,.4)}
+.tag.follow{color:var(--teal); border-color:rgba(95,212,200,.4)}
+.empty{color:var(--muted); text-align:center; padding:40px 10px; font-size:13px}
+#eqChart{height:240px}
+@media(max-width:900px){.hero{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="bg"><div class="bg-grid"></div><div class="bg-glow glow-a"></div><div class="bg-glow glow-b"></div></div>
+
+<div class="topbar">
+  <div class="brand">
+    <span class="brand-kicker">POLYMARKET // FOUR HOUR ENGINE</span>
+    <span class="brand-cn">4H <span class="cb-dot">·</span> 双策略对比</span>
+    <span class="brand-en">trend vs follow terminal</span>
+  </div>
+  <div class="topbar-right">
+    <a class="nav" href="/">← 扫尾看板</a>
+    <a class="nav" href="/comeback">comeback →</a>
+    <a class="nav" href="/hongmeng">红盟 →</a>
+    <span class="chip live"><span class="pulse"></span><span id="fresh">--:--:-- · 待刷新</span></span>
+  </div>
+</div>
+
+<div class="wrap">
+  <section class="hero" id="hero">
+    <div class="hkpi">
+      <div class="hkpi-head"><span class="hkpi-title trend">趋势 T4</span><span class="hkpi-sub">开局试探→顺势加仓→反向对冲</span></div>
+      <div class="hkpi-nums">
+        <div class="hkpi-cell"><span class="hkpi-label">累计盈亏</span><span class="hkpi-val" id="tPnl">—</span></div>
+        <div class="hkpi-cell"><span class="hkpi-label">胜率</span><span class="hkpi-val" id="tWin">—</span></div>
+        <div class="hkpi-cell"><span class="hkpi-label">已结算</span><span class="hkpi-val" id="tSet">—</span></div>
+        <div class="hkpi-cell"><span class="hkpi-label">持仓中</span><span class="hkpi-val" id="tOpen">—</span></div>
+      </div>
+    </div>
+    <div class="hkpi">
+      <div class="hkpi-head"><span class="hkpi-title follow">跟单 F4</span><span class="hkpi-sub">按比例复制外部账户 4h 交易</span></div>
+      <div class="hkpi-nums">
+        <div class="hkpi-cell"><span class="hkpi-label">累计盈亏</span><span class="hkpi-val" id="fPnl">—</span></div>
+        <div class="hkpi-cell"><span class="hkpi-label">胜率</span><span class="hkpi-val" id="fWin">—</span></div>
+        <div class="hkpi-cell"><span class="hkpi-label">已结算</span><span class="hkpi-val" id="fSet">—</span></div>
+        <div class="hkpi-cell"><span class="hkpi-label">持仓中</span><span class="hkpi-val" id="fOpen">—</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><h2>权益曲线 · Equity</h2><span class="panel-sub">按策略 marker 聚合(T4 / F4)</span></div>
+    <div id="eqChart"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><h2>4H 交易台账 · Ledger</h2><span class="panel-sub">最近 100 笔 T4*/F4* 成交</span></div>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr>
+          <th>时间</th><th>策略</th><th>品种</th><th>方向</th><th>份数</th><th>入场价</th><th>下注</th><th>盈亏 USDC</th><th>收益率</th><th>状态</th>
+        </tr></thead>
+        <tbody id="trades"><tr><td colspan="10" class="empty">暂无成交 · bot 启动后写入</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+function fmtPnl(v){if(v===null||v===undefined)return '—';const s=v>0?'+':'';return s+v.toFixed(2);}
+function fmtRet(v){if(v===null||v===undefined)return '—';return (v*100).toFixed(1)+'%';}
+function fmtTime(ts){const d=new Date(ts*1000);const p=n=>String(n).padStart(2,'0');return d.getMonth()+1+'/'+d.getDate()+' '+p(d.getHours())+':'+p(d.getMinutes());}
+function pnlCls(v){return v>0?'r-pos':(v<0?'r-neg':'dim');}
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+
+let eqChart=null;
+async function load(){
+  try{
+    const [statsRes,tradesRes]=await Promise.all([
+      fetch('/api/fourh/stats'), fetch('/api/fourh/trades')
+    ]);
+    const stats=await statsRes.json();
+    const trades=(await tradesRes.json()).trades||[];
+    const s=stats.strategies||{};
+    const t=s['趋势']||{}, f=s['跟单']||{};
+    renderEquity(s);
+    // HERO
+    const setV=(el,v)=>{const e=$(el);e.textContent=v;e.className='hkpi-val '+(typeof v==='string'&&v.startsWith('-')?'neg':(v==='—'?'dim':''));};
+    $('tPnl').textContent=fmtPnl(t.pnl); $('tPnl').className='hkpi-val '+(t.pnl>0?'pos':(t.pnl<0?'neg':'dim'));
+    $('fPnl').textContent=fmtPnl(f.pnl); $('fPnl').className='hkpi-val '+(f.pnl>0?'pos':(f.pnl<0?'neg':'dim'));
+    $('tWin').textContent=((t.win_rate||0)*100).toFixed(0)+'%';
+    $('fWin').textContent=((f.win_rate||0)*100).toFixed(0)+'%';
+    $('tSet').textContent=(t.settled||0)+'/'+(t.open||0);
+    $('fSet').textContent=(f.settled||0)+'/'+(f.open||0);
+    // 台账
+    const tb=$('trades');
+    if(!trades.length){tb.innerHTML='<tr><td colspan="10" class="empty">暂无成交</td></tr>';}
+    else{
+      tb.innerHTML=trades.map(tr=>{
+        const isTrend=tr.strategy.indexOf('T4')===0;
+        const tagCls=tr.status==='WON'?'won':(tr.status==='LOST'?'lost':'open');
+        return `<tr>
+          <td>${fmtTime(tr.ts)}</td>
+          <td><span class="tag ${isTrend?'trend':'follow'}">${tr.strategy}</span></td>
+          <td>${esc(tr.underlying||'')}</td>
+          <td>${esc(tr.direction||'')}</td>
+          <td>${tr.size!=null?tr.size.toFixed(1):'—'}</td>
+          <td>${tr.entry_price!=null?tr.entry_price.toFixed(3):'—'}</td>
+          <td>$${tr.stake_usdc!=null?tr.stake_usdc.toFixed(2):'—'}</td>
+          <td class="${pnlCls(tr.pnl)}">${fmtPnl(tr.pnl)}</td>
+          <td class="${pnlCls(tr.return_pct)}">${fmtRet(tr.return_pct)}</td>
+          <td><span class="tag ${tagCls}">${tr.status}</span></td>
+        </tr>`;
+      }).join('');
+    }
+  }catch(e){
+    $('trades').innerHTML=`<tr><td colspan="10" class="empty">加载失败: ${esc(e.message||e)}</td></tr>`;
+  }
+  $('fresh').textContent=new Date().toLocaleTimeString()+' · 已刷新';
+}
+
+// 权益曲线:合并 T4/F4 时间轴,步进对齐两条累积曲线(趋势 violet / 跟单 teal)。
+function renderEquity(s){
+  const tE=(s['趋势']||{}).equity_curve||[], fE=(s['跟单']||{}).equity_curve||[];
+  const chart=eqChart || (eqChart=echarts.init($('eqChart')));
+  const ts=[...new Set([...tE.map(p=>p.ts),...fE.map(p=>p.ts)])].sort((a,b)=>a-b);
+  const step=(pts,t)=>{let v=0;for(const p of pts){if(p.ts<=t)v=p.cumulative;else break;}return v;};
+  chart.setOption({
+    tooltip:{trigger:'axis'},
+    legend:{data:['趋势 T4','跟单 F4'],textStyle:{color:'#8B93A7'}},
+    grid:{left:48,right:16,top:34,bottom:26},
+    xAxis:{type:'category',data:ts.map(fmtTime),boundaryGap:false,
+      axisLine:{lineStyle:{color:'#232C3C'}},axisLabel:{color:'#8B93A7',fontSize:10}},
+    yAxis:{type:'value',scale:true,axisLabel:{color:'#8B93A7',fontSize:10},
+      splitLine:{lineStyle:{color:'#232C3C'}}},
+    series:[
+      {name:'趋势 T4',type:'line',showSymbol:false,smooth:true,
+        lineStyle:{width:2,color:'#A78BFA'},itemStyle:{color:'#A78BFA'},
+        areaStyle:{color:'rgba(167,139,250,.08)'},
+        data:ts.map(t=>+step(tE,t).toFixed(2))},
+      {name:'跟单 F4',type:'line',showSymbol:false,smooth:true,
+        lineStyle:{width:2,color:'#5FD4C8'},itemStyle:{color:'#5FD4C8'},
+        areaStyle:{color:'rgba(95,212,200,.07)'},
+        data:ts.map(t=>+step(fE,t).toFixed(2))},
+    ]
+  });
+}
+setInterval(load,10000);
+load();
+</script>
+</body>
+</html>

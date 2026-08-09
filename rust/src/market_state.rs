@@ -30,14 +30,19 @@ pub fn symbol_for(underlying: &str) -> String {
 }
 
 pub fn parse_window(slug: &str) -> Option<WindowState> {
-    // slug 形如 btc-updown-5m-1785762900
+    // slug 形如 btc-updown-5m-1785762900 或 btc-updown-4h-1786248000
     let parts: Vec<&str> = slug.splitn(3, '-').collect();
     if parts.len() < 3 { return None; }
     let underlying = parts[0].to_string();
     let rest = parts[2]; // e.g. "5m-1785762900"(parts.len() 已 >= 3,下标安全)
     let (dur, start) = rest.split_once('-')?;
-    let minutes: i64 = dur.trim_end_matches('m').parse().ok()?;
     let start_ts: i64 = start.parse().ok()?;
+    // 支持分钟与小时后缀:5m/15m -> 5/15;4h -> 240。parse 失败返回 None(原行为)。
+    let minutes: i64 = if dur.ends_with('h') {
+        dur.trim_end_matches('h').parse::<i64>().ok()?.checked_mul(60)?
+    } else {
+        dur.trim_end_matches('m').parse().ok()?
+    };
     let end_ts = start_ts + minutes * 60;
     Some(WindowState { underlying, minutes, start_ts, end_ts, reference_price: None,
                        bought: false, buy_side: None, max_size: 0.0, miss_reason: None,

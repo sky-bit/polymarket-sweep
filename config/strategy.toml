@@ -26,14 +26,14 @@ use_ref_cross = false
 enabled = true
 percentile = 15.0
 window = 50
-min_entry_price = 0.02   # 放开深跌区(前向验证 up-only BTC/ETH 在 0.02-0.15 的表现;历史<0.10 几乎0胜,但含down/SOL/XRP)
+min_entry_price = 0.0    # 放开深跌死区下限:允许 0.5% 深跌彩票入场(赢家极深回弹 199x 赔率,盈亏平衡胜率仅 0.5%;$1 最小成交+薄深度自过滤)
 revert = 0.005           # 拐点回升幅度:跌破阈值后 ask 回升超过 running_min+0.005 才买(抓最低入场价)
 tier1_max = 0.15
 tier1_size = 5.0
 tier2_max = 0.25
 tier2_size = 3.0
 tier3_size = 1.0
-# 股数档(镜像 USDC $5/$3/$1 成本结构;T1 因 min_entry_price=0.15 实际不触发)
+# 股数档(镜像 USDC $5/$3/$1 成本结构;T1 因 tier1_max=0.15 实际不触发)
 t1_shares = 15
 t2_shares = 10
 t3_shares = 5
@@ -52,6 +52,28 @@ mid_eps = 0.0
 # 赌均值回归(连胜越多反转概率越大)。窗口内 down best_ask<=max_ask 时买 down shares 股。
 # max_ask=0.5 宽松跟单:反转时 down 会赢不论价格,不需 down 便宜(0.1 实测不可达)。
 enabled = true
+# CMD* 反向(连胜中断→反向买 down,marker CMDB/CMDE/CMDBS/CMDES/CMDSO/CMDXR):
+# 757 笔结算证伪全亏(CMDB/CMDBS -10.65 各, CMDE/CMDES -7.8 各, 胜率 10-20%, 需 ~35% 才打平)。
+# 病根=comeback 无方向判断能力,反转赌博≈随机。DSD 顺势(down_streak>=2)不受影响,保留。改 true 可重开。
+reverse_enabled = false
 max_ask = 0.35     # down 入场上限(回调到 0.3 才买,3:1 赔率平衡胜率30%;0.5 开盘无脑买实测25%胜率亏)
 shares = 5        # 固定 5 股(实盘最小手数)
 periods = 5       # (保留,动态策略用 streak 阈值代替)
+
+[fourh]
+# 4h 双策略引擎(独立于 5m comeback):趋势(T4*)+ 跟单(F4*)。
+enabled = true
+underlyings = ["btc", "eth", "sol", "xrp"]
+scale = 0.01          # 跟单比例:外部 usdcSize * scale = 我下注金额
+follow_wallet = "0xb55fa1296e6ec55d0ce53d93b9237389f11764d4"
+follow_poll_s = 30
+trend_probe_usdc = 1.0
+trend_tiers = [0.6, 0.7, 0.8, 0.9]
+trend_tier_usdc = [2.0, 3.0, 4.0, 5.0]
+trend_hedge_ratio = 0.1
+
+[hongmeng]
+# 红盟量化 3 策略引擎(独立于 5m comeback/4h):动态阈值(RLD)+ 趋势追踪(RLT)+ 动量均线(RLM)。
+# 独立 PaperBroker($10000)+ 独立 hongmeng_* 表记账。阈值口径 = 红盟 P15(floor 取整,每分钟
+# winnerMinProb)≈34-38%,需 50 期结算(~4h)才触发;动量均线需 15 期 yesOpenProb(~75min)。
+enabled = true
