@@ -21,6 +21,8 @@ mod matrix;
 mod orderflow;
 mod fourh;
 mod hongmeng;
+mod binance;
+mod indicator;
 mod ws;
 
 use anyhow::Result;

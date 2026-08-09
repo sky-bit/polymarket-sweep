@@ -14,9 +14,11 @@ use anyhow::Result;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+use crate::binance::{fetch_klines, interval_secs, symbol_for, Indicators};
 use crate::broker::AnyBroker;
 use crate::config::{Config, Fourh};
 use crate::engine::{bucket_start_dur, discover_bucket_dur, FOUR_HOUR_SECS};
+use crate::indicator::{indicator_decide, IndicatorCfg, IndicatorDecision, IndicatorState};
 use crate::market_state::parse_window;
 use crate::store::{Fill, Store};
 use crate::ws::market::{MarketEvent, MarketFeed};
@@ -188,8 +190,13 @@ pub async fn four_h_loop(
     let mut ctx: HashMap<String, (String, String, i64, String)> = HashMap::new();
     // 最新两侧 best_ask:(underlying, side) -> price(趋势决策用)
     let mut best: HashMap<(String, String), f64> = HashMap::new();
+    // 最新两侧盘口深度:(underlying, side) -> best_ask_size(indicator 下单用,<=0 不成交)。
+    let mut best_size: HashMap<(String, String), f64> = HashMap::new();
     // 每窗口趋势状态:underlying -> TrendState
     let mut trend: HashMap<String, TrendState> = HashMap::new();
+    // indicator 模式:每 underlying 最新指标快照 + 每窗口决策状态。
+    let mut indicators: HashMap<String, Indicators> = HashMap::new();
+    let mut ind_state: HashMap<String, IndicatorState> = HashMap::new();
     // 幂等:已下单的 (window_end_ts, underlying, marker) —— 防同窗口重复买。
     let mut trig: HashSet<(i64, String, String)> = HashSet::new();
     // 跟单已见 txhash(重启后从 sim_fills 恢复,见下)。
@@ -222,6 +229,26 @@ pub async fn four_h_loop(
                 let und = marker_underlying(&p.side).to_string();
                 if !und.is_empty() {
                     trig.insert((end_ts, und, p.side.clone()));
+                }
+            }
+            if p.side.starts_with("T4") && fh.mode == "indicator" {
+                // 重建 indicator 状态:防重启后 ind_state 空 → 已持仓窗口再次 Open(超 4U)。
+                let und = marker_underlying(&p.side).to_string();
+                let outcome = store
+                    .conn
+                    .query_row(
+                        "SELECT outcome FROM sim_fills WHERE condition_id=?1 AND side=?2 LIMIT 1",
+                        [&p.condition_id, &p.side],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                    .unwrap_or_else(|| "up".into());
+                if !und.is_empty() {
+                    let st = ind_state.entry(und).or_insert_with(IndicatorState::new);
+                    st.side = Some(outcome);
+                    st.invested_usdc += p.size * p.avg_price;
+                    st.entry_price = Some(p.avg_price);
+                    st.entry_ts = Some(p.opened_ts);
                 }
             }
             tracing::info!("fourh recover: OPEN {} {} {}sh@{} end={}", p.side, p.asset, p.size, p.avg_price, end_ts);
@@ -267,6 +294,13 @@ pub async fn four_h_loop(
     roll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     roll_tick.tick().await;
     let mut current_bucket = bucket;
+    // indicator 模式:K 线轮询(每 kline_poll_s 拉 4 品种)+ 指标重评(每 review_interval_s)。
+    let kline_poll = fh.kline_poll_s.max(10);
+    let mut kline_tick = tokio::time::interval(std::time::Duration::from_secs(kline_poll));
+    kline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let review_s = fh.review_interval_s.max(60);
+    let mut review_tick = tokio::time::interval(std::time::Duration::from_secs(review_s));
+    review_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     tracing::info!("fourh: running bucket {bucket} ({} assets), trend={} follow_wallet={} scale={}",
                    assets.len(), fh.trend_tiers.len(), fh.follow_wallet, fh.scale);
@@ -279,42 +313,46 @@ pub async fn four_h_loop(
                         let Some((cond, underlying, end_ts, side)) = ctx.get(&asset_id).cloned() else { continue };
                         let Some(ask) = book.best_ask else { continue };
                         let ask_size = book.best_ask_size;
-                        // 更新该侧最新价。
+                        // 更新该侧最新价 + 盘口深度(indicator 下单需深度,<=0 不成交)。
                         best.insert((underlying.clone(), side.clone()), ask);
-                        // 两侧价齐 -> 趋势决策(试探/加仓/对冲)。
-                        if let (Some(up_ask), Some(down_ask)) =
-                            (best.get(&(underlying.clone(), "up".into())).copied(),
-                             best.get(&(underlying.clone(), "down".into())).copied())
-                        {
-                            if let Some(ts) = trend.get_mut(&underlying) {
-                                let fav = if up_ask >= down_ask { "up" } else { "down" };
-                                // favorite 方向切换检测:方向翻了则重置档位状态,按新方向重新跟踪。
-                                // (历史 T4X 逆势即源于:开盘押 Down 后方向翻 Up,旧 done_tiers 锁死。)
-                                if let Some(old_fav) = &ts.fav_side {
-                                    if old_fav != fav {
-                                        tracing::info!("fourh trend {underlying} favorite {old_fav}->{fav}, resetting tiers");
-                                        ts.done_tiers.clear();
-                                        ts.probed = false;
-                                    }
-                                }
-                                ts.fav_side = Some(fav.to_string());
-                                let act = trend_decide(&fh, up_ask, down_ask, ts);
-                                match act {
-                                    TrendAction::None => {}
-                                    TrendAction::Probe { side: ps, usdc } => {
-                                        if !ts.probed {
-                                            place_trend(&mut store, &mut pb, &ctx, &mut bought, &mut trig,
-                                                        &underlying, end_ts, &ps, usdc, if ps == "up" { up_ask } else { down_ask }, ask_size).await?;
-                                            ts.probed = true;
+                        best_size.insert((underlying.clone(), side.clone()), ask_size);
+                        // 两侧价齐 + 旧趋势模式 -> 趋势决策(试探/加仓/对冲)。
+                        // indicator 模式:Book 只更新 best/best_size,决策在 review_tick 周期重评。
+                        if fh.mode == "trend" {
+                            if let (Some(up_ask), Some(down_ask)) =
+                                (best.get(&(underlying.clone(), "up".into())).copied(),
+                                 best.get(&(underlying.clone(), "down".into())).copied())
+                            {
+                                if let Some(ts) = trend.get_mut(&underlying) {
+                                    let fav = if up_ask >= down_ask { "up" } else { "down" };
+                                    // favorite 方向切换检测:方向翻了则重置档位状态,按新方向重新跟踪。
+                                    // (历史 T4X 逆势即源于:开盘押 Down 后方向翻 Up,旧 done_tiers 锁死。)
+                                    if let Some(old_fav) = &ts.fav_side {
+                                        if old_fav != fav {
+                                            tracing::info!("fourh trend {underlying} favorite {old_fav}->{fav}, resetting tiers");
+                                            ts.done_tiers.clear();
+                                            ts.probed = false;
                                         }
                                     }
-                                    TrendAction::Tier { side: ts2, tier_idx, usdc } => {
-                                        // 主仓:加 favorite 方向;对冲:加反方向。done_tiers 区分。
-                                        let key = if ts2 == fav { format!("tier{}", tier_idx) } else { format!("hedge{}", tier_idx) };
-                                        if !ts.done_tiers.contains(&key) {
-                                            place_trend(&mut store, &mut pb, &ctx, &mut bought, &mut trig,
-                                                        &underlying, end_ts, &ts2, usdc, if ts2 == "up" { up_ask } else { down_ask }, ask_size).await?;
-                                            ts.done_tiers.insert(key);
+                                    ts.fav_side = Some(fav.to_string());
+                                    let act = trend_decide(&fh, up_ask, down_ask, ts);
+                                    match act {
+                                        TrendAction::None => {}
+                                        TrendAction::Probe { side: ps, usdc } => {
+                                            if !ts.probed {
+                                                place_trend(&mut store, &mut pb, &ctx, &mut bought, &mut trig,
+                                                            &underlying, end_ts, &ps, usdc, if ps == "up" { up_ask } else { down_ask }, ask_size).await?;
+                                                ts.probed = true;
+                                            }
+                                        }
+                                        TrendAction::Tier { side: ts2, tier_idx, usdc } => {
+                                            // 主仓:加 favorite 方向;对冲:加反方向。done_tiers 区分。
+                                            let key = if ts2 == fav { format!("tier{}", tier_idx) } else { format!("hedge{}", tier_idx) };
+                                            if !ts.done_tiers.contains(&key) {
+                                                place_trend(&mut store, &mut pb, &ctx, &mut bought, &mut trig,
+                                                            &underlying, end_ts, &ts2, usdc, if ts2 == "up" { up_ask } else { down_ask }, ask_size).await?;
+                                                ts.done_tiers.insert(key);
+                                            }
                                         }
                                     }
                                 }
@@ -369,13 +407,46 @@ pub async fn four_h_loop(
             _ = roll_tick.tick() => {
                 let new_bucket = bucket_start_dur(now_ts(), FOUR_HOUR_SECS);
                 if new_bucket != current_bucket {
-                    match roll_fourh(&fh, &mut feed, &mut ctx, &mut best, &mut trend, &mut trig,
-                                     &mut assets, new_bucket).await {
+                    match roll_fourh(&fh, &mut feed, &mut ctx, &mut best, &mut trend, &mut ind_state,
+                                     &mut trig, &mut assets, new_bucket).await {
                         Ok(()) => {
                             current_bucket = new_bucket;
                             tracing::info!("fourh: rolled to bucket {new_bucket}");
                         }
                         Err(e) => tracing::warn!("fourh roll to {new_bucket} failed, will retry: {e}"),
+                    }
+                }
+            }
+            _ = kline_tick.tick() => {
+                if fh.mode == "indicator" {
+                    let secs = interval_secs(&fh.kline_interval);
+                    let now = now_ts();
+                    for u in &fh.underlyings {
+                        match fetch_klines(symbol_for(u), &fh.kline_interval, fh.kline_limit).await {
+                            Ok(klines) => {
+                                let closed: Vec<_> = klines.into_iter()
+                                    .filter(|k| k.open_time + secs <= now)
+                                    .collect();
+                                let ind = Indicators::compute(&closed, fh.ema_fast, fh.ema_slow,
+                                                              fh.rsi_period, fh.atr_period, fh.vol_lookback);
+                                if ind.ready() {
+                                    tracing::debug!("fourh kline {u}: ema={:.4}/{:.4} rsi={:.1} atr%={:.2} volr={:.2}",
+                                        ind.ema_fast.unwrap(), ind.ema_slow.unwrap(),
+                                        ind.rsi.unwrap(), ind.atr_pct.unwrap(), ind.vol_ratio.unwrap());
+                                }
+                                indicators.insert(u.clone(), ind);
+                            }
+                            Err(e) => tracing::warn!("fourh kline {u} fetch err: {e}"),
+                        }
+                    }
+                }
+            }
+            _ = review_tick.tick() => {
+                if fh.mode == "indicator" {
+                    if let Err(e) = review_indicators(&mut store, &mut pb, &fh, &ctx, &mut bought,
+                                                      &mut trig, &best, &best_size, &indicators,
+                                                      &mut ind_state).await {
+                        tracing::warn!("fourh indicator review err: {e}");
                     }
                 }
             }
@@ -392,6 +463,7 @@ async fn roll_fourh(
     ctx: &mut HashMap<String, (String, String, i64, String)>,
     best: &mut HashMap<(String, String), f64>,
     trend: &mut HashMap<String, TrendState>,
+    ind_state: &mut HashMap<String, IndicatorState>,
     trig: &mut HashSet<(i64, String, String)>,
     assets: &mut Vec<String>,
     new_bucket: i64,
@@ -413,8 +485,9 @@ async fn roll_fourh(
             new_ctx.insert(down.clone(), (cond.clone(), u.clone(), w.end_ts, "down".into()));
             new_assets.push(up);
             new_assets.push(down);
-            // 新窗口覆盖旧 trend 状态(重置 done_tiers/probed/fav_side)。
+            // 新窗口覆盖旧 trend / indicator 状态(重置 per-window 状态)。
             trend.insert(u.clone(), TrendState::new(u, w.end_ts));
+            ind_state.insert(u.clone(), IndicatorState::new());
             tracing::info!("fourh roll discover {u} 4h end={}", w.end_ts);
         }
     }
@@ -490,6 +563,74 @@ async fn place_trend(
             }
         }
         Err(e) => tracing::warn!("fourh trend buy failed {underlying}/{side}: {e}"),
+    }
+    Ok(())
+}
+
+/// indicator 模式周期重评:对每 underlying 用最新 K 线指标 + Polymarket 买边价,
+/// 调 indicator_decide 决策 → Open/Add 经 place_trend 下单并更新 IndicatorState。
+/// 下单深度(available)来自 Book 事件缓存的 best_size(<=0 不成交,防假成交)。
+async fn review_indicators(
+    store: &mut Store,
+    pb: &mut AnyBroker,
+    fh: &Fourh,
+    ctx: &HashMap<String, (String, String, i64, String)>,
+    bought: &mut HashMap<String, Vec<(f64, f64, i64, String)>>,
+    trig: &mut HashSet<(i64, String, String)>,
+    best: &HashMap<(String, String), f64>,
+    best_size: &HashMap<(String, String), f64>,
+    indicators: &HashMap<String, Indicators>,
+    ind_state: &mut HashMap<String, IndicatorState>,
+) -> Result<()> {
+    let icfg = IndicatorCfg {
+        ema_fast: fh.ema_fast, ema_slow: fh.ema_slow, rsi_period: fh.rsi_period,
+        atr_period: fh.atr_period, vol_lookback: fh.vol_lookback,
+        vol_ratio_min: fh.vol_ratio_min, prob_cap: fh.prob_cap,
+        rsi_up_max: fh.rsi_up_max, rsi_down_min: fh.rsi_down_min,
+        atr_t1_max: fh.atr_t1_max, atr_t2_max: fh.atr_t2_max,
+        add_move_pct: fh.add_move_pct, add_min_age_s: fh.add_min_age_s,
+        add_usdc: fh.add_usdc, max_per_window: fh.max_per_window,
+    };
+    let now = now_ts();
+    for u in &fh.underlyings {
+        let Some(ind) = indicators.get(u) else {
+            continue;
+        };
+        if !ind.ready() {
+            tracing::debug!("fourh indicator {u}: K线积累中,暂不决策");
+            continue;
+        }
+        let Some(up_ask) = best.get(&(u.clone(), "up".into())).copied() else { continue };
+        let Some(down_ask) = best.get(&(u.clone(), "down".into())).copied() else { continue };
+        // 当前窗口 end_ts(ctx 里该 underlying 的任一条记录,up/down 同 end_ts)。
+        let Some(end_ts) = ctx.values().find(|(_, und, _, _)| und == u).map(|(_, _, e, _)| *e) else {
+            continue;
+        };
+        let st = ind_state.entry(u.clone()).or_insert_with(IndicatorState::new);
+        match indicator_decide(&icfg, ind, up_ask, down_ask, st, now, end_ts) {
+            IndicatorDecision::None => {}
+            IndicatorDecision::Open { side, usdc } => {
+                let ask = if side == "up" { up_ask } else { down_ask };
+                let size = best_size.get(&(u.clone(), side.clone())).copied().unwrap_or(0.0);
+                place_trend(store, pb, ctx, bought, trig, u, end_ts, &side, usdc, ask, size).await?;
+                st.side = Some(side.clone());
+                st.invested_usdc += usdc;
+                st.entry_price = Some(ask);
+                st.entry_ts = Some(now);
+                tracing::info!("fourh indicator {u} OPEN {side} ${usdc:.1} @{ask:.3} end={end_ts}");
+            }
+            IndicatorDecision::Add { usdc } => {
+                let side = st.side.clone().unwrap_or_default();
+                let ask = if side == "up" { up_ask } else { down_ask };
+                let size = best_size.get(&(u.clone(), side.clone())).copied().unwrap_or(0.0);
+                place_trend(store, pb, ctx, bought, trig, u, end_ts, &side, usdc, ask, size).await?;
+                st.invested_usdc += usdc;
+                tracing::info!(
+                    "fourh indicator {u} ADD ${usdc:.1} @{ask:.3} invested=${:.1}",
+                    st.invested_usdc
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -631,17 +772,8 @@ mod tests {
     use serde_json::json;
 
     fn fh() -> Fourh {
-        Fourh {
-            enabled: true,
-            underlyings: vec!["btc".into(), "eth".into(), "sol".into(), "xrp".into()],
-            scale: 0.01,
-            follow_wallet: "0xb55fa1296e6ec55d0ce53d93b9237389f11764d4".into(),
-            follow_poll_s: 30,
-            trend_probe_usdc: 1.0,
-            trend_tiers: vec![0.6, 0.7, 0.8, 0.9],
-            trend_tier_usdc: vec![2.0, 3.0, 4.0, 5.0],
-            trend_hedge_ratio: 0.1,
-        }
+        // 默认值即测试所需(probe=1.0/tiers=[0.6..0.9]/usdc=[2..5]/hedge=0.1)。
+        Fourh { enabled: true, ..Default::default() }
     }
 
     #[test]

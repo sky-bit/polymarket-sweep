@@ -67,6 +67,28 @@ underlyings = ["btc", "eth", "sol", "xrp"]
 scale = 0.01          # 跟单比例:外部 usdcSize * scale = 我下注金额
 follow_wallet = "0xb55fa1296e6ec55d0ce53d93b9237389f11764d4"
 follow_poll_s = 30
+# 趋势模式:"indicator"(默认,币安 K 线 EMA/RSI/ATR/量比) | "trend"(旧开盘试探+档位加仓,可回滚)。
+mode = "indicator"
+# ── indicator 模式:币安 1h K 线 ──
+kline_interval = "1h"
+kline_limit = 200          # 拉取根数(含未完成 bar,过滤后需 ≥ 80 才交易)
+kline_poll_s = 60          # K 线轮询间隔
+review_interval_s = 1800   # 指标重评间隔(30min 周期重评)
+ema_fast = 20
+ema_slow = 50
+rsi_period = 14
+atr_period = 14
+vol_lookback = 20
+vol_ratio_min = 0.8        # 量比下限(非严重缩量)
+prob_cap = 0.45            # 买边概率上限(赔率 > 1.2:1)
+rsi_up_max = 65            # 做 up 时 RSI < 此值(避免追高)
+rsi_down_min = 35          # 做 down 时 RSI > 此值(避免追低)
+atr_t1_max = 0.6           # ATR% <0.6% → 3U(低波动重仓)
+atr_t2_max = 1.0           # 0.6~1.0% → 2U;>1.0% → 1U(高波动轻仓)
+add_move_pct = 0.05        # 加仓:买边有利移动 ≥5%
+add_min_age_s = 3600       # 加仓:入场 ≥60min
+add_usdc = 1.0             # 每次加仓追加额
+max_per_window = 4.0       # 每窗口投资上限
 trend_probe_usdc = 1.0
 trend_tiers = [0.6, 0.7, 0.8, 0.9]
 trend_tier_usdc = [2.0, 3.0, 4.0, 5.0]

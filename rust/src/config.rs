@@ -182,6 +182,48 @@ pub struct Fourh {
     /// 反向彩票对冲比例(档位金额 * 此值 = 反向下注)。
     #[serde(default = "default_fh_hedge")]
     pub trend_hedge_ratio: f64,
+    /// 趋势运行模式:"indicator"(EMA/RSI/ATR 指标策略,默认)| "trend"(旧开盘试探+档位加仓)。
+    #[serde(default = "default_fh_mode")]
+    pub mode: String,
+    // ── indicator 模式:币安 K 线 + 技术指标 ──
+    #[serde(default = "default_fh_kline_interval")]
+    pub kline_interval: String,   // 币安 K 线粒度(如 "1h")
+    #[serde(default = "default_fh_kline_limit")]
+    pub kline_limit: u32,         // 拉取根数(含当前未完成 bar)
+    #[serde(default = "default_fh_kline_poll_s")]
+    pub kline_poll_s: u64,        // K 线轮询间隔(秒)
+    #[serde(default = "default_fh_review_interval_s")]
+    pub review_interval_s: u64,   // 指标重评间隔(秒,周期重评)
+    #[serde(default = "default_fh_ema_fast")]
+    pub ema_fast: usize,
+    #[serde(default = "default_fh_ema_slow")]
+    pub ema_slow: usize,
+    #[serde(default = "default_fh_rsi_period")]
+    pub rsi_period: usize,
+    #[serde(default = "default_fh_atr_period")]
+    pub atr_period: usize,
+    #[serde(default = "default_fh_vol_lookback")]
+    pub vol_lookback: usize,      // 量比均量窗口(前 N 根)
+    #[serde(default = "default_fh_vol_ratio_min")]
+    pub vol_ratio_min: f64,       // 量比下限(非严重缩量)
+    #[serde(default = "default_fh_prob_cap")]
+    pub prob_cap: f64,            // 买边概率上限(赔率保障)
+    #[serde(default = "default_fh_rsi_up_max")]
+    pub rsi_up_max: f64,          // 做 up 时 RSI < 此值
+    #[serde(default = "default_fh_rsi_down_min")]
+    pub rsi_down_min: f64,        // 做 down 时 RSI > 此值
+    #[serde(default = "default_fh_atr_t1_max")]
+    pub atr_t1_max: f64,          // ATR% 分档:t1 内 → 3U
+    #[serde(default = "default_fh_atr_t2_max")]
+    pub atr_t2_max: f64,          // t1~t2 → 2U;>t2 → 1U
+    #[serde(default = "default_fh_add_move_pct")]
+    pub add_move_pct: f64,        // 加仓:有利移动比例
+    #[serde(default = "default_fh_add_min_age_s")]
+    pub add_min_age_s: i64,       // 加仓:入场后最小持仓时长(秒)
+    #[serde(default = "default_fh_add_usdc")]
+    pub add_usdc: f64,            // 每次加仓追加额
+    #[serde(default = "default_fh_max_per_window")]
+    pub max_per_window: f64,      // 每窗口投资上限
 }
 fn default_fh_enabled() -> bool { false }
 fn default_fh_underlyings() -> Vec<String> {
@@ -194,6 +236,26 @@ fn default_fh_probe() -> f64 { 1.0 }
 fn default_fh_tiers() -> Vec<f64> { vec![0.6, 0.7, 0.8, 0.9] }
 fn default_fh_tier_usdc() -> Vec<f64> { vec![2.0, 3.0, 4.0, 5.0] }
 fn default_fh_hedge() -> f64 { 0.1 }
+fn default_fh_mode() -> String { "indicator".into() }
+fn default_fh_kline_interval() -> String { "1h".into() }
+fn default_fh_kline_limit() -> u32 { 200 }
+fn default_fh_kline_poll_s() -> u64 { 60 }
+fn default_fh_review_interval_s() -> u64 { 1800 }
+fn default_fh_ema_fast() -> usize { 20 }
+fn default_fh_ema_slow() -> usize { 50 }
+fn default_fh_rsi_period() -> usize { 14 }
+fn default_fh_atr_period() -> usize { 14 }
+fn default_fh_vol_lookback() -> usize { 20 }
+fn default_fh_vol_ratio_min() -> f64 { 0.8 }
+fn default_fh_prob_cap() -> f64 { 0.45 }
+fn default_fh_rsi_up_max() -> f64 { 65.0 }
+fn default_fh_rsi_down_min() -> f64 { 35.0 }
+fn default_fh_atr_t1_max() -> f64 { 0.6 }
+fn default_fh_atr_t2_max() -> f64 { 1.0 }
+fn default_fh_add_move_pct() -> f64 { 0.05 }
+fn default_fh_add_min_age_s() -> i64 { 3600 }
+fn default_fh_add_usdc() -> f64 { 1.0 }
+fn default_fh_max_per_window() -> f64 { 4.0 }
 impl Default for Fourh {
     fn default() -> Self {
         Self {
@@ -206,6 +268,26 @@ impl Default for Fourh {
             trend_tiers: default_fh_tiers(),
             trend_tier_usdc: default_fh_tier_usdc(),
             trend_hedge_ratio: default_fh_hedge(),
+            mode: default_fh_mode(),
+            kline_interval: default_fh_kline_interval(),
+            kline_limit: default_fh_kline_limit(),
+            kline_poll_s: default_fh_kline_poll_s(),
+            review_interval_s: default_fh_review_interval_s(),
+            ema_fast: default_fh_ema_fast(),
+            ema_slow: default_fh_ema_slow(),
+            rsi_period: default_fh_rsi_period(),
+            atr_period: default_fh_atr_period(),
+            vol_lookback: default_fh_vol_lookback(),
+            vol_ratio_min: default_fh_vol_ratio_min(),
+            prob_cap: default_fh_prob_cap(),
+            rsi_up_max: default_fh_rsi_up_max(),
+            rsi_down_min: default_fh_rsi_down_min(),
+            atr_t1_max: default_fh_atr_t1_max(),
+            atr_t2_max: default_fh_atr_t2_max(),
+            add_move_pct: default_fh_add_move_pct(),
+            add_min_age_s: default_fh_add_min_age_s(),
+            add_usdc: default_fh_add_usdc(),
+            max_per_window: default_fh_max_per_window(),
         }
     }
 }
@@ -340,6 +422,34 @@ impl Config {
         if self.broker.mode == "sidecar" && self.strategy.daily_stop <= 0.0 {
             return Err(anyhow::anyhow!("sidecar 模式 daily_stop={} 须 > 0(实盘必须日停)",
                 self.strategy.daily_stop));
+        }
+        // [fourh] 模式合法性 + indicator 模式参数校验(EMA 周期/赔率/ATR 分档/上限/运行参数)。
+        // 注意:mode 校验必须在 f.mode=="indicator" 条件**外**,否则非法 mode 静默通过
+        // (既非 "trend" 也非 "indicator" → 引擎两个分支都不走,不交易也不报错)。
+        let f = &self.fourh;
+        if f.enabled {
+            if f.mode != "trend" && f.mode != "indicator" {
+                return Err(anyhow::anyhow!("fourh.mode={} 须为 'trend' 或 'indicator'", f.mode));
+            }
+            if f.mode == "indicator" {
+                if f.ema_fast >= f.ema_slow {
+                    return Err(anyhow::anyhow!("fourh.ema_fast({}) 须 < ema_slow({})", f.ema_fast, f.ema_slow));
+                }
+                if !(0.0..1.0).contains(&f.prob_cap) {
+                    return Err(anyhow::anyhow!("fourh.prob_cap={} 须 ∈ (0,1)", f.prob_cap));
+                }
+                if f.atr_t1_max >= f.atr_t2_max {
+                    return Err(anyhow::anyhow!("fourh.atr_t1_max({}) 须 < atr_t2_max({})", f.atr_t1_max, f.atr_t2_max));
+                }
+                if f.max_per_window <= 0.0 {
+                    return Err(anyhow::anyhow!("fourh.max_per_window={} 须 > 0", f.max_per_window));
+                }
+                if f.kline_poll_s == 0 || f.review_interval_s == 0 || f.add_min_age_s <= 0 {
+                    return Err(anyhow::anyhow!(
+                        "fourh indicator 运行参数须为正(kline_poll_s={}/review_interval_s={}/add_min_age_s={})",
+                        f.kline_poll_s, f.review_interval_s, f.add_min_age_s));
+                }
+            }
         }
         Ok(())
     }
