@@ -430,7 +430,7 @@ pub async fn four_h_loop(
                                 let ind = Indicators::compute(&closed, fh.ema_fast, fh.ema_slow,
                                                               fh.rsi_period, fh.atr_period, fh.vol_lookback);
                                 if ind.ready() {
-                                    tracing::debug!("fourh kline {u}: ema={:.4}/{:.4} rsi={:.1} atr%={:.2} volr={:.2}",
+                                    tracing::info!("fourh kline {u}: ema={:.4}/{:.4} rsi={:.1} atr%={:.2} volr={:.2}",
                                         ind.ema_fast.unwrap(), ind.ema_slow.unwrap(),
                                         ind.rsi.unwrap(), ind.atr_pct.unwrap(), ind.vol_ratio.unwrap());
                                 }
