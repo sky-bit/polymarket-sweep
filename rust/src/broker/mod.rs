@@ -23,6 +23,20 @@ pub enum AnyBroker {
     Sidecar(SidecarBroker),
 }
 
+/// GTC 限价单结果(2026-08-11):Filled=立即成交;Live=挂单未成交(引擎记录 pending 跟踪)。
+pub enum GtcResult {
+    Filled(Fill),
+    Live { order_id: String, shares: f64, price: f64 },
+}
+
+/// 挂单状态查询结果(2026-08-11,结算前核对 GTC 挂单是否真实成交)。
+#[derive(Debug, Clone)]
+pub struct OrderStatus {
+    pub status: String,   // FILLED / LIVE / CANCELLED / FAILED
+    pub filled_size: f64,
+    pub avg_price: f64,
+}
+
 impl AnyBroker {
     pub fn from_mode(mode: &str, url: &str, tif: &str, starting_cash: f64) -> Self {
         match mode {
@@ -59,6 +73,46 @@ impl AnyBroker {
                 // 避免链上成交后本地拒绝留裸仓;见 F2),再提交。
                 s.place_buy_usdc(asset, condition_id, stake_usdc, price).await
             }
+        }
+    }
+
+    /// 限价买入(hongmeng 用):size=股数,price=限价,FOK。Sidecar 走限价单
+    /// (绕开市价单 $1 下限);Paper 按股数在 price 成交(深度不限)。
+    pub async fn place_buy_limit(&mut self, asset: &str, condition_id: &str,
+                                 shares: f64, price: f64) -> Result<Fill> {
+        match self {
+            AnyBroker::Paper(p) => p.place_buy(asset, shares, price, 1e9),
+            AnyBroker::Sidecar(s) => s.place_buy_limit(asset, condition_id, shares, price).await,
+        }
+    }
+
+    /// GTC 挂单限价买入(2026-08-11,hongmeng order_mode="gtc"):size=股数,price=限价。
+    /// 限价单最小 5 股、不限金额(市价单才卡 $1)。立即成交 → Filled;挂单未成交 → Live
+    /// (引擎应立即 cancel,不留不可见仓位)。Paper 恒 Filled(模拟全成交)。
+    pub async fn place_buy_gtc(&mut self, asset: &str, condition_id: &str,
+                               shares: f64, price: f64) -> Result<GtcResult> {
+        match self {
+            AnyBroker::Paper(p) => {
+                let f = p.place_buy(asset, shares, price, 1e9)?;
+                Ok(GtcResult::Filled(f))
+            }
+            AnyBroker::Sidecar(s) => s.place_buy_gtc(asset, condition_id, shares, price).await,
+        }
+    }
+
+    /// 取消挂单(GTC 未成交时引擎调用,防不可见仓位)。Paper 无挂单 → no-op。
+    pub async fn cancel_order(&mut self, order_id: &str) -> Result<()> {
+        match self {
+            AnyBroker::Paper(_) => Ok(()),
+            AnyBroker::Sidecar(s) => s.cancel_order(order_id).await,
+        }
+    }
+
+    /// 查询挂单状态(结算前核对 GTC 是否真实成交)。None = 未找到(视作未成交)。
+    pub async fn get_order_status(&self, order_id: &str) -> Result<Option<OrderStatus>> {
+        match self {
+            AnyBroker::Paper(_) => Ok(None),
+            AnyBroker::Sidecar(s) => s.get_order_status(order_id).await,
         }
     }
 

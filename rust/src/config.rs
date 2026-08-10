@@ -298,11 +298,41 @@ impl Default for Fourh {
 pub struct Hongmeng {
     #[serde(default = "default_hm_enabled")]
     pub enabled: bool,
+    /// 独立 broker 模式(2026-08-11):"paper" 或 "sidecar"。与 [broker].mode 解耦,
+    /// 允许只把 hongmeng 切实盘而 comeback/4h/扫尾保持 paper(避免切全局 sidecar 让三引擎一起真金)。
+    #[serde(default = "default_hm_mode")]
+    pub mode: String,
+    /// 按股数下注(2026-08-11):每笔 stake = shares × 入场价(USDC,发市价单)。
+    /// 替代红盟 $5/$3/$1 档,控制小账户敞口。
+    #[serde(default = "default_hm_shares")]
+    pub shares: f64,
+    /// 单笔下注上限(USDC):stake = min(shares × 入场价, max_bet_usdc)。
+    /// 0 = 不设上限(纯按股数)。实盘小账户用 0.5 锁死每笔风险。
+    #[serde(default)]
+    pub max_bet_usdc: f64,
+    /// 实盘范围:只评估/交易列出的策略(RLD/RLT/RLM)。空 = 全部。
+    #[serde(default)]
+    pub strategies: Vec<String>,
+    /// 实盘范围:只评估/交易列出的币种(btc/eth/sol/xrp)。空 = 全部。
+    #[serde(default)]
+    pub underlyings: Vec<String>,
+    /// 下单方式(2026-08-11):"fok"(现有,FOK 可成交限价,卡 $1 下限)| "gtc"(新增,
+    /// GTC 挂单限价,最小 5 股不限金额)。gtc 时引擎下当前 ask 限价 + 深度守卫,
+    /// 挂单未成交立即取消(不留不可见仓位)。默认 fok 保持现有行为。
+    #[serde(default = "default_hm_order_mode")]
+    pub order_mode: String,
 }
 fn default_hm_enabled() -> bool { false }
+fn default_hm_mode() -> String { "paper".into() }
+fn default_hm_shares() -> f64 { 5.0 }
+fn default_hm_order_mode() -> String { "fok".into() }
 impl Default for Hongmeng {
     fn default() -> Self {
-        Self { enabled: default_hm_enabled() }
+        Self {
+            enabled: default_hm_enabled(), mode: default_hm_mode(), shares: default_hm_shares(),
+            max_bet_usdc: 0.0, strategies: Vec::new(), underlyings: Vec::new(),
+            order_mode: default_hm_order_mode(),
+        }
     }
 }
 
@@ -419,9 +449,34 @@ impl Config {
                 return Err(anyhow::anyhow!("strategy_d.periods={} 须 >= 1", self.strategy_d.periods));
             }
         }
-        if self.broker.mode == "sidecar" && self.strategy.daily_stop <= 0.0 {
-            return Err(anyhow::anyhow!("sidecar 模式 daily_stop={} 须 > 0(实盘必须日停)",
+        if (self.broker.mode == "sidecar" || self.hongmeng.mode == "sidecar")
+            && self.strategy.daily_stop <= 0.0 {
+            return Err(anyhow::anyhow!(
+                "sidecar 模式(全局或 hongmeng)daily_stop={} 须 > 0(实盘必须日停)",
                 self.strategy.daily_stop));
+        }
+        let hm = &self.hongmeng;
+        if hm.mode != "paper" && hm.mode != "sidecar" {
+            return Err(anyhow::anyhow!("hongmeng.mode={} 须为 'paper' 或 'sidecar'", hm.mode));
+        }
+        if hm.shares <= 0.0 {
+            return Err(anyhow::anyhow!("hongmeng.shares={} 须 > 0", hm.shares));
+        }
+        if hm.max_bet_usdc < 0.0 {
+            return Err(anyhow::anyhow!("hongmeng.max_bet_usdc={} 须 >= 0(0=不限)", hm.max_bet_usdc));
+        }
+        for s in &hm.strategies {
+            if !matches!(s.as_str(), "RLD" | "RLT" | "RLM") {
+                return Err(anyhow::anyhow!("hongmeng.strategies 含非法值 {s}(须 RLD/RLT/RLM)"));
+            }
+        }
+        for u in &hm.underlyings {
+            if !matches!(u.as_str(), "btc" | "eth" | "sol" | "xrp") {
+                return Err(anyhow::anyhow!("hongmeng.underlyings 含非法值 {u}(须 btc/eth/sol/xrp)"));
+            }
+        }
+        if hm.order_mode != "fok" && hm.order_mode != "gtc" {
+            return Err(anyhow::anyhow!("hongmeng.order_mode={} 须为 'fok' 或 'gtc'", hm.order_mode));
         }
         // [fourh] 模式合法性 + indicator 模式参数校验(EMA 周期/赔率/ATR 分档/上限/运行参数)。
         // 注意:mode 校验必须在 f.mode=="indicator" 条件**外**,否则非法 mode 静默通过
@@ -528,5 +583,45 @@ mode = "paper"
         let mut c = Config::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../config/strategy.toml")).unwrap();
         c.comeback.t3_shares = 3;
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn parse_hongmeng_scope_and_max_bet() {
+        // strategy.toml(2026-08-11):mode=paper(验证期;上实盘改 sidecar)shares=5 max_bet=0.5
+        // strategies=[RLD] underlyings=[eth, btc]。scope 字段与模式无关,始终可断言。
+        let c = Config::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../config/strategy.toml")).unwrap();
+        assert!(c.hongmeng.mode == "paper" || c.hongmeng.mode == "sidecar");
+        assert!((c.hongmeng.shares - 5.0).abs() < 1e-9);
+        assert!((c.hongmeng.max_bet_usdc - 0.5).abs() < 1e-9);
+        assert_eq!(c.hongmeng.strategies, vec!["RLD"]);
+        assert_eq!(c.hongmeng.underlyings, vec!["eth", "btc"]);
+        assert!(c.validate().is_ok(), "daily_stop=10 应通过校验");
+    }
+
+    #[test]
+    fn validate_rejects_invalid_hongmeng_strategy() {
+        let toml = r#"
+[market]
+underlyings = ["eth"]
+windows = ["5m"]
+[strategy]
+price_min = 0.99
+entry_window_s = 10
+max_size_per_window = 1.0
+daily_stop = 10.0
+cooldown_after_loss = 1
+only_5m = true
+[broker]
+mode = "paper"
+[hongmeng]
+enabled = true
+mode = "sidecar"
+shares = 5
+max_bet_usdc = 0.5
+strategies = ["FOO"]
+underlyings = ["eth"]
+"#;
+        let c: Config = toml::from_str(toml).unwrap();
+        assert!(c.validate().is_err(), "非法策略 FOO 必须被拒绝");
     }
 }

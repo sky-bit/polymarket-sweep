@@ -359,19 +359,24 @@ impl Store {
                status TEXT NOT NULL DEFAULT 'OPEN',
                pnl REAL,
                window_end_ts INTEGER NOT NULL,
-               condition_id TEXT DEFAULT ''
+               condition_id TEXT DEFAULT '',
+               order_id TEXT DEFAULT ''
              );
              CREATE INDEX IF NOT EXISTS idx_hm_trades_uw
                ON hongmeng_trades(underlying, window_end_ts);",
         )?;
-        // 迁移:老库 hongmeng_trades 无 condition_id 列 → ALTER 补上(新表已含,跳过)。
-        // 孤儿结算需 condition_id 直接 CLOB 解析(不依赖 sim_fills)。
+        // 迁移:老库 hongmeng_trades 缺列 → ALTER 补上(新表已含,跳过)。
+        // condition_id:孤儿结算直接 CLOB 解析;order_id(2026-08-11,GTC 挂单跟踪):
+        // 结算前查 executor 状态,未成交挂单取消 + 标记 CANCELLED,防幻影结算。
         let cols: Vec<String> = conn
             .prepare("PRAGMA table_info(hongmeng_trades)")?
             .query_map([], |r| r.get::<_, String>(1))?
             .collect::<rusqlite::Result<_>>()?;
         if !cols.iter().any(|c| c == "condition_id") {
             conn.execute("ALTER TABLE hongmeng_trades ADD COLUMN condition_id TEXT DEFAULT ''", [])?;
+        }
+        if !cols.iter().any(|c| c == "order_id") {
+            conn.execute("ALTER TABLE hongmeng_trades ADD COLUMN order_id TEXT DEFAULT ''", [])?;
         }
         Ok(())
     }
@@ -441,11 +446,42 @@ impl Store {
     /// 红盟成交写入(hongmeng_trades,独立记账)。
     pub fn insert_hongmeng_trade(&self, ts: i64, underlying: &str, marker: &str, direction: &str,
                                  entry_price: f64, bet_amount: f64, shares: f64, window_end_ts: i64,
-                                 condition_id: &str) -> Result<()> {
+                                 condition_id: &str, order_id: &str) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO hongmeng_trades (ts, underlying, marker, direction, entry_price, bet_amount, shares, status, window_end_ts, condition_id)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,'OPEN',?8,?9)",
-            rusqlite::params![ts, underlying, marker, direction, entry_price, bet_amount, shares, window_end_ts, condition_id],
+            "INSERT INTO hongmeng_trades (ts, underlying, marker, direction, entry_price, bet_amount, shares, status, window_end_ts, condition_id, order_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'OPEN',?8,?9,?10)",
+            rusqlite::params![ts, underlying, marker, direction, entry_price, bet_amount, shares, window_end_ts, condition_id, order_id],
+        )?;
+        Ok(())
+    }
+
+    /// 窗口内带 order_id 的 OPEN 挂单(GTC resting,结算前核对 executor 状态用)。
+    pub fn pending_hongmeng_trades(&self, window_end_ts: i64, underlying: &str)
+                                   -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, order_id FROM hongmeng_trades
+             WHERE window_end_ts=?1 AND underlying=?2 AND status='OPEN' AND order_id <> ''",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![window_end_ts, underlying], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// 标记挂单未成交 → CANCELLED(PnL=0,不计入结算/日停)。
+    pub fn cancel_hongmeng_trade(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE hongmeng_trades SET status='CANCELLED', pnl=0 WHERE id=?1",
+            rusqlite::params![id],
+        )?;
+        Ok(())
+    }
+
+    /// GTC 挂单成交后按实际成交更新(部分成交/成交价≠限价时结算才准确)。
+    pub fn update_hongmeng_fill(&self, id: i64, entry_price: f64, bet_amount: f64, shares: f64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE hongmeng_trades SET entry_price=?1, bet_amount=?2, shares=?3 WHERE id=?4",
+            rusqlite::params![entry_price, bet_amount, shares, id],
         )?;
         Ok(())
     }
@@ -897,9 +933,9 @@ mod tests {
     fn stale_hongmeng_trades_groups_and_refund_returns_cost() {
         let store = Store::open(":memory:").unwrap();
         // 两笔过期窗口(we=1000)+ 一笔未过期(we=5000)。
-        store.insert_hongmeng_trade(100, "btc", "RLD", "No", 0.10, 5.0, 50.0, 1000, "condA").unwrap();
-        store.insert_hongmeng_trade(100, "btc", "RLD", "No", 0.20, 3.0, 15.0, 1000, "condA").unwrap();
-        store.insert_hongmeng_trade(200, "btc", "RLD", "No", 0.10, 5.0, 50.0, 5000, "condB").unwrap();
+        store.insert_hongmeng_trade(100, "btc", "RLD", "No", 0.10, 5.0, 50.0, 1000, "condA", "").unwrap();
+        store.insert_hongmeng_trade(100, "btc", "RLD", "No", 0.20, 3.0, 15.0, 1000, "condA", "").unwrap();
+        store.insert_hongmeng_trade(200, "btc", "RLD", "No", 0.10, 5.0, 50.0, 5000, "condB", "").unwrap();
         // cutoff=2000:we=1000 过期入孤儿,we=5000 保留。
         let stale = store.stale_hongmeng_trades(2000).unwrap();
         assert_eq!(stale.len(), 1);

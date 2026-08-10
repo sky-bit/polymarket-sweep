@@ -112,6 +112,11 @@ CREATE TABLE IF NOT EXISTS missed_windows (
 -- 导致 /api/comeback/trades 退化到几十秒、看板 fetch 超时空白。幂等创建,每次 init 安全。
 CREATE INDEX IF NOT EXISTS idx_signals_asset_side ON signals(asset, side, decision);
 CREATE INDEX IF NOT EXISTS idx_signals_decision_ts ON signals(decision, ts DESC);
+-- 2026-08-10:stats/trades 逐笔用 condition_id 回查 settle,(asset,side,decision) 不覆盖
+-- condition_id → 每次全表扫。加 (condition_id, side) 索引把 N+1 从秒级降到毫秒级。
+-- idx_signals_ts 供 gates 最近 N 条(ORDER BY ts DESC)与定时清理(WHERE ts < cutoff)。
+CREATE INDEX IF NOT EXISTS idx_signals_cond_side ON signals(condition_id, side);
+CREATE INDEX IF NOT EXISTS idx_signals_ts ON signals(ts);
 """
 
 def connect() -> sqlite3.Connection:

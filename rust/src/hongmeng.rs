@@ -30,15 +30,11 @@ pub fn calc_p15_floor(samples: &[f64], pct: f64) -> Option<f64> {
     Some(v[idx])
 }
 
-/// 分层下注(红盟 calcBetAmount):入场价 <15% → $5 / <25% → $3 / 其余 → $1。
-pub fn calc_bet_amount(entry_price: f64) -> f64 {
-    if entry_price < 0.15 {
-        5.0
-    } else if entry_price < 0.25 {
-        3.0
-    } else {
-        1.0
-    }
+/// 按股数下注(2026-08-11):stake = shares × entry_price(USDC 额,发市价单)。
+/// 替代红盟 calcBetAmount 的 $5/$3/$1 档 —— 股数固定,成本随入场价线性,
+/// 小账户敞口可控(5 股 × 入场 0.2 = $1/仓)。股数由 config [hongmeng].shares 定。
+pub fn calc_bet_stake(shares: f64, entry_price: f64) -> f64 {
+    shares * entry_price
 }
 
 /// ET 时段方向偏好(红盟表:0-9/9-12 → YES、12-16/16-20 → NO、20-24 → 动态)。
@@ -75,31 +71,33 @@ fn pref_allows(pref: &TimePref, direction: &str) -> bool {
 }
 
 /// 策略一:动态阈值逆势。当前概率跌破阈值就买,时段偏好过滤,每期幂等。
-pub fn decide_dynamic(current_yes: f64, threshold: f64, pref: &TimePref, already: bool) -> HmDecision {
+/// 按股数下注:bet = shares × 买入侧入场价。
+pub fn decide_dynamic(current_yes: f64, threshold: f64, pref: &TimePref, already: bool,
+                      shares: f64) -> HmDecision {
     if already {
         return HmDecision::Skip { reason: "本期该策略已触发" };
     }
     let no = 1.0 - current_yes;
     if current_yes < threshold && pref_allows(pref, "Yes") {
-        HmDecision::Buy { direction: "Yes", bet: calc_bet_amount(current_yes) }
+        HmDecision::Buy { direction: "Yes", bet: calc_bet_stake(shares, current_yes) }
     } else if no < threshold && pref_allows(pref, "No") {
-        HmDecision::Buy { direction: "No", bet: calc_bet_amount(no) }
+        HmDecision::Buy { direction: "No", bet: calc_bet_stake(shares, no) }
     } else {
         HmDecision::Skip { reason: "未跌破阈值或时段偏好不符" }
     }
 }
 
 /// 策略二:趋势追踪逆势。连胜≥2 确认 trend_dir("Yes"/"No"),顺趋势逆势买(该侧概率<阈值)。
-/// 时段偏好与趋势方向一致才放行(或 Dynamic)。
+/// 时段偏好与趋势方向一致才放行(或 Dynamic)。按股数下注。
 pub fn decide_trend(trend_dir: &str, current_yes: f64, threshold: f64,
-                    pref: &TimePref, already: bool) -> HmDecision {
+                    pref: &TimePref, already: bool, shares: f64) -> HmDecision {
     if already {
         return HmDecision::Skip { reason: "本期该策略已触发" };
     }
     let target = if trend_dir == "Yes" { current_yes } else { 1.0 - current_yes };
     let dir: &'static str = if trend_dir == "Yes" { "Yes" } else { "No" };
     if pref_allows(pref, dir) && target < threshold {
-        HmDecision::Buy { direction: dir, bet: calc_bet_amount(target) }
+        HmDecision::Buy { direction: dir, bet: calc_bet_stake(shares, target) }
     } else {
         HmDecision::Skip { reason: "趋势方向概率未跌破阈值或时段偏好不符" }
     }
@@ -111,7 +109,7 @@ pub fn decide_trend(trend_dir: &str, current_yes: f64, threshold: f64,
 /// 偏离度(文档):正动量 deviation=(MA-currentYes)/MA;负动量 deviation=(noMA-no)/noMA,
 /// noMA=1-MA,no=1-currentYes。
 pub fn decide_momentum(momentum_yes: bool, ma: f64, current_yes: f64, threshold: f64,
-                       pref: &TimePref, already: bool) -> HmDecision {
+                       pref: &TimePref, already: bool, shares: f64) -> HmDecision {
     if already {
         return HmDecision::Skip { reason: "本期该策略已触发" };
     }
@@ -120,7 +118,7 @@ pub fn decide_momentum(momentum_yes: bool, ma: f64, current_yes: f64, threshold:
         let direction = "Yes";
         let dev = if ma > 0.0 { (ma - current_yes) / ma } else { 0.0 };
         if pref_allows(pref, direction) && current_yes < threshold && dev >= DEV {
-            HmDecision::Buy { direction, bet: calc_bet_amount(current_yes) }
+            HmDecision::Buy { direction, bet: calc_bet_stake(shares, current_yes) }
         } else {
             HmDecision::Skip { reason: "正动量但偏离不足/未跌破阈值/时段不符" }
         }
@@ -130,7 +128,7 @@ pub fn decide_momentum(momentum_yes: bool, ma: f64, current_yes: f64, threshold:
         let no_ma = 1.0 - ma;
         let dev = if no_ma > 0.0 { (no_ma - no) / no_ma } else { 0.0 };
         if pref_allows(pref, direction) && no < threshold && dev >= DEV {
-            HmDecision::Buy { direction, bet: calc_bet_amount(no) }
+            HmDecision::Buy { direction, bet: calc_bet_stake(shares, no) }
         } else {
             HmDecision::Skip { reason: "负动量但偏离不足/未跌破阈值/时段不符" }
         }
@@ -238,13 +236,12 @@ mod tests {
     }
 
     #[test]
-    fn bet_amount_tiers() {
-        assert_eq!(calc_bet_amount(0.10), 5.0);
-        assert_eq!(calc_bet_amount(0.149), 5.0);
-        assert_eq!(calc_bet_amount(0.15), 3.0);
-        assert_eq!(calc_bet_amount(0.24), 3.0);
-        assert_eq!(calc_bet_amount(0.25), 1.0);
-        assert_eq!(calc_bet_amount(0.35), 1.0);
+    fn bet_stake_scales_with_shares_and_price() {
+        // 按股数下注:stake = shares × entry_price(2026-08-11 起替代 $5/$3/$1 档)。
+        assert!((calc_bet_stake(5.0, 0.20) - 1.0).abs() < 1e-9);
+        assert!((calc_bet_stake(5.0, 0.05) - 0.25).abs() < 1e-9);
+        assert!((calc_bet_stake(5.0, 0.50) - 2.5).abs() < 1e-9);
+        assert!((calc_bet_stake(10.0, 0.20) - 2.0).abs() < 1e-9);
     }
 
     #[test]
@@ -262,20 +259,21 @@ mod tests {
     #[test]
     fn dynamic_yes_no_and_pref() {
         let thr = 0.35;
-        // Yes 偏好:current_yes 深跌 → 买 YES
-        let d = decide_dynamic(0.10, thr, &TimePref::Yes, false);
-        assert_eq!(d, HmDecision::Buy { direction: "Yes", bet: 5.0 });
+        let shares = 5.0;
+        // Yes 偏好:current_yes 深跌 → 买 YES(stake = 5×0.10 = $0.50)
+        let d = decide_dynamic(0.10, thr, &TimePref::Yes, false, shares);
+        assert_buy(d, "Yes", 0.5);
         // Yes 偏好:no 深跌(即 yes 高)时不能买 NO → Skip
-        let d2 = decide_dynamic(0.90, thr, &TimePref::Yes, false);
+        let d2 = decide_dynamic(0.90, thr, &TimePref::Yes, false, shares);
         assert!(matches!(d2, HmDecision::Skip { .. }));
-        // No 偏好:yes 高 → no 跌破阈值 → 买 NO
-        let d3 = decide_dynamic(0.90, thr, &TimePref::No, false);
-        assert_eq!(d3, HmDecision::Buy { direction: "No", bet: 5.0 });
+        // No 偏好:yes 高 → no 跌破阈值 → 买 NO(no≈0.10 → $0.50)
+        let d3 = decide_dynamic(0.90, thr, &TimePref::No, false, shares);
+        assert_buy(d3, "No", 0.5);
         // Dynamic:双向
-        let d4 = decide_dynamic(0.10, thr, &TimePref::Dynamic, false);
+        let d4 = decide_dynamic(0.10, thr, &TimePref::Dynamic, false, shares);
         assert_eq!(d4.direction(), "Yes");
         // 幂等
-        let d5 = decide_dynamic(0.10, thr, &TimePref::Yes, true);
+        let d5 = decide_dynamic(0.10, thr, &TimePref::Yes, true, shares);
         assert!(matches!(d5, HmDecision::Skip { .. }));
     }
 
@@ -288,37 +286,50 @@ mod tests {
         }
     }
 
+    /// 近似断言 Buy(浮点 bet 不精确相等,如 1-0.90 → 0.0999… ×5 → 0.4999…)。
+    fn assert_buy(d: HmDecision, dir: &str, bet: f64) {
+        match d {
+            HmDecision::Buy { direction, bet: b } => {
+                assert_eq!(direction, dir);
+                assert!((b - bet).abs() < 1e-9, "bet {b} != {bet}");
+            }
+            HmDecision::Skip { reason } => panic!("expected Buy {dir}, got Skip: {reason}"),
+        }
+    }
+
     #[test]
     fn trend_follows_streak_dir_with_pref() {
         let thr = 0.35;
-        // 趋势=Yes,pref=Yes,current_yes 跌破 → 买 YES
-        let d = decide_trend("Yes", 0.20, thr, &TimePref::Yes, false);
-        assert_eq!(d, HmDecision::Buy { direction: "Yes", bet: 3.0 });
+        let shares = 5.0;
+        // 趋势=Yes,pref=Yes,current_yes 跌破 → 买 YES(stake = 5×0.20 = $1.00)
+        let d = decide_trend("Yes", 0.20, thr, &TimePref::Yes, false, shares);
+        assert_buy(d, "Yes", 1.0);
         // 趋势=No 但 pref=Yes → 时段矛盾 → Skip
-        let d2 = decide_trend("No", 0.90, thr, &TimePref::Yes, false);
+        let d2 = decide_trend("No", 0.90, thr, &TimePref::Yes, false, shares);
         assert!(matches!(d2, HmDecision::Skip { .. }));
-        // 趋势=No,pref=No,no 跌破 → 买 NO(target=0.15 → tier $3)
-        let d3 = decide_trend("No", 0.85, thr, &TimePref::No, false);
-        assert_eq!(d3, HmDecision::Buy { direction: "No", bet: 3.0 });
+        // 趋势=No,pref=No,no 跌破 → 买 NO(target≈0.15 → $0.75)
+        let d3 = decide_trend("No", 0.85, thr, &TimePref::No, false, shares);
+        assert_buy(d3, "No", 0.75);
     }
 
     #[test]
     fn momentum_needs_deviation_and_threshold() {
         let thr = 0.40;
         let ma = 0.50;
-        // 正动量,current_yes=0.30:dev=(0.5-0.3)/0.5=0.4 ≥0.15 且 <阈值 → Buy Yes(0.30 → tier $1)
-        let d = decide_momentum(true, ma, 0.30, thr, &TimePref::Yes, false);
-        assert_eq!(d, HmDecision::Buy { direction: "Yes", bet: 1.0 });
+        let shares = 5.0;
+        // 正动量,current_yes=0.30:dev=0.4 ≥0.15 且 <阈值 → Buy Yes(stake = 5×0.30 = $1.50)
+        let d = decide_momentum(true, ma, 0.30, thr, &TimePref::Yes, false, shares);
+        assert_buy(d, "Yes", 1.5);
         // 偏离不足:current_yes=0.45 → dev=0.1 <0.15 → Skip
-        let d2 = decide_momentum(true, ma, 0.45, thr, &TimePref::Yes, false);
+        let d2 = decide_momentum(true, ma, 0.45, thr, &TimePref::Yes, false, shares);
         assert!(matches!(d2, HmDecision::Skip { .. }));
-        // 未跌破阈值:current_yes=0.38(dev ok 但 >= thr 0.40? 0.38<0.40 ok)……改 0.42
-        let d3 = decide_momentum(true, ma, 0.42, thr, &TimePref::Yes, false);
+        // 未跌破阈值:current_yes=0.42(dev ok 但 >= thr 0.40)→ Skip
+        let d3 = decide_momentum(true, ma, 0.42, thr, &TimePref::Yes, false, shares);
         assert!(matches!(d3, HmDecision::Skip { .. }));
-        // 负动量做 No:ma=0.3,no_ma=0.7,current_yes=0.8 → no=0.2,dev=(0.7-0.2)/0.7=0.71
-        // no=0.2 → tier $3(0.15≤0.2<0.25)
-        let d4 = decide_momentum(false, 0.3, 0.8, thr, &TimePref::No, false);
-        assert_eq!(d4, HmDecision::Buy { direction: "No", bet: 3.0 });
+        // 负动量做 No:ma=0.3,no_ma=0.7,current_yes=0.8 → no≈0.2,dev=0.71
+        // stake = 5×0.2 = $1.00
+        let d4 = decide_momentum(false, 0.3, 0.8, thr, &TimePref::No, false, shares);
+        assert_buy(d4, "No", 1.0);
     }
 
     #[test]

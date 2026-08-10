@@ -168,7 +168,9 @@ class Executor:
             raise OrderRejected(f"non-positive order: size={q_size} price={q_price}")
         from py_clob_client_v2 import OrderArgs, OrderType, Side, PartialCreateOrderOptions
         from py_clob_client_v2.exceptions import PolyException
-        order_type = OrderType.FOK if tif == "FOK" else OrderType.FAK
+        # 2026-08-11:GTC 新增挂单限价(最小 5 股不限金额);FOK/FAK 为可成交单($1 下限)。
+        order_type = (OrderType.FOK if tif == "FOK"
+                      else OrderType.GTC if tif == "GTC" else OrderType.FAK)
         try:
             resp = self.client.create_and_post_order(
                 order_args=OrderArgs(token_id=token_id, price=float(q_price), size=float(q_size), side=Side.BUY),

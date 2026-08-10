@@ -6,9 +6,10 @@ windows = ["5m"]
 [strategy]
 price_min = 0.97
 entry_window_s = 3
-# comeback 模拟期:$1/单 USDC 档 + 股数档(≥5)。daily_stop=0 不设止损(纯观察)。
+# comeback 模拟期:$1/单 USDC 档 + 股数档(≥5)。daily_stop=10 日亏停线(2026-08-11
+# hongmeng 实盘:sidecar 模式 config 校验要求 >0;risk_a 只记 live 引擎盈亏,次日跨日重置)。
 max_size_per_window = 1
-daily_stop = 0.0
+daily_stop = 10.0
 cooldown_after_loss = 0
 only_5m = true
 
@@ -96,6 +97,18 @@ trend_hedge_ratio = 0.1
 
 [hongmeng]
 # 红盟量化 3 策略引擎(独立于 5m comeback/4h):动态阈值(RLD)+ 趋势追踪(RLT)+ 动量均线(RLM)。
-# 独立 PaperBroker($10000)+ 独立 hongmeng_* 表记账。阈值口径 = 红盟 P15(floor 取整,每分钟
+# 独立 PaperBroker + 独立 hongmeng_* 表记账。阈值口径 = 红盟 P15(floor 取整,每分钟
 # winnerMinProb)≈34-38%,需 50 期结算(~4h)才触发;动量均线需 15 期 yesOpenProb(~75min)。
+# 2026-08-11 实盘配置:mode="sidecar"(仅 hongmeng 走真实 sidecar,comeback/4h 仍
+# [broker].mode=paper)。实盘范围:只跑 RLD(动态阈值)+ eth/btc;RLT/xrp 已砍。
+# shares=5 按股数 + max_bet_usdc=0.5 单笔上限(stake=min(5×入场, 0.5))。
+# order_mode="gtc":GTC 挂单限价单(最小 5 股不限金额;市价/FOK 单才卡 $1)。引擎下当前
+# ask 限价 + 深度守卫,挂单未成交立即取消(不留不可见仓位)。"fok"=现有可成交限价。
+# 日停 daily_stop=10(见 [strategy]);risk_a 只记 live 引擎盈亏,次日跨日重置。
 enabled = true
+mode = "sidecar"
+shares = 5
+max_bet_usdc = 0.5
+strategies = ["RLD"]
+underlyings = ["eth", "btc"]
+order_mode = "gtc"

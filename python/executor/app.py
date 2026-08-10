@@ -76,12 +76,15 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
             depth = sum(float(s) for _, s in asks)
             if best_ask == float("inf") or depth < float(size) / best_ask:
                 _reject(f"book depth {depth} < need {float(size)/best_ask:.2f} for market order", 400)
-        else:
+        elif tif != "GTC":
+            # FOK/FAK 可成交限价:要求盘口价 ≤ 限价且深度足(fail-closed,不成交即 kill)。
             depth = sum(float(s) for p, s in asks if float(p) <= float(price))
             if best_ask > float(price):
                 _reject(f"best ask {best_ask} > price {price} (book moved)", 400)
             if depth < float(size):
                 _reject(f"book depth {depth} < size {size}", 400)
+        # GTC 挂单限价(2026-08-11):跳过成交前置校验,交给 CLOB(价 ≤ 盘口→立即成交;
+        # 价 > 盘口→挂盘口)。引擎收到 LIVE 会立即 cancel,不留不可见仓位。
         # 5️⃣ SUBMITTED 预留行(自身锁 + partial unique index 是并发兜底;冲突 → 409 在下单前)
         try:
             rec = tracker.submit(condition_id, token_id, float(size), float(price), tif, entry_ts)
@@ -106,8 +109,11 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
                                  status="FILLED", filled_size=filled["filled_size"],
                                  avg_price=filled["avg_price"])
         else:
+            # 2026-08-11:GTC 挂单未立即成交 → OPEN(挂盘口,可成交/取消/对账接管);
+            # FOK/FAK 未成交 = 已被 kill → FAILED(fail-closed)。注意 tracker 状态机
+            # 用 OPEN 不是 LIVE(SUBMITTED→OPEN 合法;SUBMITTED→LIVE 会 ValueError)。
             rec = tracker.update(rec.order_id, exchange_order_id=filled["order_id"],
-                                 status="FAILED")
+                                 status="OPEN" if tif == "GTC" else "FAILED")
         return {"order_id": rec.order_id, "status": rec.status,
                 "filled_size": rec.filled_size, "avg_price": rec.avg_price}
 

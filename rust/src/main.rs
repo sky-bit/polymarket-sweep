@@ -26,7 +26,7 @@ mod indicator;
 mod ws;
 
 use anyhow::Result;
-use broker::{paper::PaperBroker, AnyBroker, Broker};
+use broker::{paper::PaperBroker, AnyBroker, Broker, GtcResult};
 use config::{Config, Strategy};
 use market_state::{parse_window, symbol_for, WindowState};
 use rules::{GateResult, RiskState};
@@ -651,6 +651,46 @@ async fn fetch_resolution_direction(condition_id: &str) -> Option<String> {
     None
 }
 
+/// 结算前核对 GTC 挂单(2026-08-11 方案 B):带 order_id 的 OPEN 挂单查 executor 状态,
+/// 真实成交(FILLED)→ 留 OPEN 进 settle;未成交/查询失败 → 取消挂单 + 标记 CANCELLED
+/// (PnL=0,不计入结算/日停,防幻影结算)。paper 无挂单(place_buy_gtc 恒 Filled)→ no-op。
+async fn reconcile_hongmeng_pending(
+    store: &mut Store,
+    hm_pb: &mut AnyBroker,
+    window_end: i64,
+    underlying: &str,
+) -> Result<()> {
+    let pend = store.pending_hongmeng_trades(window_end, underlying)?;
+    if pend.is_empty() {
+        return Ok(());
+    }
+    for (id, order_id) in pend {
+        match hm_pb.get_order_status(&order_id).await {
+            Ok(Some(s)) if s.status == "FILLED" => {
+                // 挂单真实成交:补记现金成本(下单时未扣,settle 的 +realized 才能得到正确净值)。
+                // 同时按实际成交更新持仓(部分成交/成交价≠限价时 settle 才准确)。
+                let cost = s.filled_size * s.avg_price;
+                hm_pb.set_cash(hm_pb.cash() - cost);
+                if s.filled_size > 0.0 {
+                    store.update_hongmeng_fill(id, s.avg_price, cost, s.filled_size)?;
+                }
+                tracing::info!("hongmeng pending {order_id} filled {:.2}sh@{:.3}; deducted ${cost:.2}",
+                    s.filled_size, s.avg_price);
+            }
+            _ => {
+                // 未成交/查询失败/未知 → 取消挂单 + 标记 CANCELLED(不计 PnL/现金)。
+                if let Err(e) = hm_pb.cancel_order(&order_id).await {
+                    tracing::warn!("hongmeng pending {order_id} cancel failed at settle: {e}");
+                } else {
+                    tracing::info!("hongmeng pending {order_id} unfilled at settle; cancelled");
+                }
+                store.cancel_hongmeng_trade(id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// hongmeng 孤儿结算:引擎错过 MarketResolved(重启/断连)时,窗口不会触发 settle_hongmeng_window,
 /// 成交卡 OPEN。启动时扫描过期窗口:有 condition 则 CLOB 解析真实方向补结算(WON/LOST),
 /// 解析失败 → REFUND 退回成本(PnL=0)。hm_pb.cash 一并回补(与 settle_orphan 同口径)。
@@ -684,6 +724,10 @@ async fn settle_hongmeng_orphans(
         match direction {
             Some(d) => {
                 let winner_side = if d == "Up" { "Yes" } else { "No" };
+                // 结算前核对 GTC 挂单:未成交 → 取消 + CANCELLED,防幻影结算。
+                if let Err(e) = reconcile_hongmeng_pending(store, hm_pb, we, &underlying).await {
+                    tracing::warn!("hongmeng reconcile pending {underlying} {we} failed: {e}");
+                }
                 match store.settle_hongmeng_window(we, &underlying, winner_side) {
                     Ok((sn, realized)) => {
                         total_realized += realized;
@@ -716,6 +760,20 @@ async fn settle_hongmeng_orphans(
 ///   - 现金不记(杜绝双记:位置保持 OPEN,重启 `recover_session` 会重新按孤儿结算);
 ///   - risk 不就地改动(避免失败后 daily_pnl 被重复累加 / cooldown 被重复武装)。
 /// `equity` = 写库成功后的现金(当前 + credit);`rday/rpnl/rcool` 是
+/// 引擎结算后合并 risk 的目标快照(先算后写,事务失败不动内存)。
+/// day 跨日 → daily_pnl 重置为 realized;否则累加;亏损 → 冷却 cooldown_after_loss×300s。
+/// 返回 (rday, rpnl, rcool)。与 RiskState::record_result 语义一致,但返回而非 mutate,
+/// 供调用方"写库成功后再改内存"。comeback 结算 / hongmeng 结算 / 孤儿结算共用。
+fn risk_mirror(risk: &RiskState, cfg: &Strategy, now: i64, realized: f64) -> (i64, f64, i64) {
+    let day = now / 86400;
+    let rday = if day != risk.day { day } else { risk.day };
+    let rpnl = if day != risk.day { realized } else { risk.daily_pnl + realized };
+    let rcool = if realized < 0.0 {
+        now + cfg.cooldown_after_loss as i64 * 300
+    } else { risk.cooldown_until };
+    (rday, rpnl, rcool)
+}
+
 /// `RiskState::record_result` 的纯计算镜像(不先 mutate 再读回)。
 /// 双策略:risk_a / risk_b 按 op.strategy 路由;sim_pnl 写 strategy 列;
 /// sim_positions 的 side 列写策略标记(op.side 保持方向,marker 单独传)。
@@ -733,16 +791,15 @@ fn settle_orphan_commit(
     realized: f64,
 ) -> Result<()> {
     let equity = pb.cash() + cash_credit;
-    // risk 全归 risk_a(daily_stop=0,risk 仅 cosmetic;6 路矩阵共享单 PaperBroker,
-    // 不再按策略路由 risk)。risk_b 形参保留以维持签名稳定(调用方仍传),本函数不再使用。
+    // risk 全归 risk_a(6 路矩阵共享单 PaperBroker,不再按策略路由 risk)。
+    // risk_b 形参保留以维持签名稳定(调用方仍传),本函数不再使用。
     let risk = risk_a;
     let _ = risk_b;
+    // live-only 记账(2026-08-11):只有 sidecar(实盘)引擎的盈亏计入 risk_a.daily_pnl,
+    // paper 引擎(comeback/4h 照跑)不污染日停门 —— 否则 paper 亏会错停实盘 hongmeng。
+    let live = pb.is_live();
     // record_result 的纯计算镜像:目标快照(day 跨日重置 / daily_pnl 累加 / 亏损冷却)。
-    let day = now / 86400;
-    let day_reset = day != risk.day;
-    let rday = if day_reset { day } else { risk.day };
-    let rpnl = if day_reset { realized } else { risk.daily_pnl + realized };
-    let rcool = if realized < 0.0 { now + cfg.cooldown_after_loss as i64 * 300 } else { risk.cooldown_until };
+    let (rday, rpnl, rcool) = risk_mirror(risk, cfg, now, realized);
     // sim_positions side 列:策略 marker(CMA/CMAS/CMCB/CMCE/CMCBS/CMCES);OUTCOME 字段仍为方向(up/down)。
     // 孤儿来源:sweep 路径(strategy="A")→ "SWEEP";6 路 marker 直接用 op.strategy;
     // 恢复兜底(strategy 未知)→ "CMA"。
@@ -753,8 +810,8 @@ fn settle_orphan_commit(
     let marker: &str = position_marker(&op.strategy);
     store.transaction(|conn| {
         Store::record_pnl_conn(conn, now, realized, equity, marker)?;
-        // risk 快照仅存 risk_a(daily_stop=0,非阻塞)。
-        Store::save_risk_conn(conn, rday, rpnl, rcool)?;
+        // risk 快照仅存 risk_a;paper 不记(live-only,见上)。
+        if live { Store::save_risk_conn(conn, rday, rpnl, rcool)?; }
         Store::record_signal_conn(conn, now, &op.condition_id, &op.asset, marker,
                                   op.price, 0.0, 0.0, status, reason, &op.underlying, op.minutes)?;
         Store::upsert_position_conn(conn, &op.condition_id, &op.asset, marker,
@@ -763,9 +820,11 @@ fn settle_orphan_commit(
     })?;
     // 写库已提交 → 现在把内存状态对账(现金 + risk),与持久化快照保持一致。
     pb.set_cash(equity);
-    risk.day = rday;
-    risk.daily_pnl = rpnl;
-    risk.cooldown_until = rcool;
+    if live {
+        risk.day = rday;
+        risk.daily_pnl = rpnl;
+        risk.cooldown_until = rcool;
+    }
     Ok(())
 }
 
@@ -1070,9 +1129,12 @@ async fn main() -> Result<()> {
     let db_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../sweep.db");
     let mut store = Store::open(db_path)?;
     // 双策略:risk_a(纯 comeback)/ risk_b(comeback+TWAP)各自独立记账。
-    // daily_stop=0 → 两者都不停摆;持久化仅存 risk_a(cosmetic,见 settle_orphan_commit)。
+    // daily_stop=0 → 两者都不停摆;持久化仅存 risk_a。2026-08-10 起 risk_a.daily_pnl
+    // 统一合并 comeback + hongmeng 结算,引擎买入前经 risk_gate! 真正拦单(不再 cosmetic)。
     let mut risk_a = RiskState::new();
     let mut risk_b = RiskState::new();
+    // risk_gate! 的状态翻转日志:日停/冷却触发→阻塞 记一次,恢复→记一次(避免每 book 事件刷屏)。
+    let mut risk_blocked = false;
     tracing::info!("loaded config mode={} price_min={} entry_window_s={}",
                    cfg.broker.mode, cfg.strategy.price_min, cfg.strategy.entry_window_s);
 
@@ -1222,6 +1284,47 @@ async fn main() -> Result<()> {
     // down 顺势:down_streak[(underlying, marker)] = 该路连续 down 赢次数(>=2 时顺势买 down)。
     let mut down_streak: HashMap<(String, String), u32> = HashMap::new();
     let mut cmd_trig: HashSet<(i64, String, String)> = HashSet::new();
+    // 信号日志节流(2026-08-10):每 (underlying, marker) 每窗口只记一条 SKIP/PEND,而非每 book 事件。
+    // 原实现每 book 事件写一条信号日志 → ~10 条/秒 → 44h 攒 157 万行/626MB(几乎全是 *_SKIP),
+    // 且看板 N+1 无 condition_id 索引 → comeback/stats、/gates 退化到 ~8s。看板 gates 面板
+    // 只需计数 + 最近 20 条,窗口级一条足够;交易逻辑不受影响(仅抑制日志写,下单照常)。
+    let mut sig_logged: HashMap<(String, String), i64> = HashMap::new(); // (underlying, marker) -> 已记录窗口 end_ts
+    // 节流宏:同窗口同路只写一条信号日志。宏在调用点展开,借用短暂,不与 store 的可变借用冲突。
+    // 宏卫生:book 事件分支内的 w/now/cond/asset_id 在定义处不可见,须作为参数传入。
+    macro_rules! log_sig_once {
+        ($w:expr, $now:expr, $cond:expr, $asset_id:expr, $marker:expr, $side:expr, $decision:expr,
+         $reason:expr, $ask:expr, $bid:expr, $aask:expr) => {{
+            let key = ($w.underlying.clone(), ($marker).to_string());
+            let last = sig_logged.entry(key).or_insert(0);
+            if *last != $w.end_ts {
+                let _ = Store::record_signal_conn(
+                    &store.conn, $now, &$cond, &$asset_id, $side,
+                    $ask, $bid, $aask, $decision, $reason, &$w.underlying, $w.minutes,
+                );
+                *last = $w.end_ts;
+            }
+        }};
+    }
+    // 风控门宏:daily_stop 日停 / cooldown 冷却。返回 true=放行,false=跳过该买入。
+    // 被拒且此前未阻塞 → info 记一次;恢复放行 → info 记一次(避免每 book 事件刷屏)。
+    // 宏卫生同 log_sig_once:now 是循环局部变量,须作参数传入;risk_a/cfg/risk_blocked 定义处可见。
+    macro_rules! risk_gate {
+        ($now:expr) => {{
+            let allow = matches!(risk_a.gate(&cfg.strategy, $now), GateResult::Allow);
+            if !allow {
+                if !risk_blocked {
+                    tracing::info!("risk gate: BLOCKED (daily_stop/cooldown) — halting new buys");
+                    risk_blocked = true;
+                }
+            } else {
+                if risk_blocked {
+                    tracing::info!("risk gate: re-opened — resuming buys");
+                }
+                risk_blocked = false;
+            }
+            allow
+        }};
+    }
     // 启动恢复:已有反向/顺势/REV fill 的 (window_end, underlying, marker) 标记已触发。
     if let Ok(rows) = store.recent_comeback_fills_today() {
         for fill in rows {
@@ -1240,7 +1343,24 @@ async fn main() -> Result<()> {
     // 3 策略 RLD(动态阈值)/ RLT(趋势追踪)/ RLM(动量均线),阈值 = 红盟 P15(floor 取整)。
     // in-loop 复用 5m book 事件(不重连 WSS),但下单走 hm_pb(own $10000),结算写 hongmeng_*。
     let hm_enabled = cfg.hongmeng.enabled;
-    let mut hm_pb = AnyBroker::from_mode(&cfg.broker.mode, &cfg.broker.sidecar_url, &cfg.broker.live_tif, 10_000.0);
+    // 独立 broker 模式:只 hongmeng 走 sidecar(实盘),comeback/4h/扫尾仍用 [broker].mode=paper。
+    let mut hm_pb = AnyBroker::from_mode(&cfg.hongmeng.mode, &cfg.broker.sidecar_url, &cfg.broker.live_tif, 10_000.0);
+    // M2 对齐(comeback pb):实盘现金用 sidecar 真实 USDC 余额 seed,否则 F2 预检
+    // (stake > cash*0.9)基于纸面 $10000,账户真实余额小时拦不住超买(executor 只卡 $25 上限,
+    // 不查余额)。**live 取不到余额 → fail-closed:hongmeng 不下单,直到重启重试**。
+    let mut hm_live_ready = true; // 仅 live 模式有意义;paper 恒 true
+    if hm_pb.is_live() {
+        match hm_pb.balance().await {
+            Ok(b) => {
+                hm_pb.set_cash(b);
+                tracing::info!("hongmeng live cash seeded from sidecar balance=${b:.2}");
+            }
+            Err(e) => {
+                hm_live_ready = false;
+                tracing::error!("hongmeng live balance fetch failed ({e}); hongmeng FAIL-CLOSED (no live buys until restart)");
+            }
+        }
+    }
     let mut hm_periods = hongmeng::PeriodTracker::new();
     let mut hm_trig: HashSet<(i64, String, String)> = HashSet::new(); // (window_end, underlying, marker)
     let mut hm_streak: HashMap<String, (String, u32)> = HashMap::new(); // underlying -> (last_winner, count)
@@ -1248,7 +1368,10 @@ async fn main() -> Result<()> {
     // 阈值/均线仅在结算后变化,每窗口首个 book 事件算一次即可,避免高频 DB 查询。
     let mut hm_ctx: HashMap<(i64, String), Option<(f64, f64, bool)>> = HashMap::new();
     // 红盟 heartbeat 每分钟扫一次信号:记录每窗口最后评估的分钟,同分钟只评估一次。
-    let mut hm_eval_min: HashMap<(i64, String), i64> = HashMap::new();
+    // 红盟 heartbeat 每分钟扫一次信号:记录每窗口每方向最后评估的分钟,同分钟同方向只评估一次。
+    // 键含 side(2026-08-11 限价单改造):up/down 各自 book 事件独立评估,保证 Yes/No 方向都能
+    // 在本侧事件用本侧 best_ask 下限价单(否则只评估先到的一侧,另一方向错失)。
+    let mut hm_eval_min: HashMap<(i64, String, String), i64> = HashMap::new();
     if hm_enabled {
         tracing::info!("hongmeng engine enabled (RLD/RLT/RLM), paper cash seed $10000 (own ledger)");
     }
@@ -1436,13 +1559,16 @@ async fn main() -> Result<()> {
                         hm_ctx.insert(ctx_key.clone(), ctx);
                     }
                     // 红盟 heartbeat:每分钟只评估一次信号(非连续扫)。
-                    let eval_key = (w.end_ts, w.underlying.clone());
+                    let eval_key = (w.end_ts, w.underlying.clone(), side.clone());
                     let minute = now / 60;
                     let first_of_minute = hm_eval_min.get(&eval_key).copied().unwrap_or(-1) != minute;
                     if first_of_minute {
                         hm_eval_min.insert(eval_key, minute);
                     }
-                    if first_of_minute {
+                    // 范围限制(2026-08-11):只评估配置的币种(空=全部)。
+                    let hm_target_under = cfg.hongmeng.underlyings.is_empty()
+                        || cfg.hongmeng.underlyings.iter().any(|u| *u == w.underlying);
+                    if first_of_minute && hm_target_under {
                         if hm_ctx[&ctx_key].is_none() {
                             tracing::warn!(
                                 "hongmeng eval {} end={}: hm_ctx None(threshold/ma 未就绪),跳过评估",
@@ -1450,28 +1576,40 @@ async fn main() -> Result<()> {
                             );
                         }
                         if let Some((threshold, ma, momentum_yes)) = hm_ctx[&ctx_key] {
-                        for marker in ["RLD", "RLT", "RLM"] {
+                        let hm_shares = cfg.hongmeng.shares;
+                        let hm_max_bet = cfg.hongmeng.max_bet_usdc;
+                        // 范围限制:只跑配置的策略(空=RLD/RLT/RLM 全开)。
+                        let hm_strats: Vec<&str> = if cfg.hongmeng.strategies.is_empty() {
+                            vec!["RLD", "RLT", "RLM"]
+                        } else {
+                            cfg.hongmeng.strategies.iter().map(|s| s.as_str()).collect()
+                        };
+                        for marker in hm_strats {
                             let combo = (w.end_ts, w.underlying.clone(), marker.to_string());
                             if hm_trig.contains(&combo) { continue; }
                             let pref = hongmeng::time_pref(et_hour(now));
                             let decision = match marker {
-                                "RLD" => hongmeng::decide_dynamic(yes_prob, threshold, &pref, false),
+                                "RLD" => hongmeng::decide_dynamic(yes_prob, threshold, &pref, false, hm_shares),
                                 "RLT" => {
                                     let (trend_dir, streak) = hm_streak.get(&w.underlying)
                                         .cloned().unwrap_or(("Yes".to_string(), 0));
                                     if streak >= 2 {
-                                        hongmeng::decide_trend(&trend_dir, yes_prob, threshold, &pref, false)
+                                        hongmeng::decide_trend(&trend_dir, yes_prob, threshold, &pref, false, hm_shares)
                                     } else {
                                         hongmeng::HmDecision::Skip { reason: "趋势未确认" }
                                     }
                                 }
-                                _ => hongmeng::decide_momentum(momentum_yes, ma, yes_prob, threshold, &pref, false),
+                                _ => hongmeng::decide_momentum(momentum_yes, ma, yes_prob, threshold, &pref, false, hm_shares),
                             };
                             if marker == "RLD" {
                                 tracing::debug!("hongmeng eval {0} end={1} yes={yes_prob:.3} thr={threshold:.3} → {decision:?}",
                                     w.underlying, w.end_ts);
                             }
-                            if let hongmeng::HmDecision::Buy { direction, bet } = decision {
+                            if let hongmeng::HmDecision::Buy { direction, .. } = decision {
+                                // 风控门:日停/冷却触发时跳过 hongmeng 新开仓。
+                                if !risk_gate!(now) { continue; }
+                                // live 余额 seed 失败 → fail-closed 不下单(本地 F2 预检失效)。
+                                if !hm_live_ready { continue; }
                                 // 红盟方向("Yes"/"No") → 资产方向("up"/"down")。asset_to_ctx 的 side 存 up/down,
                                 // 直接比较 "Yes"=="up" 恒 false → 买入资产永远找不到 → Buy 静默丢弃(hongmeng 0 成交根因)。
                                 let asset_dir = if direction == "Yes" { "up" } else { "down" };
@@ -1486,16 +1624,61 @@ async fn main() -> Result<()> {
                                         .map(|(aid, _)| aid.clone())
                                 };
                                 let Some(buy_asset) = buy_asset else { continue; };
-                                let entry_price = if direction == "Yes" { yes_prob } else { 1.0 - yes_prob };
-                                match hm_pb.place_buy_stake(&buy_asset, &cond, bet, entry_price, 1e9).await {
-                                    Ok(f) => {
-                                        let _ = store.insert_hongmeng_trade(now, &w.underlying, marker, direction,
-                                            f.price, bet, f.size, w.end_ts, &cond);
-                                        hm_trig.insert(combo);
-                                        tracing::info!("hongmeng {marker} BUY {direction} {:.2}sh@{:.3} ${bet:.2} end={} (thr={threshold:.3} yes={yes_prob:.3})",
-                                            f.size, f.price, w.end_ts);
+                                // 限价单(2026-08-11,绕市价单 $1 下限):只买当前 book 事件的资产
+                                // (side==asset_dir),才能用其 best_ask 作限价;反方向由另一侧 per-side
+                                // 评估处理(hm_eval_min 含 side)。
+                                if side != asset_dir { continue; }
+                                // 股数:GTC 挂单固定 shares 股(GTC 最小 5 股,max_bet 会把它压到
+                                // <5 股被 CLOB 拒);FOK 可成交路径按 USDC 上限 min(shares, max_bet/ask)。
+                                let sh = if cfg.hongmeng.order_mode == "gtc" {
+                                    hm_shares
+                                } else if hm_max_bet > 0.0 && ask > 0.0 {
+                                    (hm_shares).min(hm_max_bet / ask)
+                                } else { hm_shares };
+                                if sh < 1.0 { continue; }
+                                if cfg.hongmeng.order_mode == "gtc" {
+                                    // GTC 挂单限价(2026-08-11 方案 B):限价 = 信号入场价(中间价,低于 ask)
+                                    // → 挂盘口,等价格跌到限价成交。最小 5 股不限金额(市价/可成交单才卡 $1)。
+                                    // 成交 → 记持仓;挂单 → 记 pending OPEN + order_id(结算前核对 executor,
+                                    // 未成交取消,防幻影结算)。本窗口已尝试(hm_trig,不重复下单)。
+                                    let limit = if direction == "Yes" { yes_prob } else { 1.0 - yes_prob };
+                                    match hm_pb.place_buy_gtc(&buy_asset, &cond, sh, limit).await {
+                                        Ok(GtcResult::Filled(f)) => {
+                                            let cost = f.size * f.price;
+                                            let _ = store.insert_hongmeng_trade(now, &w.underlying, marker, direction,
+                                                f.price, cost, f.size, w.end_ts, &cond, "");
+                                            hm_trig.insert(combo);
+                                            tracing::info!("hongmeng {marker} BUY {direction} {:.2}sh@{:.3} ${cost:.2} end={} (thr={threshold:.3} yes={yes_prob:.3})",
+                                                f.size, f.price, w.end_ts);
+                                        }
+                                        Ok(GtcResult::Live { order_id, shares, price }) => {
+                                            let bet = shares * price;
+                                            let _ = store.insert_hongmeng_trade(now, &w.underlying, marker, direction,
+                                                price, bet, shares, w.end_ts, &cond, &order_id);
+                                            hm_trig.insert(combo);
+                                            tracing::info!("hongmeng {marker} PENDING {direction} {:.2}sh@{:.3} (GTC resting) order={order_id} end={}",
+                                                shares, price, w.end_ts);
+                                        }
+                                        Err(e) => {
+                                            // 下单失败(CLOB 拒绝等):标记本窗口已尝试,避免每分钟重试刷屏
+                                            // (executor tracker 对同 condition 已记 FAILED → 重试也 409)。
+                                            hm_trig.insert(combo);
+                                            tracing::warn!("hongmeng {marker} buy failed: {e}");
+                                        }
                                     }
-                                    Err(e) => tracing::warn!("hongmeng {marker} buy failed: {e}"),
+                                } else {
+                                    // 现有 FOK 可成交限价单路径(卡 $1 下限;保持不变)。
+                                    match hm_pb.place_buy_limit(&buy_asset, &cond, sh, ask).await {
+                                        Ok(f) => {
+                                            let cost = f.size * f.price;
+                                            let _ = store.insert_hongmeng_trade(now, &w.underlying, marker, direction,
+                                                f.price, cost, f.size, w.end_ts, &cond, "");
+                                            hm_trig.insert(combo);
+                                            tracing::info!("hongmeng {marker} BUY {direction} {:.2}sh@{:.3} ${cost:.2} end={} (thr={threshold:.3} yes={yes_prob:.3})",
+                                                f.size, f.price, w.end_ts);
+                                        }
+                                        Err(e) => tracing::warn!("hongmeng {marker} buy failed: {e}"),
+                                    }
                                 }
                             }
                         }
@@ -1540,18 +1723,16 @@ async fn main() -> Result<()> {
                                     let combo_ds = (w.end_ts, w.underlying.clone(), dmarker.to_string());
                                     if ask > 0.0 && ask <= sd_cfg.max_ask
                                        && !cmd_trig.contains(&combo_ds) && trading_enabled
+                                       && risk_gate!(now)
                                     {
                                         sd_buy_down(&mut pb, &mut store, now, &asset_id, &cond, &w.underlying,
                                                     w.minutes, ask, book.cum_bid_depth, book.cum_ask_depth,
                                                     book.best_ask_size, w.end_ts, dmarker, shares, &side,
                                                     &mut cmd_trig, &mut bought, ds).await;
                                     } else if ask > sd_cfg.max_ask {
-                                        let _ = Store::record_signal_conn(
-                                            &store.conn, now, &cond, &asset_id, dmarker,
-                                            ask, book.cum_bid_depth, book.cum_ask_depth,
-                                            "DSD_SKIP", &format!("down ask={:.3}>max_ask(未深跌)", ask),
-                                            &w.underlying, w.minutes,
-                                        );
+                                        log_sig_once!(w, now, cond, asset_id, dmarker, dmarker, "DSD_SKIP",
+                                            &format!("down ask={:.3}>max_ask(未深跌)", ask),
+                                            ask, book.cum_bid_depth, book.cum_ask_depth);
                                     }
                                 }
                                 // ── 策略 D:连胜中断 countdown>0 → 买 reverse marker(reverse_enabled 关)──
@@ -1560,19 +1741,17 @@ async fn main() -> Result<()> {
                                     let combo_d = (w.end_ts, w.underlying.clone(), rmarker.to_string());
                                     if ask > 0.0 && ask <= sd_cfg.max_ask
                                        && !cmd_trig.contains(&combo_d) && trading_enabled
+                                       && risk_gate!(now)
                                     {
                                         sd_buy_down(&mut pb, &mut store, now, &asset_id, &cond, &w.underlying,
                                                     w.minutes, ask, book.cum_bid_depth, book.cum_ask_depth,
                                                     book.best_ask_size, w.end_ts, rmarker, shares, &side,
                                                     &mut cmd_trig, &mut bought, active as u32).await;
                                     } else if ask > sd_cfg.max_ask {
-                                        // 窗口激活但 down 未跌入深跌区 → 记 skip(诊断用,限频避免刷屏)。
-                                        let _ = Store::record_signal_conn(
-                                            &store.conn, now, &cond, &asset_id, rmarker,
-                                            ask, book.cum_bid_depth, book.cum_ask_depth,
-                                            "CMD_SKIP", &format!("down ask={:.3}>max_ask(未深跌)", ask),
-                                            &w.underlying, w.minutes,
-                                        );
+                                        // 窗口激活但 down 未跌入深跌区 → 记 skip(诊断用,窗口级节流)。
+                                        log_sig_once!(w, now, cond, asset_id, rmarker, rmarker, "CMD_SKIP",
+                                            &format!("down ask={:.3}>max_ask(未深跌)", ask),
+                                            ask, book.cum_bid_depth, book.cum_ask_depth);
                                     }
                                 }
                             }
@@ -1594,7 +1773,7 @@ async fn main() -> Result<()> {
                                     let rmin = down_running_min.entry(asset_id.clone()).or_insert(ask);
                                     if ask < *rmin { *rmin = ask; }
                                     let combo_d = (w.end_ts, w.underlying.clone(), dm.to_string());
-                                    if ask >= *rmin + cb.revert && !cmd_trig.contains(&combo_d) {
+                                    if ask >= *rmin + cb.revert && !cmd_trig.contains(&combo_d) && risk_gate!(now) {
                                         if let Some(shares) = comeback::shares_for_usdc(stake_usdc, ask) {
                                             sd_buy_down(&mut pb, &mut store, now, &asset_id, &cond,
                                                 &w.underlying, w.minutes, ask, book.cum_bid_depth,
@@ -1602,12 +1781,9 @@ async fn main() -> Result<()> {
                                                 dm, shares, &side, &mut cmd_trig, &mut bought, 1).await;
                                         }
                                     } else if ask < *rmin + cb.revert {
-                                        let _ = Store::record_signal_conn(
-                                            &store.conn, now, &cond, &asset_id, dm,
-                                            ask, book.cum_bid_depth, book.cum_ask_depth,
-                                            "CD_SKIP", &format!("down拐点未确认 min={:.3}", rmin),
-                                            &w.underlying, w.minutes,
-                                        );
+                                        log_sig_once!(w, now, cond, asset_id, dm, dm, "CD_SKIP",
+                                            &format!("down拐点未确认 min={:.3}", rmin),
+                                            ask, book.cum_bid_depth, book.cum_ask_depth);
                                     }
                                 }
                             }
@@ -1673,43 +1849,36 @@ async fn main() -> Result<()> {
                         match o {
                             matrix::MatrixOutcome::Skip { reason, .. } => {
                                 let decision = format!("{}_SKIP", marker);
-                                let _ = Store::record_signal_conn(
-                                    &store.conn, now, &cond, &asset_id, &format!("{}_T?", marker),
-                                    ask, book.cum_bid_depth, book.cum_ask_depth,
-                                    &decision, reason, &w.underlying, w.minutes,
-                                );
+                                log_sig_once!(w, now, cond, asset_id, marker, &format!("{}_T?", marker),
+                                    &decision, &reason, ask, book.cum_bid_depth, book.cum_ask_depth);
                             }
                             matrix::MatrixOutcome::Trade(act) => {
+                                // 风控门:日停/冷却触发时跳过该路新开仓(继续评估其余路)。
+                                if !risk_gate!(now) { continue; }
                                 // Chainlink 方向门: comeback 买 up,Chainlink 也应涨。
                                 // 方向矛盾或无数据 → 跳过(fail-closed)。
                                 if !cl_dir_ok {
-                                    let _ = Store::record_signal_conn(
-                                        &store.conn, now, &cond, &asset_id, &format!("{}_T{}", act.marker, act.tier),
-                                        ask, book.cum_bid_depth, book.cum_ask_depth,
+                                    log_sig_once!(w, now, cond, asset_id, act.marker,
+                                        &format!("{}_T{}", act.marker, act.tier),
                                         &format!("{}_SKIP", act.marker), "chainlink方向矛盾/无数据",
-                                        &w.underlying, w.minutes,
-                                    );
+                                        ask, book.cum_bid_depth, book.cum_ask_depth);
                                     continue;
                                 }
                                 // 拐点门:跌破阈值但未触底回升 → 不买,记 pending 等下个 book 事件。
                                 if !bottom_confirmed {
-                                    let _ = Store::record_signal_conn(
-                                        &store.conn, now, &cond, &asset_id, &format!("{}_T{}", act.marker, act.tier),
-                                        ask, book.cum_bid_depth, book.cum_ask_depth,
+                                    log_sig_once!(w, now, cond, asset_id, act.marker,
+                                        &format!("{}_T{}", act.marker, act.tier),
                                         &format!("{}_PEND", act.marker),
                                         &format!("等触底回升(min={:.3} now={:.3})", running_min.get(&asset_id).copied().unwrap_or(ask), ask),
-                                        &w.underlying, w.minutes,
-                                    );
+                                        ask, book.cum_bid_depth, book.cum_ask_depth);
                                     continue;
                                 }
                                 // fail-closed(P0-03): 会话恢复不一致时不开新仓。
                                 if !trading_enabled {
-                                    let _ = Store::record_signal_conn(
-                                        &store.conn, now, &cond, &asset_id, &format!("{}_T{}", act.marker, act.tier),
-                                        ask, book.cum_bid_depth, book.cum_ask_depth,
+                                    log_sig_once!(w, now, cond, asset_id, act.marker,
+                                        &format!("{}_T{}", act.marker, act.tier),
                                         &format!("{}_SKIP", act.marker), "trading_disabled",
-                                        &w.underlying, w.minutes,
-                                    );
+                                        ask, book.cum_bid_depth, book.cum_ask_depth);
                                     continue;
                                 }
                                 // 下单:Usdc → place_buy_stake(USDC 语义);Shares → place_buy(份数)。
@@ -1730,12 +1899,10 @@ async fn main() -> Result<()> {
                                     Ok(f) => f,
                                     Err(e) => {
                                         tracing::warn!("comeback {} place_buy failed: {e}", act.marker);
-                                        let _ = Store::record_signal_conn(
-                                            &store.conn, now, &cond, &asset_id, &format!("{}_T{}", act.marker, act.tier),
-                                            ask, book.cum_bid_depth, book.cum_ask_depth,
+                                        log_sig_once!(w, now, cond, asset_id, act.marker,
+                                            &format!("{}_T{}", act.marker, act.tier),
                                             &format!("{}_SKIP", act.marker), "place_buy失败",
-                                            &w.underlying, w.minutes,
-                                        );
+                                            ask, book.cum_bid_depth, book.cum_ask_depth);
                                         continue;
                                     }
                                 };
@@ -1755,12 +1922,10 @@ async fn main() -> Result<()> {
                                         "comeback {} 撤单 {u} {sh:.2}sh@{p:.3} ${c:.3} ({why})",
                                         act.marker, u = w.underlying, sh = f.size, p = f.price, c = f.size * f.price,
                                     );
-                                    let _ = Store::record_signal_conn(
-                                        &store.conn, now, &cond, &asset_id, &format!("{}_T{}", act.marker, act.tier),
-                                        f.price, book.cum_bid_depth, book.cum_ask_depth,
+                                    log_sig_once!(w, now, cond, asset_id, act.marker,
+                                        &format!("{}_T{}", act.marker, act.tier),
                                         &format!("{}_SKIP", act.marker), &why,
-                                        &w.underlying, w.minutes,
-                                    );
+                                        f.price, book.cum_bid_depth, book.cum_ask_depth);
                                     continue;
                                 }
                                 let marker_tier = format!("{}_T{}", act.marker, act.tier);
@@ -2037,14 +2202,30 @@ async fn main() -> Result<()> {
                         ) {
                             tracing::warn!("hongmeng period insert failed {} end={}: {e}", w.underlying, w.end_ts);
                         } else {
+                            // 结算前核对 GTC 挂单:未成交 → 取消 + CANCELLED,防幻影结算。
+                            if let Err(e) = reconcile_hongmeng_pending(&mut store, &mut hm_pb, w.end_ts, &w.underlying).await {
+                                tracing::warn!("hongmeng reconcile pending {} end={} failed: {e}", w.underlying, w.end_ts);
+                            }
                             match store.settle_hongmeng_window(w.end_ts, &w.underlying, winner_side) {
                                 Ok((n, realized)) => {
                                     // CRITICAL-FIX:赢单必须回补 hm_pb.cash(否则只扣不增,资金单调枯竭)。
                                     hm_pb.set_cash(hm_pb.cash() + realized);
                                     if n > 0 {
+                                        // live-only 记账(与 comeback settle 同口径):paper 不记 risk_a,
+                                        // 只实盘 hongmeng 的 realized 合并进日停。先算后写,写库成功才 mutate。
+                                        if hm_pb.is_live() {
+                                            let (rday, rpnl, rcool) = risk_mirror(&risk_a, &cfg.strategy, now, realized);
+                                            if store.save_risk(rday, rpnl, rcool).is_ok() {
+                                                risk_a.day = rday;
+                                                risk_a.daily_pnl = rpnl;
+                                                risk_a.cooldown_until = rcool;
+                                            } else {
+                                                tracing::warn!("hongmeng risk save failed; memory not mutated");
+                                            }
+                                        }
                                         tracing::info!(
-                                            "hongmeng settle {} end={} winner={} settled={n} realized={realized:.2} cash={:.2}",
-                                            w.underlying, w.end_ts, winner_side, hm_pb.cash(),
+                                            "hongmeng settle {} end={} winner={} settled={n} realized={realized:.2} cash={:.2} daily_pnl={:.2}",
+                                            w.underlying, w.end_ts, winner_side, hm_pb.cash(), risk_a.daily_pnl,
                                         );
                                     }
                                 }
@@ -2061,7 +2242,9 @@ async fn main() -> Result<()> {
                             tracing::warn!("hongmeng threshold update failed {}: {e}", w.underlying);
                         }
                         hm_ctx.remove(&(w.end_ts, w.underlying.clone()));
-                        hm_eval_min.remove(&(w.end_ts, w.underlying.clone()));
+                        // eval 键含 side:窗口结算时清掉 up/down 两个方向。
+                        hm_eval_min.remove(&(w.end_ts, w.underlying.clone(), "up".into()));
+                        hm_eval_min.remove(&(w.end_ts, w.underlying.clone(), "down".into()));
                         tracing::info!("hongmeng settle {} end={} winner={} wmp={:.3} streak={}",
                             w.underlying, w.end_ts, winner_side, winner_min_prob, new_count);
                     }
@@ -2127,16 +2310,12 @@ async fn main() -> Result<()> {
                             }
                         }
                         // risk 镜像(纯计算,对齐 settle_orphan_commit:day 跨日重置/daily_pnl 累加/亏损冷却)。
-                        let day = now / 86400;
-                        let day_reset = day != risk_a.day;
-                        let rday = if day_reset { day } else { risk_a.day };
-                        let rpnl = if day_reset { pnl } else { risk_a.daily_pnl + pnl };
-                        let rcool = if pnl < 0.0 {
-                            now + cfg.strategy.cooldown_after_loss as i64 * 300
-                        } else { risk_a.cooldown_until };
+                        // live-only:paper 引擎(pb 非 sidecar)不记 risk_a,避免污染实盘日停门。
+                        let live = pb.is_live();
+                        let (rday, rpnl, rcool) = risk_mirror(&risk_a, &cfg.strategy, now, pnl);
                         let write_res = store.transaction(|conn| {
                             Store::record_pnl_conn(conn, now, pnl, equity_after, strat)?;
-                            Store::save_risk_conn(conn, rday, rpnl, rcool)?;
+                            if live { Store::save_risk_conn(conn, rday, rpnl, rcool)?; }
                             let (cond, w, _side) = asset_to_ctx.get(asset_id).ok_or_else(|| {
                                 anyhow::anyhow!("settle {asset_id} [{tag}]: no ctx")
                             })?;
@@ -2152,9 +2331,11 @@ async fn main() -> Result<()> {
                         if write_res.is_ok() {
                             // 事务提交成功 → 现在 mutate 内存(现金 + risk),与持久化快照一致。
                             pb.set_cash(equity_after);
-                            risk_a.day = rday;
-                            risk_a.daily_pnl = rpnl;
-                            risk_a.cooldown_until = rcool;
+                            if live {
+                                risk_a.day = rday;
+                                risk_a.daily_pnl = rpnl;
+                                risk_a.cooldown_until = rcool;
+                            }
                             let _ = risk_b;
                             if let Some(cond) = cond_for_redeem {
                                 if pb.is_live() {
@@ -2633,7 +2814,8 @@ mod tests {
         store.create_python_tables().unwrap();
         let mut risk_a = RiskState::new();
         let mut risk_b = RiskState::new();
-        let mut pb = AnyBroker::Paper(PaperBroker { cash: 10000.0 });
+        // live-only 记账:用 sidecar broker(is_live=true)才能触发 risk_a 记录。
+        let mut pb = AnyBroker::from_mode("sidecar", "http://127.0.0.1:1", "FOK", 10_000.0);
         let op = test_orphan();
         // WON:现金 credit = size(赎回价值),realized = size*(1-price) = 10。
         let res = settle_orphan_commit(&mut store, &mut risk_a, &mut risk_b, &mut pb, &test_strategy(), 800,
@@ -2643,6 +2825,22 @@ mod tests {
         assert!((risk_a.daily_pnl - 10.0).abs() < 1e-9, "risk_a daily_pnl applied after write");
         // 位置已关掉(无 OPEN 行)→ 重启恢复不重复入账(无双记)。
         assert!(store.load_open_positions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn settle_orphan_commit_paper_does_not_record_risk() {
+        // live-only(2026-08-11):paper 引擎结算不记 risk_a,避免 paper 盈亏污染实盘日停门。
+        let mut store = Store::open(":memory:").unwrap();
+        store.create_python_tables().unwrap();
+        let mut risk_a = RiskState::new();
+        let mut risk_b = RiskState::new();
+        let mut pb = AnyBroker::from_mode("paper", "http://127.0.0.1:1", "FOK", 10_000.0);
+        let op = test_orphan();
+        let res = settle_orphan_commit(&mut store, &mut risk_a, &mut risk_b, &mut pb, &test_strategy(), 800,
+                                       &op, "WON", "orphan-recovered", 100.0, 10.0);
+        assert!(res.is_ok());
+        assert!((pb.cash() - 10100.0).abs() < 1e-9, "cash credited regardless of mode");
+        assert_eq!(risk_a.daily_pnl, 0.0, "paper must NOT record into risk_a");
     }
 
     // Minor 3: 写库失败(缺失表 → 事务首写报错整体回滚)→ 现金不记、risk 不动,
@@ -2661,6 +2859,37 @@ mod tests {
         assert_eq!(pb.cash(), 10000.0, "cash must NOT be credited on failed write");
         assert_eq!(risk_a.daily_pnl, 0.0, "risk_a must not be mutated on failed write");
         assert_eq!(risk_a.cooldown_until, 0);
+    }
+
+    #[test]
+    fn risk_mirror_accumulates_losses_and_resets_on_day_boundary() {
+        let cfg = test_strategy();
+        let mut rs = RiskState::new();
+        // 同日内累计
+        let (d1, p1, _) = risk_mirror(&rs, &cfg, 1000, 5.0);
+        assert_eq!(d1, 0); assert_eq!(p1, 5.0);
+        rs.day = d1; rs.daily_pnl = p1;
+        let (_, p2, _) = risk_mirror(&rs, &cfg, 2000, -3.0);
+        assert_eq!(p2, 2.0);
+        rs.daily_pnl = p2;
+        // 亏损触发冷却(cooldown_after_loss=1 → +300s)
+        let (_, p3, c3) = risk_mirror(&rs, &cfg, 2000, -8.0);
+        assert_eq!(p3, -6.0);
+        assert_eq!(c3, 2300);
+        rs.daily_pnl = p3; rs.cooldown_until = c3;
+        // 跨日:daily_pnl 重置为 realized
+        let (d4, p4, _) = risk_mirror(&rs, &cfg, 86_401, -50.0);
+        assert_eq!(d4, 1);
+        assert_eq!(p4, -50.0);
+    }
+
+    #[test]
+    fn risk_mirror_win_does_not_trigger_cooldown() {
+        let cfg = test_strategy();
+        let rs = RiskState::new();
+        let (_, p, c) = risk_mirror(&rs, &cfg, 100, 10.0);
+        assert_eq!(p, 10.0);
+        assert_eq!(c, 0, "赢单不应触发冷却");
     }
 
     // 回归:CD(down comeback)持仓走 settle_orphan_commit 必须关闭 side=CDXR 的 OPEN 行,

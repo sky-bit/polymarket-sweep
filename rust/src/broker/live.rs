@@ -1,4 +1,4 @@
-use super::Fill;
+use super::{Fill, GtcResult, OrderStatus};
 use anyhow::{anyhow, Result};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -69,6 +69,110 @@ impl SidecarBroker {
             return Err(anyhow!("insufficient local cash pre-check: want {stake_usdc:.2} have {:.2}", self.cash));
         }
         self.place_buy(asset, condition_id, stake_usdc, price).await
+    }
+
+    /// 限价买入(2026-08-11,hongmeng 用):`size` = **股数**,`price` = 限价,FOK。
+    /// Polymarket 市价单最小 $1、**限价单最小 1 股** → 5 股 @ 低价($0.2x)能过。
+    /// FOK:盘口价 ≥ 限价且深度足才成交,否则取消(不产生不可见仓位)。
+    /// 返回 Fill.size = 成交股数,price = 成交均价。
+    pub async fn place_buy_limit(&mut self, asset: &str, condition_id: &str,
+                                 shares: f64, price: f64) -> Result<Fill> {
+        let body = serde_json::json!({
+            "condition_id": condition_id,
+            "token_id": asset,
+            "size": shares,
+            "price": price,
+            "tif": self.tif,
+            "market": false,
+            "entry_ts": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64,
+        });
+        let resp = self.client.post(format!("{}/order", self.url)).json(&body).send().await
+            .map_err(|e| anyhow!("sidecar unreachable: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("sidecar rejected order: HTTP {}", resp.status()));
+        }
+        let v: serde_json::Value = resp.json().await.map_err(|e| anyhow!("bad sidecar json: {e}"))?;
+        let status = v["status"].as_str().unwrap_or("").to_string();
+        let filled = v["filled_size"].as_f64().unwrap_or(0.0);
+        if status != "FILLED" || filled <= 0.0 {
+            return Err(anyhow!("order not filled: status={status}"));
+        }
+        let avg = v["avg_price"].as_f64().unwrap_or(price);
+        let cost = filled * avg;
+        if cost > self.cash + 1e-9 {
+            return Err(anyhow!("insufficient local cash: need {cost:.2} have {:.2}", self.cash));
+        }
+        self.cash -= cost;
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        Ok(Fill { asset: asset.into(), size: filled, price: avg, ts })
+    }
+
+    /// GTC 挂单限价买入(2026-08-11):size=股数,price=限价,tif=GTC。最小 5 股不限金额。
+    /// 立即成交 → Filled;盘口价已高于限价(ask 上移)→ 挂单未成交 → Live(返回 order_id,
+    /// 引擎应立即 cancel,避免不可见仓位)。FOK/FAK 才是可成交单($1 下限)。
+    pub async fn place_buy_gtc(&mut self, asset: &str, condition_id: &str,
+                               shares: f64, price: f64) -> Result<GtcResult> {
+        let body = serde_json::json!({
+            "condition_id": condition_id,
+            "token_id": asset,
+            "size": shares,
+            "price": price,
+            "tif": "GTC",
+            "market": false,
+            "entry_ts": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64,
+        });
+        let resp = self.client.post(format!("{}/order", self.url)).json(&body).send().await
+            .map_err(|e| anyhow!("sidecar unreachable: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("sidecar rejected order: HTTP {}", resp.status()));
+        }
+        let v: serde_json::Value = resp.json().await.map_err(|e| anyhow!("bad sidecar json: {e}"))?;
+        let status = v["status"].as_str().unwrap_or("").to_string();
+        let filled = v["filled_size"].as_f64().unwrap_or(0.0);
+        if status == "FILLED" && filled > 0.0 {
+            let avg = v["avg_price"].as_f64().unwrap_or(price);
+            let cost = filled * avg;
+            if cost > self.cash + 1e-9 {
+                return Err(anyhow!("insufficient local cash: need {cost:.2} have {:.2}", self.cash));
+            }
+            self.cash -= cost;
+            let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+            return Ok(GtcResult::Filled(Fill { asset: asset.into(), size: filled, price: avg, ts }));
+        }
+        // 挂单状态:executor tracker 用 OPEN(状态机合法);兼容 LIVE。
+        if status == "OPEN" || status == "LIVE" {
+            let order_id = v["order_id"].as_str().unwrap_or("").to_string();
+            return Ok(GtcResult::Live { order_id, shares, price });
+        }
+        Err(anyhow!("order not filled/not resting: status={status}"))
+    }
+
+    /// 取消挂单(GTC 未成交时调用,防不可见仓位)。cancel 失败仅告警(executor 对账兜底)。
+    pub async fn cancel_order(&mut self, order_id: &str) -> Result<()> {
+        let resp = self.client.post(format!("{}/cancel/{}", self.url, order_id)).send().await
+            .map_err(|e| anyhow!("cancel request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("cancel rejected: HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// 查询挂单状态(结算前核对 GTC 是否真实成交)。404 → None(视作未成交)。
+    pub async fn get_order_status(&self, order_id: &str) -> Result<Option<OrderStatus>> {
+        let resp = self.client.get(format!("{}/order/{}", self.url, order_id)).send().await
+            .map_err(|e| anyhow!("order status request failed: {e}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(anyhow!("order status HTTP {}", resp.status()));
+        }
+        let v: serde_json::Value = resp.json().await.map_err(|e| anyhow!("bad order status json: {e}"))?;
+        Ok(Some(OrderStatus {
+            status: v["status"].as_str().unwrap_or("").to_string(),
+            filled_size: v["filled_size"].as_f64().unwrap_or(0.0),
+            avg_price: v["avg_price"].as_f64().unwrap_or(0.0),
+        }))
     }
 
     pub fn cash(&self) -> f64 { self.cash }
@@ -200,6 +304,65 @@ mod tests {
         // 无监听端口的地址 → connect 失败 → Err(fail-closed)。
         let mut b = SidecarBroker::new("http://127.0.0.1:1".into(), "FOK".into(), 1000.0);
         assert!(block_on(b.place_buy("t1", "c1", 100.0, 0.99)).is_err());
+    }
+
+    #[test]
+    fn place_buy_limit_posts_limit_order_and_returns_fill() {
+        // 限价单:size=股数(5),price=限价(0.045),market=false → 绕开市价单 $1 下限。
+        let addr = mini_server(
+            r#"{"order_id":"o1","status":"FILLED","filled_size":5.0,"avg_price":0.045}"#,
+        );
+        let mut b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
+        let f = block_on(b.place_buy_limit("t1", "c1", 5.0, 0.045)).unwrap();
+        assert_eq!(f.size, 5.0);
+        assert!((f.price - 0.045).abs() < 1e-9);
+        assert!((b.cash() - (1000.0 - 5.0 * 0.045)).abs() < 1e-9, "cost = 5sh × $0.045");
+    }
+
+    #[test]
+    fn place_buy_limit_not_filled_returns_err() {
+        // FOK 未成交(status != FILLED)→ Err,不产生不可见仓位。
+        let addr = mini_server(r#"{"order_id":"o1","status":"FAILED","filled_size":0.0,"avg_price":0.0}"#);
+        let mut b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
+        assert!(block_on(b.place_buy_limit("t1", "c1", 5.0, 0.045)).is_err());
+    }
+
+    #[test]
+    fn place_buy_gtc_filled_returns_fill() {
+        // GTC 限价单立即成交 → Filled,现金按成交股数×均价扣。
+        let addr = mini_server(
+            r#"{"order_id":"o1","status":"FILLED","filled_size":5.0,"avg_price":0.045}"#,
+        );
+        let mut b = SidecarBroker::new(format!("http://{}", addr), "GTC".into(), 1000.0);
+        let r = block_on(b.place_buy_gtc("t1", "c1", 5.0, 0.045)).unwrap();
+        match r {
+            GtcResult::Filled(f) => {
+                assert_eq!(f.size, 5.0);
+                assert!((b.cash() - (1000.0 - 5.0 * 0.045)).abs() < 1e-9);
+            }
+            GtcResult::Live { .. } => panic!("expected Filled"),
+        }
+    }
+
+    #[test]
+    fn place_buy_gtc_live_returns_order_id_for_cancel() {
+        // GTC 挂单未成交(status=LIVE)→ Live{order_id},引擎据此立即 cancel。
+        let addr = mini_server(r#"{"order_id":"o-live-1","status":"LIVE","filled_size":0.0,"avg_price":0.0}"#);
+        let mut b = SidecarBroker::new(format!("http://{}", addr), "GTC".into(), 1000.0);
+        match block_on(b.place_buy_gtc("t1", "c1", 5.0, 0.045)).unwrap() {
+            GtcResult::Live { order_id, shares, .. } => {
+                assert_eq!(order_id, "o-live-1");
+                assert_eq!(shares, 5.0);
+            }
+            GtcResult::Filled(_) => panic!("expected Live"),
+        }
+    }
+
+    #[test]
+    fn cancel_order_posts_to_sidecar() {
+        let addr = mini_server(r#"{"status":"CANCELLED"}"#);
+        let mut b = SidecarBroker::new(format!("http://{}", addr), "GTC".into(), 1000.0);
+        assert!(block_on(b.cancel_order("o-live-1")).is_ok());
     }
 
     #[test]
