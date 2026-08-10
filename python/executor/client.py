@@ -235,6 +235,29 @@ class Executor:
             raise OrderRejected(str(exc)) from exc
         return self._normalize(resp)
 
+    def place_sell(self, token_id: str, size: float, price: float, tif: str = "FOK") -> dict:
+        """卖出持仓(2026-08-11,中途止盈用):size=股数,price=限价(取当前 bid,FOK 市价化成交)。
+        Side.SELL。返回 {"order_id","status","filled_size","avg_price"};零成交 → 非 FILLED。"""
+        from py_clob_client_v2 import OrderArgs, OrderType, Side, PartialCreateOrderOptions
+        from py_clob_client_v2.exceptions import PolyException
+        tick = self._tick(token_id)
+        q_price = quantize_price(price, tick)
+        q_size = quantize_size(size)
+        if q_size <= 0 or q_price <= 0:
+            raise OrderRejected(f"non-positive sell: size={q_size} price={q_price}")
+        order_type = OrderType.FOK if tif == "FOK" else OrderType.FAK
+        try:
+            resp = self.client.create_and_post_order(
+                order_args=OrderArgs(token_id=token_id, price=float(q_price), size=float(q_size), side=Side.SELL),
+                options=PartialCreateOrderOptions(tick_size=tick, neg_risk=self._neg(token_id)),
+                order_type=order_type,
+            )
+        except OrderRejected:
+            raise
+        except PolyException as exc:
+            raise OrderRejected(str(exc)) from exc
+        return self._normalize(resp)
+
     def cancel(self, order_id: str) -> dict:
         from py_clob_client_v2 import OrderPayload
         return self.client.cancel_order(OrderPayload(orderID=order_id))

@@ -105,6 +105,8 @@ trend_hedge_ratio = 0.1
 # order_mode="gtc":GTC 挂单限价单(最小 5 股不限金额;市价/FOK 单才卡 $1)。引擎下当前
 # ask 限价 + 深度守卫,挂单未成交立即取消(不留不可见仓位)。"fok"=现有可成交限价。
 # 日停 daily_stop=10(见 [strategy]);risk_a 只记 live 引擎盈亏,次日跨日重置。
+# 中途止盈(2026-08-11):持仓 token 当前 bid ≥0.40 且不在窗口最后60s → 市价卖出锁利。
+# 数据(298笔实际单 5股模拟):持有 -$1.56 vs 0.40止盈 +$317(+$1.07/笔)。方向动态(Yes/No 都适用)。
 enabled = true
 mode = "sidecar"
 shares = 5
@@ -112,3 +114,5 @@ max_bet_usdc = 0.5
 strategies = ["RLD"]
 underlyings = ["eth", "btc"]
 order_mode = "gtc"
+take_profit_usdc = 0.40
+take_profit_last_s = 60

@@ -1,7 +1,7 @@
 pub mod live;
 pub mod paper;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use crate::broker::{live::SidecarBroker, paper::PaperBroker};
 
 pub struct Fill {
@@ -35,6 +35,16 @@ pub struct OrderStatus {
     pub status: String,   // FILLED / LIVE / CANCELLED / FAILED
     pub filled_size: f64,
     pub avg_price: f64,
+}
+
+/// 真实持仓信息(2026-08-11,中途止盈用):condition_id 对应的持仓 token 当前价/成本/股数。
+#[derive(Debug, Clone)]
+pub struct PositionInfo {
+    pub condition_id: String,
+    pub asset: String,     // 持仓 token(clob token_id)
+    pub cur_price: f64,    // 当前市场价(止盈触发参考)
+    pub avg_price: f64,    // 平均成本价
+    pub size: f64,         // 持仓股数
 }
 
 impl AnyBroker {
@@ -113,6 +123,24 @@ impl AnyBroker {
         match self {
             AnyBroker::Paper(_) => Ok(None),
             AnyBroker::Sidecar(s) => s.get_order_status(order_id).await,
+        }
+    }
+
+    /// 卖出持仓(2026-08-11,中途止盈):size=股数,price=限价(FOK 市价化)。
+    /// Paper 无真实持仓,禁止卖出(止盈检查有 is_live() 门,paper 永不调用;防误用)。
+    pub async fn place_sell(&mut self, asset: &str, condition_id: &str,
+                            shares: f64, price: f64) -> Result<Fill> {
+        match self {
+            AnyBroker::Paper(_) => Err(anyhow!("paper 无持仓,禁止卖出(place_sell 仅 live 用)")),
+            AnyBroker::Sidecar(s) => s.place_sell(asset, condition_id, shares, price).await,
+        }
+    }
+
+    /// 拉取真实持仓(止盈触发 + 挂单成交检测用)。Paper → 空。
+    pub async fn get_positions(&self) -> Result<Vec<PositionInfo>> {
+        match self {
+            AnyBroker::Paper(_) => Ok(Vec::new()),
+            AnyBroker::Sidecar(s) => s.get_positions().await,
         }
     }
 

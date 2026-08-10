@@ -1683,6 +1683,52 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
+                    // 中途止盈(2026-08-11):当前 side 的 OPEN 持仓,已成交(executor /positions 有)且
+                    // 持有 token 的 bid ≥ take_profit_usdc(且不在窗口最后 take_profit_last_s 秒)
+                    // → 按 bid 市价卖出锁利。方向动态:up 侧查 Yes、down 侧查 No(基于持仓 token
+                    // 价格,不写死方向)。paper 无持仓 → no-op。所有 DB 错误仅告警(不退出引擎)。
+                    let tp = cfg.hongmeng.take_profit_usdc;
+                    if tp > 0.0 && hm_pb.is_live()
+                       && w.end_ts - now > cfg.hongmeng.take_profit_last_s
+                       && book.best_bid >= tp
+                    {
+                        let held_dir = if side == "up" { "Yes" } else { "No" };
+                        if let Ok(open_pos) = store.open_hongmeng_trades(w.end_ts, &w.underlying) {
+                            let mine: Vec<(i64, f64, String)> = open_pos.into_iter()
+                                .filter(|(_, _, d, _, _, _, _)| d == held_dir)
+                                .map(|(id, _, _, _, _, shares, cond)| (id, shares, cond))
+                                .collect();
+                            if !mine.is_empty() {
+                                if let Ok(positions) = hm_pb.get_positions().await {
+                                    for (id, shares, cond) in mine {
+                                        let Some(pos) = positions.iter().find(|p| p.condition_id == cond) else { continue };
+                                        match hm_pb.place_sell(&pos.asset, &cond, pos.size.min(shares), book.best_bid).await {
+                                            Ok(f) => {
+                                                let proceeds = f.size * f.price;
+                                                let cost = f.size * pos.avg_price;
+                                                // 成本:resting 挂单成交(有 order_id)broker 未扣,补扣;
+                                                // immediate 成交已扣,不再扣。
+                                                if store.trade_order_id(id).ok().flatten().is_some() {
+                                                    hm_pb.set_cash(hm_pb.cash() - cost);
+                                                }
+                                                let net = proceeds - cost;
+                                                if store.sold_hongmeng_trade(id, net).is_err() {
+                                                    tracing::warn!("hongmeng take-profit mark SOLD failed id={id}");
+                                                }
+                                                let (rday, rpnl, rcool) = risk_mirror(&risk_a, &cfg.strategy, now, net);
+                                                if store.save_risk(rday, rpnl, rcool).is_ok() {
+                                                    risk_a.day = rday; risk_a.daily_pnl = rpnl; risk_a.cooldown_until = rcool;
+                                                }
+                                                tracing::info!("hongmeng {held_dir} {} end={} TAKE-PROFIT {:.2}sh@{:.3} net=${net:.2} cost=${cost:.2}",
+                                                    w.underlying, w.end_ts, f.size, f.price);
+                                            }
+                                            Err(e) => tracing::warn!("hongmeng {held_dir} take-profit sell failed: {e}"),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     }
                 }
 

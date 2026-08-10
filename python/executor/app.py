@@ -124,6 +124,33 @@ def create_app(cfg: ExecutorConfig, tracker: OrderTracker,
             raise HTTPException(status_code=404, detail={"error": "not found"})
         return rec.__dict__
 
+    @app.post("/sell", status_code=201)
+    def sell(body: dict):
+        """卖出持仓(2026-08-11,hongmeng 中途止盈):size=股数,price=限价(取当前 bid)。
+        FOK 市价化:盘口价 ≤ 限价且深度足则立即成交,否则取消(不产生不可见仓位)。
+        卖出即减仓,无需 tracker 挂单跟踪(市场单即时成交/取消)。"""
+        try:
+            size = to_decimal(body.get("size"), "size")
+            price = to_decimal(body.get("price"), "price")
+        except NumericError as e:
+            _reject(str(e), 422)
+        token_id = body.get("token_id")
+        tif = body.get("tif", "FOK")
+        if not token_id:
+            _reject("token_id required", 422)
+        # 卖单名义 = size × price(防超量卖出)。
+        if float(size) * float(price) > cfg.max_order_usdc:
+            _reject(f"sell notional ${float(size)*float(price):.2f} exceeds cap ${cfg.max_order_usdc:.0f}", 400)
+        try:
+            filled = executor.place_sell(token_id, float(size), float(price), tif)
+        except OrderRejected as e:
+            _reject(str(e), 400)
+        except Exception as e:
+            _reject(f"sell failed: {e}", 502)
+        if filled["status"] != "FILLED" or filled["filled_size"] <= 0:
+            _reject(f"sell not filled: {filled}", 400)
+        return filled
+
     @app.post("/cancel/{order_id}")
     def cancel(order_id: str):
         rec = tracker.get(order_id)

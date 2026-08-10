@@ -321,17 +321,28 @@ pub struct Hongmeng {
     /// 挂单未成交立即取消(不留不可见仓位)。默认 fok 保持现有行为。
     #[serde(default = "default_hm_order_mode")]
     pub order_mode: String,
+    /// 中途止盈(2026-08-11):持仓 token 当前价 ≥ take_profit_usdc 时市价卖出锁利。
+    /// 方向动态:基于持仓 token 价格(Yes/No 都适用),不写死方向。0 = 关闭止盈。
+    #[serde(default = "default_hm_take_profit")]
+    pub take_profit_usdc: f64,
+    /// 窗口结束前 take_profit_last_s 秒内不止盈(避免卖在即将赢的尾盘拉升)。0 = 不限制。
+    #[serde(default = "default_hm_take_profit_last_s")]
+    pub take_profit_last_s: i64,
 }
 fn default_hm_enabled() -> bool { false }
 fn default_hm_mode() -> String { "paper".into() }
 fn default_hm_shares() -> f64 { 5.0 }
 fn default_hm_order_mode() -> String { "fok".into() }
+fn default_hm_take_profit() -> f64 { 0.0 }
+fn default_hm_take_profit_last_s() -> i64 { 60 }
 impl Default for Hongmeng {
     fn default() -> Self {
         Self {
             enabled: default_hm_enabled(), mode: default_hm_mode(), shares: default_hm_shares(),
             max_bet_usdc: 0.0, strategies: Vec::new(), underlyings: Vec::new(),
             order_mode: default_hm_order_mode(),
+            take_profit_usdc: default_hm_take_profit(),
+            take_profit_last_s: default_hm_take_profit_last_s(),
         }
     }
 }
@@ -478,6 +489,12 @@ impl Config {
         if hm.order_mode != "fok" && hm.order_mode != "gtc" {
             return Err(anyhow::anyhow!("hongmeng.order_mode={} 须为 'fok' 或 'gtc'", hm.order_mode));
         }
+        if hm.take_profit_usdc < 0.0 {
+            return Err(anyhow::anyhow!("hongmeng.take_profit_usdc={} 须 >= 0(0=关)", hm.take_profit_usdc));
+        }
+        if hm.take_profit_last_s < 0 {
+            return Err(anyhow::anyhow!("hongmeng.take_profit_last_s={} 须 >= 0", hm.take_profit_last_s));
+        }
         // [fourh] 模式合法性 + indicator 模式参数校验(EMA 周期/赔率/ATR 分档/上限/运行参数)。
         // 注意:mode 校验必须在 f.mode=="indicator" 条件**外**,否则非法 mode 静默通过
         // (既非 "trend" 也非 "indicator" → 引擎两个分支都不走,不交易也不报错)。
@@ -596,6 +613,40 @@ mode = "paper"
         assert_eq!(c.hongmeng.strategies, vec!["RLD"]);
         assert_eq!(c.hongmeng.underlyings, vec!["eth", "btc"]);
         assert!(c.validate().is_ok(), "daily_stop=10 应通过校验");
+    }
+
+    #[test]
+    fn parse_hongmeng_take_profit_config() {
+        // strategy.toml(2026-08-11):take_profit_usdc=0.40 take_profit_last_s=60
+        let c = Config::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../config/strategy.toml")).unwrap();
+        assert!((c.hongmeng.take_profit_usdc - 0.40).abs() < 1e-9);
+        assert_eq!(c.hongmeng.take_profit_last_s, 60);
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_negative_take_profit() {
+        let toml = r#"
+[market]
+underlyings = ["eth"]
+windows = ["5m"]
+[strategy]
+price_min = 0.99
+entry_window_s = 10
+max_size_per_window = 1.0
+daily_stop = 10.0
+cooldown_after_loss = 1
+only_5m = true
+[broker]
+mode = "paper"
+[hongmeng]
+enabled = true
+mode = "sidecar"
+shares = 5
+take_profit_usdc = -0.1
+"#;
+        let c: Config = toml::from_str(toml).unwrap();
+        assert!(c.validate().is_err(), "负数止盈价必须被拒绝");
     }
 
     #[test]

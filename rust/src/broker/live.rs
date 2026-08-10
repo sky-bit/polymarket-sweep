@@ -1,4 +1,4 @@
-use super::{Fill, GtcResult, OrderStatus};
+use super::{Fill, GtcResult, OrderStatus, PositionInfo};
 use anyhow::{anyhow, Result};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -173,6 +173,59 @@ impl SidecarBroker {
             filled_size: v["filled_size"].as_f64().unwrap_or(0.0),
             avg_price: v["avg_price"].as_f64().unwrap_or(0.0),
         }))
+    }
+
+    /// 卖出持仓(2026-08-11,中途止盈):size=股数,price=限价(当前 bid,FOK 市价化成交)。
+    /// 成交 → cash += 卖出所得;未成交/取消 → Err(fail-closed,仓位不动)。
+    pub async fn place_sell(&mut self, asset: &str, condition_id: &str,
+                            shares: f64, price: f64) -> Result<Fill> {
+        let body = serde_json::json!({
+            "condition_id": condition_id,
+            "token_id": asset,
+            "size": shares,
+            "price": price,
+            "tif": "FOK",
+            "entry_ts": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64,
+        });
+        let resp = self.client.post(format!("{}/sell", self.url)).json(&body).send().await
+            .map_err(|e| anyhow!("sidecar unreachable: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("sidecar rejected sell: HTTP {}", resp.status()));
+        }
+        let v: serde_json::Value = resp.json().await.map_err(|e| anyhow!("bad sidecar json: {e}"))?;
+        let status = v["status"].as_str().unwrap_or("").to_string();
+        let filled = v["filled_size"].as_f64().unwrap_or(0.0);
+        if status != "FILLED" || filled <= 0.0 {
+            return Err(anyhow!("sell not filled: status={status}"));
+        }
+        let avg = v["avg_price"].as_f64().unwrap_or(price);
+        self.cash += filled * avg;  // 卖出所得入账
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        Ok(Fill { asset: asset.into(), size: filled, price: avg, ts })
+    }
+
+    /// 拉取真实持仓(/positions):返回 condition_id → PositionInfo(curPrice/avgPrice/asset)。
+    /// 止盈触发 + 挂单成交检测用。请求失败 → Err(fail-closed,本次不触发止盈)。
+    pub async fn get_positions(&self) -> Result<Vec<PositionInfo>> {
+        let resp = self.client.get(format!("{}/positions", self.url)).send().await
+            .map_err(|e| anyhow!("positions request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("positions HTTP {}", resp.status()));
+        }
+        let v: serde_json::Value = resp.json().await.map_err(|e| anyhow!("bad positions json: {e}"))?;
+        let mut out = Vec::new();
+        if let Some(data) = v["data"].as_array() {
+            for p in data {
+                out.push(PositionInfo {
+                    condition_id: p["conditionId"].as_str().unwrap_or("").to_string(),
+                    asset: p["asset"].as_str().unwrap_or("").to_string(),
+                    cur_price: p["curPrice"].as_f64().unwrap_or(0.0),
+                    avg_price: p["avgPrice"].as_f64().unwrap_or(0.0),
+                    size: p["size"].as_f64().unwrap_or(0.0),
+                });
+            }
+        }
+        Ok(out)
     }
 
     pub fn cash(&self) -> f64 { self.cash }
@@ -363,6 +416,41 @@ mod tests {
         let addr = mini_server(r#"{"status":"CANCELLED"}"#);
         let mut b = SidecarBroker::new(format!("http://{}", addr), "GTC".into(), 1000.0);
         assert!(block_on(b.cancel_order("o-live-1")).is_ok());
+    }
+
+    #[test]
+    fn place_sell_fills_and_credits_cash() {
+        // 卖出持仓:成交 5 股 @ 0.40 → cash += 2.00。
+        let addr = mini_server(
+            r#"{"order_id":"s1","status":"FILLED","filled_size":5.0,"avg_price":0.40}"#,
+        );
+        let mut b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
+        let f = block_on(b.place_sell("t1", "c1", 5.0, 0.40)).unwrap();
+        assert_eq!(f.size, 5.0);
+        assert!((b.cash() - (1000.0 + 5.0 * 0.40)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn place_sell_not_filled_returns_err() {
+        // 卖单未成交(status != FILLED)→ Err,现金不变,仓位不动。
+        let addr = mini_server(r#"{"order_id":"s1","status":"FAILED","filled_size":0.0,"avg_price":0.0}"#);
+        let mut b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
+        assert!(block_on(b.place_sell("t1", "c1", 5.0, 0.40)).is_err());
+        assert!((b.cash() - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn get_positions_parses_condition_cur_price() {
+        let addr = mini_server(
+            r#"{"data":[{"conditionId":"c1","asset":"t1","size":5.0,"avgPrice":0.15,"curPrice":0.45},
+                      {"conditionId":"c2","asset":"t2","size":2.0,"avgPrice":0.2,"curPrice":0.1}]}"#,
+        );
+        let b = SidecarBroker::new(format!("http://{}", addr), "FOK".into(), 1000.0);
+        let ps = block_on(b.get_positions()).unwrap();
+        assert_eq!(ps.len(), 2);
+        assert_eq!(ps[0].condition_id, "c1");
+        assert!((ps[0].cur_price - 0.45).abs() < 1e-9);
+        assert!((ps[1].avg_price - 0.2).abs() < 1e-9);
     }
 
     #[test]

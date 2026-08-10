@@ -486,6 +486,25 @@ impl Store {
         Ok(())
     }
 
+    /// 中途止盈卖出(2026-08-11):标记 SOLD + 记净 PnL(卖出所得-成本)。结算时跳过 SOLD。
+    pub fn sold_hongmeng_trade(&self, id: i64, net_pnl: f64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE hongmeng_trades SET status='SOLD', pnl=?1 WHERE id=?2",
+            rusqlite::params![net_pnl, id],
+        )?;
+        Ok(())
+    }
+
+    /// 持仓的 order_id(止盈成本处理用:有 order_id=resting 挂单成交,成本未扣需补;
+    /// 空=立即成交,borker 已扣成本)。
+    pub fn trade_order_id(&self, id: i64) -> Result<Option<String>> {
+        let oid: Option<String> = self.conn.query_row(
+            "SELECT order_id FROM hongmeng_trades WHERE id=?1", [id],
+            |r| r.get(0),
+        ).unwrap_or(None);
+        Ok(oid.filter(|s| !s.is_empty()))
+    }
+
     /// 某窗口的 OPEN 红盟成交(结算用,恢复时也读)。
     pub fn open_hongmeng_trades(&self, window_end_ts: i64, underlying: &str) -> Result<Vec<(i64, String, String, f64, f64, f64, String)>> {
         let mut stmt = self.conn.prepare(
