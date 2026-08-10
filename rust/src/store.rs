@@ -528,6 +528,41 @@ impl Store {
         }
     }
 
+    /// 孤儿结算:过期且未结算的 T4/F4 成交(4h 引擎错过 MarketResolved 的窗口)。
+    /// 按 (window_end_ts, underlying) 分组,每笔 (condition_id, asset, marker, size, price, outcome)。
+    /// 未结算判定:signals 无该 (condition_id, asset) 的 WON/LOST/REFUND(结算会写这些)。
+    pub fn stale_fourh_fills(
+        &self,
+        cutoff: i64,
+    ) -> Result<Vec<(i64, String, Vec<(String, String, String, f64, f64, String)>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.window_end_ts, f.underlying, f.condition_id, f.asset, f.side, f.size, f.price, f.outcome
+             FROM sim_fills f
+             WHERE (f.side LIKE 'T4%' OR f.side LIKE 'F4%')
+               AND f.window_end_ts < ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM signals s
+                 WHERE s.condition_id = f.condition_id AND s.asset = f.asset
+                   AND s.decision IN ('WON','LOST','REFUND')
+               )
+             ORDER BY f.window_end_ts",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![cutoff], |r| Ok((
+            r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, String>(4)?,
+            r.get::<_, f64>(5)?, r.get::<_, f64>(6)?, r.get::<_, String>(7)?,
+        )))?;
+        let mut groups: HashMap<(i64, String), Vec<(String, String, String, f64, f64, String)>> = HashMap::new();
+        for row in rows {
+            let (we, u, cond, asset, marker, size, price, outcome) = row?;
+            groups.entry((we, u)).or_default().push((cond, asset, marker, size, price, outcome));
+        }
+        let mut out: Vec<(i64, String, Vec<(String, String, String, f64, f64, String)>)> =
+            groups.into_iter().map(|((we, u), v)| (we, u, v)).collect();
+        out.sort_by_key(|(we, _, _)| *we);
+        Ok(out)
+    }
+
     /// 孤儿结算回退:找不到 condition 时把 OPEN 成交标记 REFUND(pnl=0),退回成本(Σbet)。
     /// 返回 (笔数, 退回成本)——调用方须把成本回补 hm_pb.cash。
     pub fn refund_hongmeng_trades(&self, window_end_ts: i64, underlying: &str) -> Result<(usize, f64)> {
@@ -879,6 +914,39 @@ mod tests {
         assert!(store.open_hongmeng_trades(1000, "btc").unwrap().is_empty());
         // 未过期窗口不受影响。
         assert_eq!(store.open_hongmeng_trades(5000, "btc").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stale_fourh_fills_groups_expired_unsettled() {
+        let store = Store::open(":memory:").unwrap();
+        store.conn.execute_batch(TEST_SCHEMA).unwrap();
+        // signals 表(stale_fourh_fills 的 NOT EXISTS 子查询引用)。
+        store.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS signals (
+               ts INTEGER, condition_id TEXT, asset TEXT, side TEXT,
+               book_price REAL, chainlink_price REAL, reference_price REAL,
+               decision TEXT, reason TEXT, underlying TEXT, minutes INTEGER
+             );",
+        ).unwrap();
+        // 三个 T4 成交:过期未结算(c1)、过期已结算(c2,有 WON signal)、窗口未到(c3)。
+        let mk = |cond: &str, outcome: &str, we: i64| Fill {
+            ts: 1, condition_id: cond.into(), asset: format!("a{cond}"), side: "T4B".into(),
+            size: 2.0, price: 0.5, outcome: outcome.into(),
+            window_end_ts: we, underlying: "btc".into(), minutes: 240,
+        };
+        store.insert_fill(&mk("c1", "up", 1000)).unwrap();
+        store.insert_fill(&mk("c2", "down", 1000)).unwrap();
+        store.insert_fill(&mk("c3", "up", 5000)).unwrap();
+        // c2 已结算:signals 有 WON。
+        store.record_signal(2000, "c2", "ac2", "T4B", 0.5, 0.0, 0.0, "WON", "pnl=1.0", "btc", 240).unwrap();
+        // cutoff=2000:c1 入孤儿;c2 已结算排除;c3 窗口未到排除。
+        let stale = store.stale_fourh_fills(2000).unwrap();
+        assert_eq!(stale.len(), 1);
+        let (we, u, fills) = &stale[0];
+        assert_eq!(*we, 1000);
+        assert_eq!(u, "btc");
+        assert_eq!(fills.len(), 1); // 只有 c1
+        assert_eq!(fills[0].0, "c1");
     }
 
     #[test]

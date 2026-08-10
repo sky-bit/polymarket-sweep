@@ -305,6 +305,14 @@ pub async fn four_h_loop(
     tracing::info!("fourh: running bucket {bucket} ({} assets), trend={} follow_wallet={} scale={}",
                    assets.len(), fh.trend_tiers.len(), fh.follow_wallet, fh.scale);
 
+    // 4h 孤儿结算:启动扫一次过期未结算成交(重启错过 MarketResolved 的窗口),之后周期兜底。
+    if let Err(e) = settle_fourh_orphans(&mut store, &mut pb, now_ts()).await {
+        tracing::warn!("fourh orphan settle startup failed: {e}");
+    }
+    // 孤儿结算周期 tick(每 5min):补运行中断连/错过 resolved 的窗口。
+    let mut orphan_tick = tokio::time::interval(std::time::Duration::from_secs(300));
+    orphan_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
             ev = feed.recv() => {
@@ -402,6 +410,11 @@ pub async fn four_h_loop(
             _ = poll.tick() => {
                 if let Err(e) = handle_follow(&mut store, &mut pb, &fh, &mut seen_tx, &mut trig, &ctx, &mut bought).await {
                     tracing::warn!("fourh follow err: {e}");
+                }
+            }
+            _ = orphan_tick.tick() => {
+                if let Err(e) = settle_fourh_orphans(&mut store, &mut pb, now_ts()).await {
+                    tracing::warn!("fourh orphan settle periodic failed: {e}");
                 }
             }
             _ = roll_tick.tick() => {
@@ -629,6 +642,55 @@ async fn review_indicators(
                     "fourh indicator {u} ADD ${usdc:.1} @{ask:.3} invested=${:.1}",
                     st.invested_usdc
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 4h 孤儿结算:引擎重启/断连错过 MarketResolved 的窗口,T4/F4 成交卡 OPEN 永不结算。
+/// 周期扫描过期未结算 fills(store.stale_fourh_fills)→ CLOB 解析获胜方向(Up/Down)→
+/// 结算三表 + pb.cash(与 MarketResolved 结算同口径:WON +size*(1-p) / LOST -size*p)。
+/// 解析失败 → REFUND 退回成本(PnL=0)。防止运行中错过 resolved 的成交永久卡 OPEN。
+async fn settle_fourh_orphans(store: &mut Store, pb: &mut AnyBroker, now: i64) -> Result<()> {
+    let stale = store.stale_fourh_fills(now - 300)?;
+    if stale.is_empty() {
+        return Ok(());
+    }
+    tracing::info!("fourh orphan settle: {} stale window(s)", stale.len());
+    for (we, underlying, fills) in stale {
+        let cond = fills[0].0.clone();
+        let dir = crate::fetch_resolution_direction(&cond).await;
+        let winner = match dir.as_deref() {
+            Some("Up") => "up",
+            Some("Down") => "down",
+            _ => "",
+        };
+        for (cond, asset, marker, size, price, outcome) in fills {
+            let (status, pnl) = if winner.is_empty() {
+                ("REFUND", 0.0)
+            } else if outcome == winner {
+                ("WON", size * (1.0 - price))
+            } else {
+                ("LOST", -size * price)
+            };
+            // REFUND 退回成本;WON/LOST 按 pnl 入账(与 settle_cash 口径一致)。
+            let cash_credit = if status == "REFUND" { size * price } else { pnl };
+            let equity_after = pb.cash() + cash_credit;
+            let write = store.transaction(|conn| {
+                Store::record_pnl_conn(conn, now_ts(), pnl, equity_after, &marker)?;
+                Store::record_signal_conn(conn, now_ts(), &cond, &asset, &marker,
+                                          price, 0.0, 0.0, status,
+                                          &format!("pnl={pnl:.2}"), &underlying, 240)?;
+                Store::upsert_position_conn(conn, &cond, &asset, &marker, size, price,
+                                            status, now_ts(), now_ts())?;
+                Ok(())
+            });
+            if write.is_ok() {
+                pb.set_cash(equity_after);
+                tracing::info!("fourh orphan {underlying} [{marker}] status={status} pnl={pnl:.2} end={we}");
+            } else {
+                tracing::warn!("fourh orphan settle write failed for {asset}: {:?}", write.err());
             }
         }
     }
