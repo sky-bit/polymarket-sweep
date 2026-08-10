@@ -1266,6 +1266,11 @@ async fn main() -> Result<()> {
     let mut kill_tick = tokio::time::interval(STALE_CHECK_INTERVAL);
     kill_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     kill_tick.tick().await;
+    // hongmeng 孤儿结算周期 tick:每 5min 扫描过期 OPEN,补运行中断连/错过 resolved 的窗口
+    // (孤儿结算不止启动时跑——引擎长时间运行时错过 MarketResolved 的成交会一直卡 OPEN)。
+    let mut orphan_tick = tokio::time::interval(Duration::from_secs(300));
+    orphan_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    orphan_tick.tick().await;
 
     // hongmeng 孤儿结算:引擎重启/断连错过 MarketResolved 的窗口,成交卡 OPEN 永不结算。
     // 启动时扫描过期窗口 → CLOB 解析真实方向补结算;解析失败 REFUND 退回成本。见 settle_hongmeng_orphans。
@@ -1322,6 +1327,15 @@ async fn main() -> Result<()> {
                     // eprintln:stderr 无缓冲,exit(0) 前消息必达(piped stdout 不丢)。
                     eprintln!("KILL SWITCH: {STOP_FILE} file detected; sweep-core exiting gracefully");
                     std::process::exit(0);
+                }
+                continue;
+            }
+            // hongmeng 孤儿结算周期:补运行中断连/错过 MarketResolved 的过期 OPEN 成交。
+            _ = orphan_tick.tick() => {
+                if hm_enabled {
+                    if let Err(e) = settle_hongmeng_orphans(&mut store, &mut hm_pb, now_ts()).await {
+                        tracing::warn!("hongmeng orphan settle periodic failed: {e}");
+                    }
                 }
                 continue;
             }
