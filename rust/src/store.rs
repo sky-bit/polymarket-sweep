@@ -358,11 +358,21 @@ impl Store {
                shares REAL NOT NULL,
                status TEXT NOT NULL DEFAULT 'OPEN',
                pnl REAL,
-               window_end_ts INTEGER NOT NULL
+               window_end_ts INTEGER NOT NULL,
+               condition_id TEXT DEFAULT ''
              );
              CREATE INDEX IF NOT EXISTS idx_hm_trades_uw
                ON hongmeng_trades(underlying, window_end_ts);",
         )?;
+        // 迁移:老库 hongmeng_trades 无 condition_id 列 → ALTER 补上(新表已含,跳过)。
+        // 孤儿结算需 condition_id 直接 CLOB 解析(不依赖 sim_fills)。
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(hongmeng_trades)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !cols.iter().any(|c| c == "condition_id") {
+            conn.execute("ALTER TABLE hongmeng_trades ADD COLUMN condition_id TEXT DEFAULT ''", [])?;
+        }
         Ok(())
     }
 
@@ -430,24 +440,26 @@ impl Store {
 
     /// 红盟成交写入(hongmeng_trades,独立记账)。
     pub fn insert_hongmeng_trade(&self, ts: i64, underlying: &str, marker: &str, direction: &str,
-                                 entry_price: f64, bet_amount: f64, shares: f64, window_end_ts: i64) -> Result<()> {
+                                 entry_price: f64, bet_amount: f64, shares: f64, window_end_ts: i64,
+                                 condition_id: &str) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO hongmeng_trades (ts, underlying, marker, direction, entry_price, bet_amount, shares, status, window_end_ts)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,'OPEN',?8)",
-            rusqlite::params![ts, underlying, marker, direction, entry_price, bet_amount, shares, window_end_ts],
+            "INSERT INTO hongmeng_trades (ts, underlying, marker, direction, entry_price, bet_amount, shares, status, window_end_ts, condition_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'OPEN',?8,?9)",
+            rusqlite::params![ts, underlying, marker, direction, entry_price, bet_amount, shares, window_end_ts, condition_id],
         )?;
         Ok(())
     }
 
     /// 某窗口的 OPEN 红盟成交(结算用,恢复时也读)。
-    pub fn open_hongmeng_trades(&self, window_end_ts: i64, underlying: &str) -> Result<Vec<(i64, String, String, f64, f64, f64)>> {
+    pub fn open_hongmeng_trades(&self, window_end_ts: i64, underlying: &str) -> Result<Vec<(i64, String, String, f64, f64, f64, String)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, marker, direction, entry_price, bet_amount, shares FROM hongmeng_trades
+            "SELECT id, marker, direction, entry_price, bet_amount, shares, condition_id FROM hongmeng_trades
              WHERE window_end_ts = ?1 AND underlying = ?2 AND status = 'OPEN'",
         )?;
         let rows = stmt.query_map(rusqlite::params![window_end_ts, underlying],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                    r.get::<_, f64>(3)?, r.get::<_, f64>(4)?, r.get::<_, f64>(5)?)))?;
+                    r.get::<_, f64>(3)?, r.get::<_, f64>(4)?, r.get::<_, f64>(5)?,
+                    r.get::<_, String>(6)?)))?;
         let mut out = Vec::new();
         for row in rows { out.push(row?); }
         Ok(out)
@@ -459,7 +471,7 @@ impl Store {
         let open = self.open_hongmeng_trades(window_end_ts, underlying)?;
         let n = open.len();
         let mut realized = 0.0;
-        for (id, _m, dir, entry, bet, shares) in open {
+        for (id, _m, dir, entry, bet, shares, _cond) in open {
             let (status, pnl) = if dir == winner_side {
                 let p = shares * (1.0 - entry);
                 ("WON", p)
@@ -480,22 +492,23 @@ impl Store {
     pub fn stale_hongmeng_trades(
         &self,
         cutoff: i64,
-    ) -> Result<Vec<(i64, String, Vec<(i64, String, String, f64, f64, f64)>)>> {
+    ) -> Result<Vec<(i64, String, Vec<(i64, String, String, f64, f64, f64, String)>)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, window_end_ts, underlying, marker, direction, entry_price, bet_amount, shares
+            "SELECT id, window_end_ts, underlying, marker, direction, entry_price, bet_amount, shares, condition_id
              FROM hongmeng_trades WHERE status='OPEN' AND window_end_ts < ?1 ORDER BY window_end_ts",
         )?;
         let rows = stmt.query_map(rusqlite::params![cutoff], |r| Ok((
             r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, String>(4)?,
             r.get::<_, f64>(5)?, r.get::<_, f64>(6)?, r.get::<_, f64>(7)?,
+            r.get::<_, String>(8)?,
         )))?;
-        let mut groups: HashMap<(i64, String), Vec<(i64, String, String, f64, f64, f64)>> = HashMap::new();
+        let mut groups: HashMap<(i64, String), Vec<(i64, String, String, f64, f64, f64, String)>> = HashMap::new();
         for row in rows {
-            let (id, we, u, m, d, e, b, s) = row?;
-            groups.entry((we, u)).or_default().push((id, m, d, e, b, s));
+            let (id, we, u, m, d, e, b, s, cond) = row?;
+            groups.entry((we, u)).or_default().push((id, m, d, e, b, s, cond));
         }
-        let mut out: Vec<(i64, String, Vec<(i64, String, String, f64, f64, f64)>)> =
+        let mut out: Vec<(i64, String, Vec<(i64, String, String, f64, f64, f64, String)>)> =
             groups.into_iter().map(|((we, u), v)| (we, u, v)).collect();
         out.sort_by_key(|(we, _, _)| *we);
         Ok(out)
@@ -521,7 +534,7 @@ impl Store {
         let open = self.open_hongmeng_trades(window_end_ts, underlying)?;
         let n = open.len();
         let mut cost = 0.0;
-        for (id, _m, _d, _e, bet, _s) in open {
+        for (id, _m, _d, _e, bet, _s, _cond) in open {
             cost += bet;
             self.conn.execute(
                 "UPDATE hongmeng_trades SET status='REFUND', pnl=0 WHERE id=?1",
@@ -849,9 +862,9 @@ mod tests {
     fn stale_hongmeng_trades_groups_and_refund_returns_cost() {
         let store = Store::open(":memory:").unwrap();
         // 两笔过期窗口(we=1000)+ 一笔未过期(we=5000)。
-        store.insert_hongmeng_trade(100, "btc", "RLD", "No", 0.10, 5.0, 50.0, 1000).unwrap();
-        store.insert_hongmeng_trade(100, "btc", "RLD", "No", 0.20, 3.0, 15.0, 1000).unwrap();
-        store.insert_hongmeng_trade(200, "btc", "RLD", "No", 0.10, 5.0, 50.0, 5000).unwrap();
+        store.insert_hongmeng_trade(100, "btc", "RLD", "No", 0.10, 5.0, 50.0, 1000, "condA").unwrap();
+        store.insert_hongmeng_trade(100, "btc", "RLD", "No", 0.20, 3.0, 15.0, 1000, "condA").unwrap();
+        store.insert_hongmeng_trade(200, "btc", "RLD", "No", 0.10, 5.0, 50.0, 5000, "condB").unwrap();
         // cutoff=2000:we=1000 过期入孤儿,we=5000 保留。
         let stale = store.stale_hongmeng_trades(2000).unwrap();
         assert_eq!(stale.len(), 1);

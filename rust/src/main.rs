@@ -669,8 +669,14 @@ async fn settle_hongmeng_orphans(
         orphans.len()
     );
     let mut total_realized = 0.0;
-    for (we, underlying, _trades) in orphans {
-        let cond = store.condition_for_window(&underlying, we)?;
+    for (we, underlying, trades) in orphans {
+        // 优先用成交自带的 condition_id(精确,hongmeng 独立下单的窗口也有);为空回退 sim_fills。
+        // trade 元组第 7 项是 condition_id(旧成交为空,新成交插入时写入)。
+        let cond = trades
+            .iter()
+            .find(|t| !t.6.is_empty())
+            .map(|t| t.6.clone())
+            .or(store.condition_for_window(&underlying, we)?);
         let direction = match &cond {
             Some(c) => fetch_resolution_direction(c).await,
             None => None,
@@ -1484,7 +1490,7 @@ async fn main() -> Result<()> {
                                 match hm_pb.place_buy_stake(&buy_asset, &cond, bet, entry_price, 1e9).await {
                                     Ok(f) => {
                                         let _ = store.insert_hongmeng_trade(now, &w.underlying, marker, direction,
-                                            f.price, bet, f.size, w.end_ts);
+                                            f.price, bet, f.size, w.end_ts, &cond);
                                         hm_trig.insert(combo);
                                         tracing::info!("hongmeng {marker} BUY {direction} {:.2}sh@{:.3} ${bet:.2} end={} (thr={threshold:.3} yes={yes_prob:.3})",
                                             f.size, f.price, w.end_ts);
