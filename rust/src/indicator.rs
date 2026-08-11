@@ -228,6 +228,7 @@ mod tests {
             ema_fast: Some(0.55), ema_slow: Some(0.50), rsi: Some(50.0),
             atr_pct: Some(0.8), vol_ratio: Some(1.2),
             last_close: 100.0, prev_close: 99.0,
+            observed_price: 100.0, observed_at: 1_000_000,
         }
     }
 

@@ -9,6 +9,7 @@
 
 mod broker;
 mod config;
+mod direction;
 mod engine;
 mod market_state;
 mod rules;
@@ -28,6 +29,7 @@ mod ws;
 use anyhow::Result;
 use broker::{paper::PaperBroker, AnyBroker, Broker, GtcResult};
 use config::{Config, Strategy};
+use direction::{assess as assess_direction, Direction, DirectionInput};
 use market_state::{parse_window, symbol_for, WindowState};
 use rules::{GateResult, RiskState};
 use signal::{buy_signal_inputs, compute_signal, entry_gate, SignalDecision};
@@ -1530,6 +1532,24 @@ async fn main() -> Result<()> {
                     }
                 }
 
+                // 每个策略在同一事件中复用这一份评估，保证标的级新鲜度、锚点时机、
+                // 到期缓冲和价格死区的含义完全一致。该服务仅判定方向基线；
+                // 各策略仍需执行自身的盘口、概率、规模与风险门控。
+                let shared_direction = {
+                    let ps = prices.lock().unwrap();
+                    let (observed_price, observed_ts) = ps.observation(&symbol_for(&w.underlying));
+                    assess_direction(DirectionInput {
+                        window_minutes: w.minutes,
+                        now_ts: now,
+                        start_ts: w.start_ts,
+                        end_ts: w.end_ts,
+                        anchor_price: w.reference_price,
+                        anchor_ts: ref_captured_at.get(&asset_id).copied(),
+                        observed_price,
+                        observed_ts,
+                    })
+                };
+
                 // 空盘口(无 asks)→ 无流动性,不交易(绝不回退到合成价格)。盘口到了但无
                 // 可买档位,等价于 favorite 从未到价 → 记"盘口未到0.99"。
                 let Some(ask) = book.best_ask else {
@@ -1614,6 +1634,23 @@ async fn main() -> Result<()> {
                             if let hongmeng::HmDecision::Buy { direction, .. } = decision {
                                 // 风控门:日停/冷却触发时跳过 hongmeng 新开仓。
                                 if !risk_gate!(now) { continue; }
+                                let candidate_direction = match direction {
+                                    "Yes" => Direction::Up,
+                                    "No" => Direction::Down,
+                                    _ => {
+                                        tracing::warn!("hongmeng {marker}: invalid decision direction {direction}");
+                                        continue;
+                                    }
+                                };
+                                // 三个红盟子策略不得以固定时段偏好或单独的盘口模型绕过
+                                // 标的级方向基线；缺价格、陈旧、平价或方向矛盾均保持 fail-closed。
+                                if !shared_direction.allows(candidate_direction) {
+                                    tracing::debug!(
+                                        "hongmeng {marker}: skip candidate={} because shared direction gate={}",
+                                        candidate_direction.as_str(), shared_direction.reason(),
+                                    );
+                                    continue;
+                                }
                                 // live 余额 seed 失败 → fail-closed 不下单(本地 F2 预检失效)。
                                 if !hm_live_ready { continue; }
                                 // 红盟方向("Yes"/"No") → 资产方向("up"/"down")。asset_to_ctx 的 side 存 up/down,
@@ -1826,6 +1863,15 @@ async fn main() -> Result<()> {
                         if let Some(cb) = cb_cfg.as_ref() {
                             let eh = et_hour(now);
                             if (eh >= 12 && eh < 18) && trading_enabled {
+                                // 公共方向门是对既有 P15 条件的额外约束，不改变其阈值、
+                                // 拐点或订单流逻辑；不确定或与 down 候选矛盾即不进入 decide_buy。
+                                if !shared_direction.allows(Direction::Down) {
+                                    tracing::debug!(
+                                        "down comeback: skip {} end={} because shared direction gate={}",
+                                        w.underlying, w.end_ts, shared_direction.reason(),
+                                    );
+                                    continue;
+                                }
                                 let thr_d = match store.load_comeback_threshold(&w.underlying) {
                                     Ok(opt) => opt.map(|(p, _)| p),
                                     Err(e) => { tracing::warn!("down-comeback load threshold {e}"); None }
@@ -1857,6 +1903,15 @@ async fn main() -> Result<()> {
                     // ── up comeback 时段门:仅早盘 06-09ET(回测 10-11ET up 亏 -62,收紧到 09)──
                     if !(et_hour(now) >= 6 && et_hour(now) < 9) {
                         tracing::debug!("comeback up skip: 非早盘 et_hour={}", et_hour(now));
+                        continue;
+                    }
+                    // 公共方向门是既有赢家条件化 P15、订单流和拐点门之前的额外约束。
+                    // 数据缺失、陈旧、平价或与 up 候选矛盾时不运行策略矩阵，保持 fail-closed。
+                    if !shared_direction.allows(Direction::Up) {
+                        tracing::debug!(
+                            "comeback up: skip {} end={} because shared direction gate={}",
+                            w.underlying, w.end_ts, shared_direction.reason(),
+                        );
                         continue;
                     }
                     // (4) 阈值读取(动态 p15)。
@@ -2067,13 +2122,10 @@ async fn main() -> Result<()> {
                     tracing::info!("rtds prices snapshot: {}", snap.join(", "));
                 }
 
-                let (ref_price, cl_now, prices_last_updated) = {
+                let (ref_price, cl_now, observed_at) = {
                     let ps = prices.lock().unwrap();
-                    (
-                        w.reference_price,
-                        ps.prices.get(&symbol_for(&w.underlying)).copied(),
-                        ps.last_updated,
-                    )
+                    let (price, updated_at) = ps.observation(&symbol_for(&w.underlying));
+                    (w.reference_price, price, updated_at.unwrap_or(0))
                 };
 
                 // 入场窗:最后一小段结束前 + 结算滞后的结束后一小段(含"已过名义结束"的买入)。
@@ -2109,10 +2161,10 @@ async fn main() -> Result<()> {
                 // 超过 STALE_PRICE_TIMEOUT 未更新时,pre-end 双信号确认依赖 stale 行情(方向
                 // 可能已反)→ 整窗跳过 pre-end 买入;post-end(now > end_ts)盘口信任买不依赖
                 // Chainlink,照常放行。行情恢复新鲜后自动重新启用。
-                if !post_end && prices_stale(now, prices_last_updated, STALE_PRICE_TIMEOUT) {
+                if !post_end && prices_stale(now, observed_at, STALE_PRICE_TIMEOUT) {
                     tracing::warn!(
-                        "stale chainlink prices (last updated {}s ago); skipping pre-end buys",
-                        now.saturating_sub(prices_last_updated),
+                        "stale chainlink price for {} (updated {}s ago); skipping pre-end buys",
+                        w.underlying, now.saturating_sub(observed_at),
                     );
                     continue;
                 }
@@ -2142,6 +2194,22 @@ async fn main() -> Result<()> {
                         tracing::info!("no chainlink feed for {}; skipping pre-end buy", w.underlying);
                         set_miss_reason(&mut asset_to_ctx, &asset_id, MR_REF_NOT_CAPTURED);
                         set_miss_reason(&mut asset_to_ctx, &asset_id, MR_NO_FEED);
+                        continue;
+                    }
+                }
+
+                // 对 pre-end 尾盘信号，盘口候选侧必须与统一方向服务一致；
+                // post-end 仍保留原有 book-trust 路径，不以缺失/陈旧的外部行情阻断结算窗口。
+                if !post_end {
+                    let Some(candidate_direction) = Direction::from_str(&side) else {
+                        tracing::warn!("sweep: invalid market side {side}");
+                        continue;
+                    };
+                    if !shared_direction.allows(candidate_direction) {
+                        tracing::debug!(
+                            "sweep: skip {} {} end={} because shared direction gate={}",
+                            w.underlying, side, w.end_ts, shared_direction.reason(),
+                        );
                         continue;
                     }
                 }

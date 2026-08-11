@@ -173,6 +173,11 @@ pub struct Indicators {
     pub vol_ratio: Option<f64>,
     pub last_close: f64,
     pub prev_close: f64,
+    /// 最新一次 K 线拉取时的活动 bar 价格；只用作方向服务的当前观测，
+    /// 不参与已收盘 K 线指标的 EMA/RSI/ATR/量比计算。
+    pub observed_price: f64,
+    /// `observed_price` 的本地接收时间(unix 秒)，0 表示从未成功拉取。
+    pub observed_at: i64,
 }
 
 impl Indicators {
@@ -186,7 +191,16 @@ impl Indicators {
     }
 
     /// 从已收盘 K 线计算全部指标。
-    pub fn compute(klines: &[Kline], fast: usize, slow: usize, rsi_p: usize, atr_p: usize, vlb: usize) -> Self {
+    pub fn compute(
+        klines: &[Kline],
+        observed_price: f64,
+        observed_at: i64,
+        fast: usize,
+        slow: usize,
+        rsi_p: usize,
+        atr_p: usize,
+        vlb: usize,
+    ) -> Self {
         let closes: Vec<f64> = klines.iter().map(|k| k.close).collect();
         Self {
             ema_fast: ema(&closes, fast),
@@ -196,6 +210,8 @@ impl Indicators {
             vol_ratio: volume_ratio(klines, vlb),
             last_close: closes.last().copied().unwrap_or(0.0),
             prev_close: closes.get(closes.len().saturating_sub(2)).copied().unwrap_or(0.0),
+            observed_price,
+            observed_at,
         }
     }
 }
@@ -269,7 +285,7 @@ mod tests {
                 low: i as f64 - 1.0, close: i as f64 + 0.5, volume: 100.0,
             })
             .collect();
-        let ind = Indicators::compute(&k, 20, 50, 14, 14, 20);
+        let ind = Indicators::compute(&k, 42.0, 1_000, 20, 50, 14, 14, 20);
         assert!(ind.ready());
         assert!(ind.ema_fast.unwrap() > ind.ema_slow.unwrap()); // 递增 → fast > slow
         assert_eq!(ind.last_close, 119.5);

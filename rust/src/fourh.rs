@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use crate::binance::{fetch_klines, interval_secs, symbol_for, Indicators};
 use crate::broker::AnyBroker;
 use crate::config::{Config, Fourh};
+use crate::direction::{assess as assess_direction, Direction, DirectionInput};
 use crate::engine::{bucket_start_dur, discover_bucket_dur, FOUR_HOUR_SECS};
 use crate::indicator::{indicator_decide, IndicatorCfg, IndicatorDecision, IndicatorState};
 use crate::market_state::parse_window;
@@ -196,6 +197,9 @@ pub async fn four_h_loop(
     let mut trend: HashMap<String, TrendState> = HashMap::new();
     // indicator 模式:每 underlying 最新指标快照 + 每窗口决策状态。
     let mut indicators: HashMap<String, Indicators> = HashMap::new();
+    // (underlying, end_ts) -> (开窗方向锚点价格, 捕获时间)。只在每个 4h 窗口首次
+    // 有可用 K 线观测时写入，避免 EMA/RSI 重算时隐式重置方向基线。
+    let mut direction_refs: HashMap<(String, i64), (f64, i64)> = HashMap::new();
     let mut ind_state: HashMap<String, IndicatorState> = HashMap::new();
     // 幂等:已下单的 (window_end_ts, underlying, marker) —— 防同窗口重复买。
     let mut trig: HashSet<(i64, String, String)> = HashSet::new();
@@ -437,11 +441,15 @@ pub async fn four_h_loop(
                     for u in &fh.underlyings {
                         match fetch_klines(symbol_for(u), &fh.kline_interval, fh.kline_limit).await {
                             Ok(klines) => {
+                                // 活动 bar 的 close 是拉取时刻的最新可交易方向观测；
+                                // 已收盘 bars 仍单独用于 EMA/RSI/ATR/量比，避免未来数据泄漏。
+                                let observed_price = klines.last().map(|k| k.close).unwrap_or(0.0);
                                 let closed: Vec<_> = klines.into_iter()
                                     .filter(|k| k.open_time + secs <= now)
                                     .collect();
-                                let ind = Indicators::compute(&closed, fh.ema_fast, fh.ema_slow,
-                                                              fh.rsi_period, fh.atr_period, fh.vol_lookback);
+                                let ind = Indicators::compute(&closed, observed_price, now,
+                                                              fh.ema_fast, fh.ema_slow, fh.rsi_period,
+                                                              fh.atr_period, fh.vol_lookback);
                                 if ind.ready() {
                                     tracing::info!("fourh kline {u}: ema={:.4}/{:.4} rsi={:.1} atr%={:.2} volr={:.2}",
                                         ind.ema_fast.unwrap(), ind.ema_slow.unwrap(),
@@ -458,7 +466,7 @@ pub async fn four_h_loop(
                 if fh.mode == "indicator" {
                     if let Err(e) = review_indicators(&mut store, &mut pb, &fh, &ctx, &mut bought,
                                                       &mut trig, &best, &best_size, &indicators,
-                                                      &mut ind_state).await {
+                                                      &mut direction_refs, &mut ind_state).await {
                         tracing::warn!("fourh indicator review err: {e}");
                     }
                 }
@@ -593,6 +601,7 @@ async fn review_indicators(
     best: &HashMap<(String, String), f64>,
     best_size: &HashMap<(String, String), f64>,
     indicators: &HashMap<String, Indicators>,
+    direction_refs: &mut HashMap<(String, i64), (f64, i64)>,
     ind_state: &mut HashMap<String, IndicatorState>,
 ) -> Result<()> {
     let icfg = IndicatorCfg {
@@ -619,10 +628,36 @@ async fn review_indicators(
         let Some(end_ts) = ctx.values().find(|(_, und, _, _)| und == u).map(|(_, _, e, _)| *e) else {
             continue;
         };
+        // 每一 4h 窗口只固定一次锚点；最新活动 K 线的 close 与接收时刻则每次
+        // 拉取更新。若启动过晚、行情停滞或价格位于死区，公共服务返回不确定。
+        let (anchor_price, anchor_ts) = *direction_refs
+            .entry((u.clone(), end_ts))
+            .or_insert((ind.observed_price, ind.observed_at));
+        let shared_direction = assess_direction(DirectionInput {
+            window_minutes: 240,
+            now_ts: now,
+            start_ts: end_ts - FOUR_HOUR_SECS,
+            end_ts,
+            anchor_price: Some(anchor_price),
+            anchor_ts: Some(anchor_ts),
+            observed_price: Some(ind.observed_price),
+            observed_ts: Some(ind.observed_at),
+        });
         let st = ind_state.entry(u.clone()).or_insert_with(IndicatorState::new);
         match indicator_decide(&icfg, ind, up_ask, down_ask, st, now, end_ts) {
             IndicatorDecision::None => {}
             IndicatorDecision::Open { side, usdc } => {
+                let Some(candidate_direction) = Direction::from_str(&side) else {
+                    tracing::warn!("fourh indicator {u}: invalid candidate side {side}");
+                    continue;
+                };
+                if !shared_direction.allows(candidate_direction) {
+                    tracing::debug!(
+                        "fourh indicator {u}: skip OPEN {side}; shared direction gate={}",
+                        shared_direction.reason(),
+                    );
+                    continue;
+                }
                 let ask = if side == "up" { up_ask } else { down_ask };
                 let size = best_size.get(&(u.clone(), side.clone())).copied().unwrap_or(0.0);
                 place_trend(store, pb, ctx, bought, trig, u, end_ts, &side, usdc, ask, size).await?;
@@ -634,6 +669,17 @@ async fn review_indicators(
             }
             IndicatorDecision::Add { usdc } => {
                 let side = st.side.clone().unwrap_or_default();
+                let Some(candidate_direction) = Direction::from_str(&side) else {
+                    tracing::warn!("fourh indicator {u}: missing or invalid ADD side {side}");
+                    continue;
+                };
+                if !shared_direction.allows(candidate_direction) {
+                    tracing::debug!(
+                        "fourh indicator {u}: skip ADD {side}; shared direction gate={}",
+                        shared_direction.reason(),
+                    );
+                    continue;
+                }
                 let ask = if side == "up" { up_ask } else { down_ask };
                 let size = best_size.get(&(u.clone(), side.clone())).copied().unwrap_or(0.0);
                 place_trend(store, pb, ctx, bought, trig, u, end_ts, &side, usdc, ask, size).await?;

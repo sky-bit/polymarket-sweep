@@ -13,19 +13,29 @@ const RTDS_WSS: &str = "wss://ws-live-data.polymarket.com";
 /// pre-end 双信号买盘必须以最近一次真实更新时刻判定跳过,而非拿数分钟前的价格确认方向。
 pub struct PriceState {
     pub prices: HashMap<String, f64>,
-    /// 最近一次合法价格写入时刻(unix 秒);0 = 从未更新(启动即视为 stale,直到首条价格)。
+    /// 每个标的最近一次合法价格写入时刻。方向服务必须按标的判断新鲜度，
+    /// 不能让 BTC 更新掩盖 ETH/SOL/XRP 的陈旧行情。
+    pub updated_at: HashMap<String, i64>,
+    /// 最近一次任意合法价格写入时刻(unix 秒);仅用于全局 feed 健康监控。
     pub last_updated: i64,
 }
 
 impl PriceState {
     pub fn new() -> Self {
-        Self { prices: HashMap::new(), last_updated: 0 }
+        Self { prices: HashMap::new(), updated_at: HashMap::new(), last_updated: 0 }
     }
 
     /// 记录一条合法价格并刷新 `last_updated`。供 pump 写入共享表与单测使用。
     pub fn record(&mut self, sym: String, p: f64) {
-        self.prices.insert(sym, p);
-        self.last_updated = unix_now();
+        let now = unix_now();
+        self.prices.insert(sym.clone(), p);
+        self.updated_at.insert(sym, now);
+        self.last_updated = now;
+    }
+
+    /// 返回某一标的的价格和该标的自身的更新时间；不存在时均为 None。
+    pub fn observation(&self, sym: &str) -> (Option<f64>, Option<i64>) {
+        (self.prices.get(sym).copied(), self.updated_at.get(sym).copied())
     }
 }
 
@@ -176,10 +186,15 @@ mod tests {
         assert!(st.prices.is_empty());
         st.record("btc/usd".into(), 64000.5);
         assert!((st.prices["btc/usd"] - 64000.5).abs() < 1e-9);
+        let (btc, btc_ts) = st.observation("btc/usd");
+        assert_eq!(btc, Some(64000.5));
+        assert!(btc_ts.unwrap_or(0) > 0, "per-symbol timestamp must be set");
         assert!(st.last_updated > 0, "last_updated must be stamped on first record");
         let t = st.last_updated;
         st.record("eth/usd".into(), 3000.0);
         assert!(st.last_updated >= t);
+        assert_eq!(st.observation("sol/usd"), (None, None));
+        assert_eq!(st.observation("btc/usd").0, Some(64000.5));
     }
 
     #[test]
