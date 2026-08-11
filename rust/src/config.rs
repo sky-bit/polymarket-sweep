@@ -298,6 +298,10 @@ impl Default for Fourh {
 pub struct Hongmeng {
     #[serde(default = "default_hm_enabled")]
     pub enabled: bool,
+    /// 买入开关(2026-08-11):false 时停止新开仓,但结算/对账/止盈照常跑
+    /// (已有持仓正常结算 + 可止盈)。市场方向持续错误时临时止损用。默认 true。
+    #[serde(default = "default_hm_buy_enabled")]
+    pub buy_enabled: bool,
     /// 独立 broker 模式(2026-08-11):"paper" 或 "sidecar"。与 [broker].mode 解耦,
     /// 允许只把 hongmeng 切实盘而 comeback/4h/扫尾保持 paper(避免切全局 sidecar 让三引擎一起真金)。
     #[serde(default = "default_hm_mode")]
@@ -328,21 +332,30 @@ pub struct Hongmeng {
     /// 窗口结束前 take_profit_last_s 秒内不止盈(避免卖在即将赢的尾盘拉升)。0 = 不限制。
     #[serde(default = "default_hm_take_profit_last_s")]
     pub take_profit_last_s: i64,
+    /// 止盈独立采样间隔(秒,2026-08-11):买入评估是每分钟一次(忠实红盟),但止盈需要更
+    /// 高频抓价格交叉(赢家常尾盘秒拉,每分钟采样会错过 0.40)。止盈按此间隔单独采样。
+    /// 仅触发价检查高频;买入保持每分钟。默认 10s。
+    #[serde(default = "default_hm_take_profit_sample_s")]
+    pub take_profit_sample_s: i64,
 }
 fn default_hm_enabled() -> bool { false }
+fn default_hm_buy_enabled() -> bool { true }
 fn default_hm_mode() -> String { "paper".into() }
 fn default_hm_shares() -> f64 { 5.0 }
 fn default_hm_order_mode() -> String { "fok".into() }
 fn default_hm_take_profit() -> f64 { 0.0 }
 fn default_hm_take_profit_last_s() -> i64 { 60 }
+fn default_hm_take_profit_sample_s() -> i64 { 10 }
 impl Default for Hongmeng {
     fn default() -> Self {
         Self {
-            enabled: default_hm_enabled(), mode: default_hm_mode(), shares: default_hm_shares(),
+            enabled: default_hm_enabled(), buy_enabled: default_hm_buy_enabled(),
+            mode: default_hm_mode(), shares: default_hm_shares(),
             max_bet_usdc: 0.0, strategies: Vec::new(), underlyings: Vec::new(),
             order_mode: default_hm_order_mode(),
             take_profit_usdc: default_hm_take_profit(),
             take_profit_last_s: default_hm_take_profit_last_s(),
+            take_profit_sample_s: default_hm_take_profit_sample_s(),
         }
     }
 }
@@ -495,6 +508,9 @@ impl Config {
         if hm.take_profit_last_s < 0 {
             return Err(anyhow::anyhow!("hongmeng.take_profit_last_s={} 须 >= 0", hm.take_profit_last_s));
         }
+        if hm.take_profit_sample_s <= 0 {
+            return Err(anyhow::anyhow!("hongmeng.take_profit_sample_s={} 须 > 0", hm.take_profit_sample_s));
+        }
         // [fourh] 模式合法性 + indicator 模式参数校验(EMA 周期/赔率/ATR 分档/上限/运行参数)。
         // 注意:mode 校验必须在 f.mode=="indicator" 条件**外**,否则非法 mode 静默通过
         // (既非 "trend" 也非 "indicator" → 引擎两个分支都不走,不交易也不报错)。
@@ -617,10 +633,11 @@ mode = "paper"
 
     #[test]
     fn parse_hongmeng_take_profit_config() {
-        // strategy.toml(2026-08-11):take_profit_usdc=0.40 take_profit_last_s=60
+        // strategy.toml(2026-08-11):take_profit_usdc=0.40 take_profit_last_s=20 sample=10
         let c = Config::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../config/strategy.toml")).unwrap();
         assert!((c.hongmeng.take_profit_usdc - 0.40).abs() < 1e-9);
-        assert_eq!(c.hongmeng.take_profit_last_s, 60);
+        assert_eq!(c.hongmeng.take_profit_last_s, 20);
+        assert_eq!(c.hongmeng.take_profit_sample_s, 10);
         assert!(c.validate().is_ok());
     }
 

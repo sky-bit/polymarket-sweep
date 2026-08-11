@@ -667,14 +667,15 @@ async fn reconcile_hongmeng_pending(
     for (id, order_id) in pend {
         match hm_pb.get_order_status(&order_id).await {
             Ok(Some(s)) if s.status == "FILLED" => {
-                // 挂单真实成交:补记现金成本(下单时未扣,settle 的 +realized 才能得到正确净值)。
-                // 同时按实际成交更新持仓(部分成交/成交价≠限价时 settle 才准确)。
-                let cost = s.filled_size * s.avg_price;
-                hm_pb.set_cash(hm_pb.cash() - cost);
+                // 挂单真实成交:更新为实际成交数据(部分成交/成交价≠限价时 settle 才准确)。
+                // **成本不再在此扣**(2026-08-11 修复双扣 bug):settle_hongmeng_window 的 realized
+                // 已是净 PnL —— WON=shares×(1-entry) 含成本、LOST=-bet 即成本。reconcile 再扣
+                // 会与 settle 双扣,导致 lost resting 单 cash 虚扣一倍(实测 cash 走到 -$17.83)。
+                // 取盈利(live 中途卖出)路径有自己的成本处理(place_sell + trade_order_id 判定)。
                 if s.filled_size > 0.0 {
-                    store.update_hongmeng_fill(id, s.avg_price, cost, s.filled_size)?;
+                    store.update_hongmeng_fill(id, s.avg_price, s.filled_size * s.avg_price, s.filled_size)?;
                 }
-                tracing::info!("hongmeng pending {order_id} filled {:.2}sh@{:.3}; deducted ${cost:.2}",
+                tracing::info!("hongmeng pending {order_id} filled {:.2}sh@{:.3}",
                     s.filled_size, s.avg_price);
             }
             _ => {
@@ -1372,6 +1373,9 @@ async fn main() -> Result<()> {
     // 键含 side(2026-08-11 限价单改造):up/down 各自 book 事件独立评估,保证 Yes/No 方向都能
     // 在本侧事件用本侧 best_ask 下限价单(否则只评估先到的一侧,另一方向错失)。
     let mut hm_eval_min: HashMap<(i64, String, String), i64> = HashMap::new();
+    // 止盈独立采样器(2026-08-11):买入评估每分钟一次,止盈按 take_profit_sample_s 单独高频
+    // 采样(抓赢家尾盘秒拉的 0.40 交叉)。key = (window_end, underlying, side) → 上次采样 ts。
+    let mut hm_tp_last: HashMap<(i64, String, String), i64> = HashMap::new();
     if hm_enabled {
         tracing::info!("hongmeng engine enabled (RLD/RLT/RLM), paper cash seed $10000 (own ledger)");
     }
@@ -1579,11 +1583,13 @@ async fn main() -> Result<()> {
                         let hm_shares = cfg.hongmeng.shares;
                         let hm_max_bet = cfg.hongmeng.max_bet_usdc;
                         // 范围限制:只跑配置的策略(空=RLD/RLT/RLM 全开)。
-                        let hm_strats: Vec<&str> = if cfg.hongmeng.strategies.is_empty() {
+                        let mut hm_strats: Vec<&str> = if cfg.hongmeng.strategies.is_empty() {
                             vec!["RLD", "RLT", "RLM"]
                         } else {
                             cfg.hongmeng.strategies.iter().map(|s| s.as_str()).collect()
                         };
+                        // 买入开关(2026-08-11):buy_enabled=false 时跳过开仓决策(止盈/结算仍跑)。
+                        if !cfg.hongmeng.buy_enabled { hm_strats = Vec::new(); }
                         for marker in hm_strats {
                             let combo = (w.end_ts, w.underlying.clone(), marker.to_string());
                             if hm_trig.contains(&combo) { continue; }
@@ -1642,6 +1648,12 @@ async fn main() -> Result<()> {
                                     // 成交 → 记持仓;挂单 → 记 pending OPEN + order_id(结算前核对 executor,
                                     // 未成交取消,防幻影结算)。本窗口已尝试(hm_trig,不重复下单)。
                                     let limit = if direction == "Yes" { yes_prob } else { 1.0 - yes_prob };
+                                    // 成交金额上限(2026-08-11):GTC 固定 5 股,但 5×限价 ≤ max_bet_usdc($0.5)。
+                                    // 入场 > max_bet/5(如 >0.10)时 5 股会超 $0.5,而 GTC 最小 5 股没法用更少股
+                                    // → 跳过该单(不买高价入场,只买深跌区)。防止成交金额超过配置上限。
+                                    if hm_max_bet > 0.0 && limit > 0.0 && hm_shares * limit > hm_max_bet {
+                                        continue;
+                                    }
                                     match hm_pb.place_buy_gtc(&buy_asset, &cond, sh, limit).await {
                                         Ok(GtcResult::Filled(f)) => {
                                             let cost = f.size * f.price;
@@ -1688,10 +1700,16 @@ async fn main() -> Result<()> {
                     // → 按 bid 市价卖出锁利。方向动态:up 侧查 Yes、down 侧查 No(基于持仓 token
                     // 价格,不写死方向)。paper 无持仓 → no-op。所有 DB 错误仅告警(不退出引擎)。
                     let tp = cfg.hongmeng.take_profit_usdc;
-                    if tp > 0.0 && hm_pb.is_live()
+                    // 止盈独立采样器:按 take_profit_sample_s 秒节流(买入评估仍每分钟一次,
+                    // 止盈需要更高频抓尾盘 0.40 交叉)。key=(window_end,underlying,side)。
+                    let tp_key = (w.end_ts, w.underlying.clone(), side.clone());
+                    let last_tp = hm_tp_last.get(&tp_key).copied().unwrap_or(0);
+                    if tp > 0.0 && hm_pb.is_live() && hm_target_under
+                       && now - last_tp >= cfg.hongmeng.take_profit_sample_s
                        && w.end_ts - now > cfg.hongmeng.take_profit_last_s
                        && book.best_bid >= tp
                     {
+                        hm_tp_last.insert(tp_key.clone(), now);
                         let held_dir = if side == "up" { "Yes" } else { "No" };
                         if let Ok(open_pos) = store.open_hongmeng_trades(w.end_ts, &w.underlying) {
                             let mine: Vec<(i64, f64, String)> = open_pos.into_iter()
