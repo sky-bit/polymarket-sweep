@@ -28,7 +28,11 @@ enabled = true
 percentile = 15.0
 window = 50
 min_entry_price = 0.0    # 放开深跌死区下限:允许 0.5% 深跌彩票入场(赢家极深回弹 199x 赔率,盈亏平衡胜率仅 0.5%;$1 最小成交+薄深度自过滤)
-revert = 0.005           # 拐点回升幅度:跌破阈值后 ask 回升超过 running_min+0.005 才买(抓最低入场价)
+revert = 0.005           # 旧回升阈值；影子模式中仅记录为特征，不直接下单。
+# P0: winner-only P15 只保留为影子特征，禁止直接创建 comeback 仓位。
+shadow_only = true
+# 同一资产方向的常规观测最小间隔；显著价格变化仍应被记录。
+observation_interval_s = 5
 tier1_max = 0.15
 tier1_size = 5.0
 tier2_max = 0.25

@@ -78,7 +78,13 @@ pub struct Comeback {
     #[serde(default = "default_cb_t3_shares")]
     pub t3_shares: u32,
     #[serde(default = "default_cb_revert")]
-    pub revert: f64,           // 拐点回升幅度:best_ask 触底后回升超过 running_min+revert 才买(抓最低入场价)
+    pub revert: f64,           // 旧规则回升阈值；在 shadow 中仅作特征，不直接下单。
+    /// true 时仅记录完整路径与候选决策，禁止 comeback 直接创建仓位。
+    #[serde(default = "default_cb_shadow_only")]
+    pub shadow_only: bool,
+    /// 每个资产方向的最低观测采样间隔；显著价格变化仍可立即记录。
+    #[serde(default = "default_cb_observation_interval_s")]
+    pub observation_interval_s: i64,
 }
 
 fn default_cb_enabled() -> bool { false }
@@ -94,6 +100,8 @@ fn default_cb_t1_shares() -> u32 { 50 }
 fn default_cb_t2_shares() -> u32 { 15 }
 fn default_cb_t3_shares() -> u32 { 5 }
 fn default_cb_revert() -> f64 { 0.005 }
+fn default_cb_shadow_only() -> bool { true }
+fn default_cb_observation_interval_s() -> i64 { 5 }
 
 /// 订单流反转信号配置(comeback C 路反转确认门)。
 #[derive(Debug, Clone, Deserialize)]
@@ -377,6 +385,8 @@ impl Default for Comeback {
             t2_shares: default_cb_t2_shares(),
             t3_shares: default_cb_t3_shares(),
             revert: default_cb_revert(),
+            shadow_only: default_cb_shadow_only(),
+            observation_interval_s: default_cb_observation_interval_s(),
         }
     }
 }
@@ -450,6 +460,12 @@ impl Config {
         if self.comeback.tier1_max >= self.comeback.tier2_max {
             return Err(anyhow::anyhow!("tier1_max({}) 须 < tier2_max({})",
                 self.comeback.tier1_max, self.comeback.tier2_max));
+        }
+        if self.comeback.observation_interval_s <= 0 {
+            return Err(anyhow::anyhow!(
+                "comeback.observation_interval_s={} 须 > 0",
+                self.comeback.observation_interval_s
+            ));
         }
         // [orderflow]:theta_depth>0(防 fail-open,<=0 深度门失效);mid_window>=2(momentum 需前后半)。
         if self.orderflow.enabled {

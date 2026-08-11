@@ -17,6 +17,7 @@ mod signal;
 mod store;
 mod twap;
 mod comeback;
+mod comeback_shadow;
 mod recorder;
 mod matrix;
 mod orderflow;
@@ -36,7 +37,7 @@ use signal::{buy_signal_inputs, compute_signal, entry_gate, SignalDecision};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use store::{Fill, Store};
+use store::{ComebackObservation, ComebackShadowDecision, Fill, Store};
 use ws::market::{MarketEvent, MarketFeed};
 use ws::rtds::{rtds_loop, PriceState};
 
@@ -1252,6 +1253,10 @@ async fn main() -> Result<()> {
     // ask 触底回升(>running_min+revert)才放行买入。窗口滚动时旧 asset 退订,
     // running_min 随之失效(下次该 asset 出现是新窗口,or_insert 重置)。
     let mut running_min: HashMap<String, f64> = HashMap::new();
+    // 影子观测拥有独立的全路径最低价与采样时钟，不复用旧下单门的状态，
+    // 以免“只有跌破赢家 P15 才开始追踪”再次造成选择偏差。
+    let mut cb_shadow_low: HashMap<String, f64> = HashMap::new();
+    let mut cb_shadow_last: HashMap<(i64, String, String), (i64, f64)> = HashMap::new();
     // REV/REVM 的 down 触底跟踪:down token 盘中最低 best_ask。
     // 信号(up 跌破 p15)出现后,等 down 触底(不再创新低)才买,抓 down 最低入场价。
     let mut down_running_min: HashMap<String, f64> = HashMap::new();
@@ -1800,6 +1805,104 @@ async fn main() -> Result<()> {
                     mid_bufs.entry(asset_id.clone())
                         .or_insert_with(|| orderflow::MidRingBuffer::new(cfg.orderflow.mid_window))
                         .push(mid);
+
+                    // P0:完整双边路径与旧规则影子评估。P15、回升与订单流均只作为
+                    // 可回放特征，不能由此分支返回真实订单。即使没有赢家 P15(冷启动/缺失)，
+                    // 也记录观测，避免再次把“触发样本”误当成完整训练集。
+                    let shadow_threshold = match store.load_comeback_threshold(&w.underlying) {
+                        Ok(value) => value.map(|(p, _)| p),
+                        Err(e) => {
+                            tracing::warn!("comeback shadow threshold load {} failed: {e}", w.underlying);
+                            None
+                        }
+                    };
+                    let shadow_low = cb_shadow_low.entry(asset_id.clone()).or_insert(ask);
+                    if ask < *shadow_low {
+                        *shadow_low = ask;
+                    }
+                    let shadow_orderflow = {
+                        let mids = mid_bufs.get(&asset_id).expect("mid buffer just inserted");
+                        cfg.orderflow.enabled && matches!(
+                            orderflow::reversal_confirmed(
+                                book.cum_bid_depth, book.cum_ask_depth, mids,
+                                &orderflow::OrderFlowCfg {
+                                    theta_depth: cfg.orderflow.theta_depth,
+                                    n_levels: cfg.orderflow.n_levels,
+                                    mid_window: cfg.orderflow.mid_window,
+                                    mid_eps: cfg.orderflow.mid_eps,
+                                },
+                            ),
+                            orderflow::ReversalDecision::Confirmed,
+                        )
+                    };
+                    let shadow_assessment = comeback_shadow::assess(
+                        ask, shadow_threshold, *shadow_low, cb.revert, shadow_orderflow,
+                    );
+                    let shadow_key = (w.end_ts, w.underlying.clone(), side.clone());
+                    let previous = cb_shadow_last.get(&shadow_key).copied();
+                    if comeback_shadow::should_sample(
+                        previous, now, ask, cfg.comeback.observation_interval_s,
+                    ) {
+                        let (oracle_price, oracle_ts) = {
+                            let ps = prices.lock().unwrap();
+                            ps.observation(&symbol_for(&w.underlying))
+                        };
+                        let direction = shared_direction.direction().map(|d| d.as_str().to_string());
+                        let direction_aligned = shared_direction.direction().map(|d| d.as_str() == side);
+                        let observation = ComebackObservation {
+                            window_end_ts: w.end_ts,
+                            underlying: w.underlying.clone(),
+                            condition_id: cond.clone(),
+                            side: side.clone(),
+                            observed_ts: now,
+                            best_bid: book.best_bid,
+                            best_ask: ask,
+                            cum_bid_depth: book.cum_bid_depth,
+                            cum_ask_depth: book.cum_ask_depth,
+                            anchor_price: w.reference_price,
+                            anchor_ts: ref_captured_at.get(&asset_id).copied(),
+                            oracle_price,
+                            oracle_ts,
+                            seconds_to_end: w.end_ts - now,
+                            winner_p15_feature: shadow_threshold,
+                            running_low: *shadow_low,
+                            rebound_bps: shadow_assessment.rebound_bps,
+                            direction,
+                            data_quality: shared_direction.reason().to_string(),
+                        };
+                        match store.insert_comeback_observation(&observation) {
+                            Ok(observation_id) => {
+                                let decision = ComebackShadowDecision {
+                                    observation_id,
+                                    window_end_ts: w.end_ts,
+                                    underlying: w.underlying.clone(),
+                                    side: side.clone(),
+                                    strategy_version: "comeback_legacy_shadow_v1".into(),
+                                    price_extreme: shadow_assessment.price_extreme,
+                                    rebound_confirmed: shadow_assessment.rebound_confirmed,
+                                    orderflow_confirmed: shadow_assessment.orderflow_confirmed,
+                                    direction_aligned,
+                                    legacy_candidate: shadow_assessment.legacy_candidate,
+                                    reason: format!(
+                                        "{};direction_quality={}",
+                                        shadow_assessment.reason,
+                                        shared_direction.reason(),
+                                    ),
+                                    decided_ts: now,
+                                };
+                                if let Err(e) = store.insert_comeback_shadow_decision(&decision) {
+                                    tracing::warn!("comeback shadow decision write failed: {e}");
+                                } else {
+                                    cb_shadow_last.insert(shadow_key, (now, ask));
+                                }
+                            }
+                            Err(e) => tracing::warn!("comeback observation write failed: {e}"),
+                        }
+                    }
+
+                    // 非影子兼容分支保留旧直接下单实现；配置默认与主配置均为 shadow_only，
+                    // 因此赢家 P15 不再授权开仓，且本事件会继续流入 sweep。
+                    if !cfg.comeback.shadow_only {
                     // (3) 止血:只买 up。down 方向仅 update_lowest(阈值需 winner 视角)不交易,
                     //     但策略 D 例外(每路独立):某路连胜中断激活后,down 跌入深跌区(<=max_ask)
                     //     时该路买 down shares 股(顺势追反转)。每路各自 marker(CMDA/CMDAS/...)。
@@ -2089,11 +2192,12 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    // comeback 路径到此结束;不 fallthrough 到扫尾信号链路。
+                    // 仅旧非影子兼容分支在完成评估后跳过 sweep。
                     continue;
+                    }
                 }
 
-                // --- 以下为扫尾策略路径(cb_enabled=false 时走;comeback 启用时不可达)---
+                // --- sweep 路径：comeback 影子模式也会继续进入此处。---
                 let entry_ok = (w.end_ts - now) <= cfg.strategy.entry_window_s
                     && (now - w.end_ts) <= SETTLE_LAG_S;
 
@@ -2305,9 +2409,18 @@ async fn main() -> Result<()> {
                                 "comeback settle failed {} end={}: {e}", w.underlying, w.end_ts,
                             );
                         } else {
-                            tracing::info!(
-                                "comeback settle {} end={} winner={}", w.underlying, w.end_ts, winner_side,
-                            );
+                            match store.label_comeback_shadow_window(
+                                &w.underlying, w.end_ts, &winner_side, now,
+                            ) {
+                                Ok(rows) => tracing::info!(
+                                    "comeback settle {} end={} winner={} labeled_shadow_observations={rows}",
+                                    w.underlying, w.end_ts, winner_side,
+                                ),
+                                Err(e) => tracing::warn!(
+                                    "comeback shadow label failed {} end={}: {e}",
+                                    w.underlying, w.end_ts,
+                                ),
+                            }
                         }
                         // 结算后退役旧窗口 tracker(释放内存:该期已结算,tracker 不再需要)。
                         recorder.evict(w.end_ts);
@@ -3271,12 +3384,15 @@ mod tests {
         let cfg_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/strategy.toml");
         let cfg = Config::load(cfg_path).expect("load config");
         assert!(cfg.comeback.enabled);
+        assert!(cfg.comeback.shadow_only, "主配置必须将 comeback 保持在影子模式");
+        assert_eq!(cfg.comeback.observation_interval_s, 5);
         let cb_cfg = comeback::ComebackCfg {
             tier1_max: cfg.comeback.tier1_max, tier1_size: cfg.comeback.tier1_size,
             tier2_max: cfg.comeback.tier2_max, tier2_size: cfg.comeback.tier2_size,
             tier3_size: cfg.comeback.tier3_size, window: cfg.comeback.window,
             min_entry_price: cfg.comeback.min_entry_price, revert: cfg.comeback.revert,
         };
+        // 旧函数仍可生成研究特征；主循环在 shadow_only=true 时不会使用它创建订单。
         // best_ask=0.10 < 0.15 -> tier1 $5
         // 0.20 在 tier2 区(>= min_entry_price 0.15;止血砍掉 <0.15 深跌死区)
         let d = comeback::decide_buy(0.20, Some(0.345), false, &cb_cfg);

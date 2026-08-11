@@ -42,6 +42,48 @@ pub struct Fill {
     pub minutes: i64,
 }
 
+/// 在决策时刻可见的 comeback 双边路径观测。该记录不表示交易意图；它覆盖赢家与输家，
+/// 是后续构建条件胜率模型、检测数据缺口和回放影子决策的最小原始契约。
+#[derive(Debug, Clone)]
+pub struct ComebackObservation {
+    pub window_end_ts: i64,
+    pub underlying: String,
+    pub condition_id: String,
+    pub side: String,
+    pub observed_ts: i64,
+    pub best_bid: f64,
+    pub best_ask: f64,
+    pub cum_bid_depth: f64,
+    pub cum_ask_depth: f64,
+    pub anchor_price: Option<f64>,
+    pub anchor_ts: Option<i64>,
+    pub oracle_price: Option<f64>,
+    pub oracle_ts: Option<i64>,
+    pub seconds_to_end: i64,
+    pub winner_p15_feature: Option<f64>,
+    pub running_low: f64,
+    pub rebound_bps: f64,
+    pub direction: Option<String>,
+    pub data_quality: String,
+}
+
+/// 旧 comeback 规则在同一观测上的影子结果。`legacy_candidate` 绝不表示下单授权。
+#[derive(Debug, Clone)]
+pub struct ComebackShadowDecision {
+    pub observation_id: i64,
+    pub window_end_ts: i64,
+    pub underlying: String,
+    pub side: String,
+    pub strategy_version: String,
+    pub price_extreme: bool,
+    pub rebound_confirmed: bool,
+    pub orderflow_confirmed: bool,
+    pub direction_aligned: Option<bool>,
+    pub legacy_candidate: bool,
+    pub reason: String,
+    pub decided_ts: i64,
+}
+
 pub struct Store {
     pub conn: Connection,
 }
@@ -259,9 +301,115 @@ impl Store {
                percentile_15 REAL,
                sample_size INTEGER,
                updated_ts INTEGER
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS comeback_observations (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               window_end_ts INTEGER NOT NULL,
+               underlying TEXT NOT NULL,
+               condition_id TEXT NOT NULL,
+               side TEXT NOT NULL,
+               observed_ts INTEGER NOT NULL,
+               best_bid REAL NOT NULL,
+               best_ask REAL NOT NULL,
+               cum_bid_depth REAL NOT NULL,
+               cum_ask_depth REAL NOT NULL,
+               anchor_price REAL,
+               anchor_ts INTEGER,
+               oracle_price REAL,
+               oracle_ts INTEGER,
+               seconds_to_end INTEGER NOT NULL,
+               winner_p15_feature REAL,
+               running_low REAL NOT NULL,
+               rebound_bps REAL NOT NULL,
+               direction TEXT,
+               data_quality TEXT NOT NULL,
+               final_side TEXT,
+               resolved_ts INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_cbo_window_side_time
+               ON comeback_observations(window_end_ts, underlying, side, observed_ts);
+             CREATE TABLE IF NOT EXISTS comeback_shadow_decisions (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               observation_id INTEGER NOT NULL,
+               window_end_ts INTEGER NOT NULL,
+               underlying TEXT NOT NULL,
+               side TEXT NOT NULL,
+               strategy_version TEXT NOT NULL,
+               price_extreme INTEGER NOT NULL,
+               rebound_confirmed INTEGER NOT NULL,
+               orderflow_confirmed INTEGER NOT NULL,
+               direction_aligned INTEGER,
+               legacy_candidate INTEGER NOT NULL,
+               reason TEXT NOT NULL,
+               decided_ts INTEGER NOT NULL,
+               final_side TEXT,
+               resolved_ts INTEGER,
+               FOREIGN KEY(observation_id) REFERENCES comeback_observations(id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_cbsd_window_version
+               ON comeback_shadow_decisions(window_end_ts, underlying, strategy_version);",
         )?;
         Ok(())
+    }
+
+    /// 写入一次在决策时可见的双边盘口与 oracle 路径观测，并返回其不可变 ID。
+    pub fn insert_comeback_observation(&self, o: &ComebackObservation) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO comeback_observations (
+               window_end_ts, underlying, condition_id, side, observed_ts,
+               best_bid, best_ask, cum_bid_depth, cum_ask_depth,
+               anchor_price, anchor_ts, oracle_price, oracle_ts, seconds_to_end,
+               winner_p15_feature, running_low, rebound_bps, direction, data_quality
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+            rusqlite::params![
+                o.window_end_ts, o.underlying, o.condition_id, o.side, o.observed_ts,
+                o.best_bid, o.best_ask, o.cum_bid_depth, o.cum_ask_depth,
+                o.anchor_price, o.anchor_ts, o.oracle_price, o.oracle_ts, o.seconds_to_end,
+                o.winner_p15_feature, o.running_low, o.rebound_bps, o.direction, o.data_quality,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// 记录一个旧规则的影子结果。调用方不能从该函数取得可执行交易指令。
+    pub fn insert_comeback_shadow_decision(&self, d: &ComebackShadowDecision) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO comeback_shadow_decisions (
+               observation_id, window_end_ts, underlying, side, strategy_version,
+               price_extreme, rebound_confirmed, orderflow_confirmed, direction_aligned,
+               legacy_candidate, reason, decided_ts
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            rusqlite::params![
+                d.observation_id, d.window_end_ts, d.underlying, d.side, d.strategy_version,
+                d.price_extreme as i64, d.rebound_confirmed as i64, d.orderflow_confirmed as i64,
+                d.direction_aligned.map(|v| v as i64), d.legacy_candidate as i64,
+                d.reason, d.decided_ts,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 为一个已结算窗口的所有观测与影子决策写入最终标签。返回更新的观测行数。
+    pub fn label_comeback_shadow_window(
+        &self,
+        underlying: &str,
+        window_end_ts: i64,
+        winner_side: &str,
+        resolved_ts: i64,
+    ) -> Result<usize> {
+        let updated = self.conn.execute(
+            "UPDATE comeback_observations
+             SET final_side=?1, resolved_ts=?2
+             WHERE underlying=?3 AND window_end_ts=?4 AND final_side IS NULL",
+            rusqlite::params![winner_side, resolved_ts, underlying, window_end_ts],
+        )?;
+        self.conn.execute(
+            "UPDATE comeback_shadow_decisions
+             SET final_side=?1, resolved_ts=?2
+             WHERE underlying=?3 AND window_end_ts=?4 AND final_side IS NULL",
+            rusqlite::params![winner_side, resolved_ts, underlying, window_end_ts],
+        )?;
+        Ok(updated)
     }
 
     /// 写入一条 comeback_dist 记录(每期结算后调用,永久累积)。
@@ -1383,5 +1531,62 @@ mod tests {
         let n_final: i64 = store2.conn.query_row("SELECT COUNT(*) FROM sim_positions", [], |r| r.get(0)).unwrap();
         assert_eq!(n_final, 3, "idempotent migration preserves rows");
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn comeback_shadow_observation_and_decision_are_labeled_on_resolution() {
+        let store = Store::open(":memory:").unwrap();
+        let observation = ComebackObservation {
+            window_end_ts: 1_300,
+            underlying: "eth".into(),
+            condition_id: "condition-1".into(),
+            side: "up".into(),
+            observed_ts: 1_120,
+            best_bid: 0.18,
+            best_ask: 0.20,
+            cum_bid_depth: 120.0,
+            cum_ask_depth: 80.0,
+            anchor_price: Some(2_000.0),
+            anchor_ts: Some(1_005),
+            oracle_price: Some(2_010.0),
+            oracle_ts: Some(1_118),
+            seconds_to_end: 180,
+            winner_p15_feature: Some(0.22),
+            running_low: 0.18,
+            rebound_bps: 1_111.11,
+            direction: Some("up".into()),
+            data_quality: "confirmed".into(),
+        };
+        let observation_id = store.insert_comeback_observation(&observation).unwrap();
+        store.insert_comeback_shadow_decision(&ComebackShadowDecision {
+            observation_id,
+            window_end_ts: 1_300,
+            underlying: "eth".into(),
+            side: "up".into(),
+            strategy_version: "comeback_legacy_shadow_v1".into(),
+            price_extreme: true,
+            rebound_confirmed: true,
+            orderflow_confirmed: true,
+            direction_aligned: Some(true),
+            legacy_candidate: true,
+            reason: "legacy_candidate_shadow_only".into(),
+            decided_ts: 1_120,
+        }).unwrap();
+
+        assert_eq!(store.label_comeback_shadow_window("eth", 1_300, "up", 1_301).unwrap(), 1);
+        let (obs_final, decision_final): (String, String) = store.conn.query_row(
+            "SELECT o.final_side, d.final_side
+             FROM comeback_observations o
+             JOIN comeback_shadow_decisions d ON d.observation_id=o.id
+             WHERE o.id=?1",
+            [observation_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(obs_final, "up");
+        assert_eq!(decision_final, "up");
+        let legacy_rows: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM comeback_dist", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(legacy_rows, 0, "shadow samples must not require winner-only rows");
     }
 }
