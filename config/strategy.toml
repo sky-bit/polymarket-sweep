@@ -68,6 +68,8 @@ periods = 5       # (保留,动态策略用 streak 阈值代替)
 [fourh]
 # 4h 双策略引擎(独立于 5m comeback):趋势(T4*)+ 跟单(F4*)。
 enabled = true
+# P0: EMA/RSI、旧趋势和外部钱包交易仅记录为影子候选，不创建 4h 仓位。
+shadow_only = true
 underlyings = ["btc", "eth", "sol", "xrp"]
 scale = 0.01          # 跟单比例:外部 usdcSize * scale = 我下注金额
 follow_wallet = "0xb55fa1296e6ec55d0ce53d93b9237389f11764d4"
@@ -114,6 +116,8 @@ trend_hedge_ratio = 0.1
 # 20s 门仍避免卖在最后冲刺,但能抓到倒数 1-2 分钟的 0.40 交叉。
 # 数据(298笔实际单 5股模拟):持有 -$1.56 vs 0.40止盈 +$317(+$1.07/笔)。方向动态(Yes/No 都适用)。
 enabled = true
+# P0: P15、连胜、时段偏好与均线只记录为影子候选，不创建 hongmeng 仓位。
+shadow_only = true
 # 2026-08-11 暂停买入:实盘 120 笔胜率 5%、净 PnL -$8.40(深跌<0.10 失血区)。
 # buy_enabled=false 停新开仓,结算/对账/止盈照常。改回 true 恢复。
 buy_enabled = false

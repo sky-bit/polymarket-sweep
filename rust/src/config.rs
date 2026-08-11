@@ -167,6 +167,9 @@ impl Default for StrategyD {
 pub struct Fourh {
     #[serde(default = "default_fh_enabled")]
     pub enabled: bool,
+    /// true 时仅记录趋势、指标和跟单候选，不创建 4h 仓位。
+    #[serde(default = "default_fh_shadow_only")]
+    pub shadow_only: bool,
     #[serde(default = "default_fh_underlyings")]
     pub underlyings: Vec<String>,
     /// 跟单比例:外部 usdcSize * scale = 我下注金额(0.01 = 1/100)。
@@ -234,6 +237,7 @@ pub struct Fourh {
     pub max_per_window: f64,      // 每窗口投资上限
 }
 fn default_fh_enabled() -> bool { false }
+fn default_fh_shadow_only() -> bool { true }
 fn default_fh_underlyings() -> Vec<String> {
     vec!["btc".into(), "eth".into(), "sol".into(), "xrp".into()]
 }
@@ -268,6 +272,7 @@ impl Default for Fourh {
     fn default() -> Self {
         Self {
             enabled: default_fh_enabled(),
+            shadow_only: default_fh_shadow_only(),
             underlyings: default_fh_underlyings(),
             scale: default_fh_scale(),
             follow_wallet: default_fh_wallet(),
@@ -306,6 +311,9 @@ impl Default for Fourh {
 pub struct Hongmeng {
     #[serde(default = "default_hm_enabled")]
     pub enabled: bool,
+    /// true 时仅记录三条规则的候选与特征，不创建 hongmeng 仓位。
+    #[serde(default = "default_hm_shadow_only")]
+    pub shadow_only: bool,
     /// 买入开关(2026-08-11):false 时停止新开仓,但结算/对账/止盈照常跑
     /// (已有持仓正常结算 + 可止盈)。市场方向持续错误时临时止损用。默认 true。
     #[serde(default = "default_hm_buy_enabled")]
@@ -347,6 +355,7 @@ pub struct Hongmeng {
     pub take_profit_sample_s: i64,
 }
 fn default_hm_enabled() -> bool { false }
+fn default_hm_shadow_only() -> bool { true }
 fn default_hm_buy_enabled() -> bool { true }
 fn default_hm_mode() -> String { "paper".into() }
 fn default_hm_shares() -> f64 { 5.0 }
@@ -357,7 +366,8 @@ fn default_hm_take_profit_sample_s() -> i64 { 10 }
 impl Default for Hongmeng {
     fn default() -> Self {
         Self {
-            enabled: default_hm_enabled(), buy_enabled: default_hm_buy_enabled(),
+            enabled: default_hm_enabled(), shadow_only: default_hm_shadow_only(),
+            buy_enabled: default_hm_buy_enabled(),
             mode: default_hm_mode(), shares: default_hm_shares(),
             max_bet_usdc: 0.0, strategies: Vec::new(), underlyings: Vec::new(),
             order_mode: default_hm_order_mode(),

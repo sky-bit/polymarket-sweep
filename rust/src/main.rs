@@ -37,7 +37,10 @@ use signal::{buy_signal_inputs, compute_signal, entry_gate, SignalDecision};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use store::{ComebackObservation, ComebackShadowDecision, Fill, Store};
+use store::{
+    ComebackObservation, ComebackShadowDecision, Fill, Store, StrategyShadowDecision,
+    StrategyShadowObservation,
+};
 use ws::market::{MarketEvent, MarketFeed};
 use ws::rtds::{rtds_loop, PriceState};
 
@@ -734,6 +737,11 @@ async fn settle_hongmeng_orphans(
                 }
                 match store.settle_hongmeng_window(we, &underlying, winner_side) {
                     Ok((sn, realized)) => {
+                        if let Err(e) = store.label_strategy_shadow_window(
+                            "hongmeng_", &underlying, we, winner_side, now,
+                        ) {
+                            tracing::warn!("hongmeng orphan shadow label {underlying} {we}: {e}");
+                        }
                         total_realized += realized;
                         tracing::info!(
                             "hongmeng orphan {underlying} end={we} winner={winner_side} settled={sn} realized={realized:.2}"
@@ -1540,10 +1548,10 @@ async fn main() -> Result<()> {
                 // 每个策略在同一事件中复用这一份评估，保证标的级新鲜度、锚点时机、
                 // 到期缓冲和价格死区的含义完全一致。该服务仅判定方向基线；
                 // 各策略仍需执行自身的盘口、概率、规模与风险门控。
-                let shared_direction = {
+                let (shared_direction, shared_observed_price) = {
                     let ps = prices.lock().unwrap();
                     let (observed_price, observed_ts) = ps.observation(&symbol_for(&w.underlying));
-                    assess_direction(DirectionInput {
+                    let assessment = assess_direction(DirectionInput {
                         window_minutes: w.minutes,
                         now_ts: now,
                         start_ts: w.start_ts,
@@ -1552,7 +1560,8 @@ async fn main() -> Result<()> {
                         anchor_ts: ref_captured_at.get(&asset_id).copied(),
                         observed_price,
                         observed_ts,
-                    })
+                    });
+                    (assessment, observed_price)
                 };
 
                 // 空盘口(无 asks)→ 无流动性,不交易(绝不回退到合成价格)。盘口到了但无
@@ -1613,8 +1622,7 @@ async fn main() -> Result<()> {
                         } else {
                             cfg.hongmeng.strategies.iter().map(|s| s.as_str()).collect()
                         };
-                        // 买入开关(2026-08-11):buy_enabled=false 时跳过开仓决策(止盈/结算仍跑)。
-                        if !cfg.hongmeng.buy_enabled { hm_strats = Vec::new(); }
+                        // 影子模式与 buy_enabled=false 均仍评估并记录候选；它们只禁止后续执行。
                         for marker in hm_strats {
                             let combo = (w.end_ts, w.underlying.clone(), marker.to_string());
                             if hm_trig.contains(&combo) { continue; }
@@ -1636,6 +1644,60 @@ async fn main() -> Result<()> {
                                 tracing::debug!("hongmeng eval {0} end={1} yes={yes_prob:.3} thr={threshold:.3} → {decision:?}",
                                     w.underlying, w.end_ts);
                             }
+                            let (candidate_side, intended_usdc, eligible, decision_reason) = match &decision {
+                                hongmeng::HmDecision::Buy { direction, bet } => {
+                                    (Some((*direction).to_string()), Some(*bet), true, "legacy_rule_candidate".to_string())
+                                }
+                                hongmeng::HmDecision::Skip { reason } => (None, None, false, (*reason).to_string()),
+                            };
+                            let intended_price = candidate_side.as_deref().map(|d| {
+                                if d == "Yes" { yes_prob } else { 1.0 - yes_prob }
+                            });
+                            let quality = shared_direction.reason().to_string();
+                            let observation = StrategyShadowObservation {
+                                strategy: format!("hongmeng_{marker}"),
+                                window_end_ts: w.end_ts,
+                                underlying: w.underlying.clone(),
+                                condition_id: cond.clone(),
+                                observed_ts: now,
+                                up_ask: if side == "up" { Some(ask) } else { None },
+                                down_ask: if side == "down" { Some(ask) } else { None },
+                                reference_price: w.reference_price,
+                                observed_price: shared_observed_price,
+                                data_quality: quality.clone(),
+                                features_json: serde_json::json!({
+                                    "yes_prob": yes_prob,
+                                    "threshold_p15": threshold,
+                                    "ma_yes_open": ma,
+                                    "momentum_yes": momentum_yes,
+                                    "time_preference": format!("{pref:?}"),
+                                    "trend": hm_streak.get(&w.underlying),
+                                    "direction_quality": quality,
+                                }).to_string(),
+                            };
+                            match store.insert_strategy_shadow_observation(&observation) {
+                                Ok(observation_id) => {
+                                    let shadow = StrategyShadowDecision {
+                                        observation_id,
+                                        strategy: format!("hongmeng_{marker}"),
+                                        window_end_ts: w.end_ts,
+                                        underlying: w.underlying.clone(),
+                                        candidate: marker.to_string(),
+                                        candidate_side,
+                                        intended_price,
+                                        intended_usdc,
+                                        eligible,
+                                        reason: decision_reason,
+                                        decided_ts: now,
+                                    };
+                                    if let Err(e) = store.insert_strategy_shadow_decision(&shadow) {
+                                        tracing::warn!("hongmeng shadow decision write failed: {e}");
+                                    }
+                                }
+                                Err(e) => tracing::warn!("hongmeng shadow observation write failed: {e}"),
+                            }
+                            // winner-P15/时段/连胜规则在默认影子模式或显式暂停买入时不得下单。
+                            if cfg.hongmeng.shadow_only || !cfg.hongmeng.buy_enabled { continue; }
                             if let hongmeng::HmDecision::Buy { direction, .. } = decision {
                                 // 风控门:日停/冷却触发时跳过 hongmeng 新开仓。
                                 if !risk_gate!(now) { continue; }
@@ -2447,6 +2509,14 @@ async fn main() -> Result<()> {
                         ) {
                             tracing::warn!("hongmeng period insert failed {} end={}: {e}", w.underlying, w.end_ts);
                         } else {
+                            if let Err(e) = store.label_strategy_shadow_window(
+                                "hongmeng_", &w.underlying, w.end_ts, winner_side, now,
+                            ) {
+                                tracing::warn!(
+                                    "hongmeng shadow label failed {} end={}: {e}",
+                                    w.underlying, w.end_ts,
+                                );
+                            }
                             // 结算前核对 GTC 挂单:未成交 → 取消 + CANCELLED,防幻影结算。
                             if let Err(e) = reconcile_hongmeng_pending(&mut store, &mut hm_pb, w.end_ts, &w.underlying).await {
                                 tracing::warn!("hongmeng reconcile pending {} end={} failed: {e}", w.underlying, w.end_ts);

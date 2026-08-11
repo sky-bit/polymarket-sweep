@@ -84,6 +84,39 @@ pub struct ComebackShadowDecision {
     pub decided_ts: i64,
 }
 
+/// 任意策略在决策时刻可见的可回放观测。features_json 只保存当时可用的特征，
+/// 不得写入结算结果或未来价格。
+#[derive(Debug, Clone)]
+pub struct StrategyShadowObservation {
+    pub strategy: String,
+    pub window_end_ts: i64,
+    pub underlying: String,
+    pub condition_id: String,
+    pub observed_ts: i64,
+    pub up_ask: Option<f64>,
+    pub down_ask: Option<f64>,
+    pub reference_price: Option<f64>,
+    pub observed_price: Option<f64>,
+    pub data_quality: String,
+    pub features_json: String,
+}
+
+/// 与影子观测关联的规则候选。candidate 表示旧规则会做什么，但不授权交易。
+#[derive(Debug, Clone)]
+pub struct StrategyShadowDecision {
+    pub observation_id: i64,
+    pub strategy: String,
+    pub window_end_ts: i64,
+    pub underlying: String,
+    pub candidate: String,
+    pub candidate_side: Option<String>,
+    pub intended_price: Option<f64>,
+    pub intended_usdc: Option<f64>,
+    pub eligible: bool,
+    pub reason: String,
+    pub decided_ts: i64,
+}
+
 pub struct Store {
     pub conn: Connection,
 }
@@ -117,6 +150,7 @@ impl Store {
         Self::create_comeback_tables(&conn)?;
         // 红盟量化(hongmeng)独立引擎表:periods(期结算,阈值/均线数据源)+ threshold + trades(独立记账)。
         Self::create_hongmeng_tables(&conn)?;
+        Self::create_strategy_shadow_tables(&conn)?;
         // 双策略:sim_pnl 加 strategy 列 + 自增 PK(同一秒 A/B 两笔结算不再冲突)。
         // 旧表 PK 是 ts(单策略),迁移为 id AUTOINCREMENT + strategy DEFAULT 'A'。
         Self::migrate_sim_pnl_dual_strategy(&conn)?;
@@ -139,6 +173,50 @@ impl Store {
     /// SQLite **不支持** `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`(实测 bundled 3.45.0 报
     /// `near "EXISTS": syntax error`),故用 PRAGMA table_info 判列、仅缺失时 ALTER —— 幂等。
     /// 表不存在(测试 :memory: / 全新库,由 Python 建表)时跳过。
+    /// 通用影子数据表:策略规则的输入、候选和结算标签与执行账本完全分离。
+    fn create_strategy_shadow_tables(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS strategy_shadow_observations (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               strategy TEXT NOT NULL,
+               window_end_ts INTEGER NOT NULL,
+               underlying TEXT NOT NULL,
+               condition_id TEXT NOT NULL,
+               observed_ts INTEGER NOT NULL,
+               up_ask REAL,
+               down_ask REAL,
+               reference_price REAL,
+               observed_price REAL,
+               data_quality TEXT NOT NULL,
+               features_json TEXT NOT NULL,
+               final_side TEXT,
+               resolved_ts INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_ssobs_window_strategy
+               ON strategy_shadow_observations(strategy, window_end_ts, underlying, observed_ts);
+             CREATE TABLE IF NOT EXISTS strategy_shadow_decisions (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               observation_id INTEGER NOT NULL,
+               strategy TEXT NOT NULL,
+               window_end_ts INTEGER NOT NULL,
+               underlying TEXT NOT NULL,
+               candidate TEXT NOT NULL,
+               candidate_side TEXT,
+               intended_price REAL,
+               intended_usdc REAL,
+               eligible INTEGER NOT NULL,
+               reason TEXT NOT NULL,
+               decided_ts INTEGER NOT NULL,
+               final_side TEXT,
+               resolved_ts INTEGER,
+               FOREIGN KEY(observation_id) REFERENCES strategy_shadow_observations(id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_ssdec_window_strategy
+               ON strategy_shadow_decisions(strategy, window_end_ts, underlying, candidate);",
+        )?;
+        Ok(())
+    }
+
     fn migrate_legacy_columns(conn: &Connection) -> Result<()> {
         for table in ["sim_fills", "signals"] {
             if !Self::table_exists(conn, table)? {
@@ -408,6 +486,64 @@ impl Store {
              SET final_side=?1, resolved_ts=?2
              WHERE underlying=?3 AND window_end_ts=?4 AND final_side IS NULL",
             rusqlite::params![winner_side, resolved_ts, underlying, window_end_ts],
+        )?;
+        Ok(updated)
+    }
+
+    /// 写入通用策略影子观测，并返回不可变观测 ID。
+    pub fn insert_strategy_shadow_observation(&self, o: &StrategyShadowObservation) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO strategy_shadow_observations (
+               strategy, window_end_ts, underlying, condition_id, observed_ts,
+               up_ask, down_ask, reference_price, observed_price, data_quality, features_json
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            rusqlite::params![
+                o.strategy, o.window_end_ts, o.underlying, o.condition_id, o.observed_ts,
+                o.up_ask, o.down_ask, o.reference_price, o.observed_price, o.data_quality,
+                o.features_json,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// 写入规则候选；eligible=true 仅表示旧规则满足自身条件，绝不表示交易授权。
+    pub fn insert_strategy_shadow_decision(&self, d: &StrategyShadowDecision) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO strategy_shadow_decisions (
+               observation_id, strategy, window_end_ts, underlying, candidate, candidate_side,
+               intended_price, intended_usdc, eligible, reason, decided_ts
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            rusqlite::params![
+                d.observation_id, d.strategy, d.window_end_ts, d.underlying, d.candidate,
+                d.candidate_side, d.intended_price, d.intended_usdc, d.eligible as i64,
+                d.reason, d.decided_ts,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 为某策略的已结算窗口回填赢家方向。返回更新的观测数。
+    pub fn label_strategy_shadow_window(
+        &self,
+        strategy_prefix: &str,
+        underlying: &str,
+        window_end_ts: i64,
+        winner_side: &str,
+        resolved_ts: i64,
+    ) -> Result<usize> {
+        let like = format!("{strategy_prefix}%");
+        let updated = self.conn.execute(
+            "UPDATE strategy_shadow_observations
+             SET final_side=?1, resolved_ts=?2
+             WHERE strategy LIKE ?3 AND underlying=?4 AND window_end_ts=?5 AND final_side IS NULL",
+            rusqlite::params![winner_side, resolved_ts, like, underlying, window_end_ts],
+        )?;
+        let like = format!("{strategy_prefix}%");
+        self.conn.execute(
+            "UPDATE strategy_shadow_decisions
+             SET final_side=?1, resolved_ts=?2
+             WHERE strategy LIKE ?3 AND underlying=?4 AND window_end_ts=?5 AND final_side IS NULL",
+            rusqlite::params![winner_side, resolved_ts, like, underlying, window_end_ts],
         )?;
         Ok(updated)
     }
@@ -1588,5 +1724,90 @@ mod tests {
             "SELECT COUNT(*) FROM comeback_dist", [], |row| row.get(0),
         ).unwrap();
         assert_eq!(legacy_rows, 0, "shadow samples must not require winner-only rows");
+    }
+
+    #[test]
+    fn strategy_shadow_observation_and_decision_are_labeled_on_resolution() {
+        let store = Store::open(":memory:").unwrap();
+        let observation = StrategyShadowObservation {
+            strategy: "fourh_indicator".into(),
+            window_end_ts: 14_400,
+            underlying: "btc".into(),
+            condition_id: "fourh-condition".into(),
+            observed_ts: 14_100,
+            up_ask: Some(0.63),
+            down_ask: Some(0.39),
+            reference_price: Some(100_000.0),
+            observed_price: Some(100_350.0),
+            data_quality: "confirmed".into(),
+            features_json: "{\"rsi\":58.0}".into(),
+        };
+        let observation_id = store.insert_strategy_shadow_observation(&observation).unwrap();
+        store.insert_strategy_shadow_decision(&StrategyShadowDecision {
+            observation_id,
+            strategy: "fourh_indicator".into(),
+            window_end_ts: 14_400,
+            underlying: "btc".into(),
+            candidate: "indicator".into(),
+            candidate_side: Some("up".into()),
+            intended_price: Some(0.63),
+            intended_usdc: Some(3.0),
+            eligible: true,
+            reason: "indicator_open_candidate".into(),
+            decided_ts: 14_100,
+        }).unwrap();
+
+        let other_observation_id = store.insert_strategy_shadow_observation(&StrategyShadowObservation {
+            strategy: "comeback_shadow".into(),
+            window_end_ts: 14_400,
+            underlying: "btc".into(),
+            condition_id: "other-condition".into(),
+            observed_ts: 14_100,
+            up_ask: None,
+            down_ask: None,
+            reference_price: None,
+            observed_price: None,
+            data_quality: "indeterminate".into(),
+            features_json: "{}".into(),
+        }).unwrap();
+        store.insert_strategy_shadow_decision(&StrategyShadowDecision {
+            observation_id: other_observation_id,
+            strategy: "comeback_shadow".into(),
+            window_end_ts: 14_400,
+            underlying: "btc".into(),
+            candidate: "legacy".into(),
+            candidate_side: Some("up".into()),
+            intended_price: None,
+            intended_usdc: None,
+            eligible: false,
+            reason: "prefix_isolation".into(),
+            decided_ts: 14_100,
+        }).unwrap();
+
+        assert_eq!(
+            store.label_strategy_shadow_window("fourh_", "btc", 14_400, "up", 14_401).unwrap(),
+            1,
+        );
+        let (obs_final, decision_final): (String, String) = store.conn.query_row(
+            "SELECT o.final_side, d.final_side
+             FROM strategy_shadow_observations o
+             JOIN strategy_shadow_decisions d ON d.observation_id=o.id
+             WHERE o.id=?1",
+            [observation_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(obs_final, "up");
+        assert_eq!(decision_final, "up");
+
+        let (other_obs_final, other_decision_final): (Option<String>, Option<String>) = store.conn.query_row(
+            "SELECT o.final_side, d.final_side
+             FROM strategy_shadow_observations o
+             JOIN strategy_shadow_decisions d ON d.observation_id=o.id
+             WHERE o.id=?1",
+            [other_observation_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(other_obs_final, None, "strategy prefix must not label other observations");
+        assert_eq!(other_decision_final, None, "strategy prefix must not label other decisions");
     }
 }

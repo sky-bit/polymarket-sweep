@@ -21,7 +21,9 @@ use crate::direction::{assess as assess_direction, Direction, DirectionInput};
 use crate::engine::{bucket_start_dur, discover_bucket_dur, FOUR_HOUR_SECS};
 use crate::indicator::{indicator_decide, IndicatorCfg, IndicatorDecision, IndicatorState};
 use crate::market_state::parse_window;
-use crate::store::{Fill, Store};
+use crate::store::{
+    Fill, Store, StrategyShadowDecision, StrategyShadowObservation,
+};
 use crate::ws::market::{MarketEvent, MarketFeed};
 
 /// 趋势 marker:underlying 首字母。btc->T4B, eth->T4E, sol->T4S, xrp->T4X。
@@ -37,6 +39,48 @@ fn follow_marker(underlying: &str) -> &'static str {
     match underlying {
         "btc" => "F4B", "eth" => "F4E", "sol" => "F4S", "xrp" => "F4X",
         _ => "F4B",
+    }
+}
+
+/// 写入 4h 规则候选的决策时快照。`eligible` 只描述旧规则是否触发，绝不授权下单。
+#[allow(clippy::too_many_arguments)]
+fn record_fourh_shadow(
+    store: &Store,
+    strategy: &str,
+    window_end_ts: i64,
+    underlying: &str,
+    condition_id: &str,
+    up_ask: Option<f64>,
+    down_ask: Option<f64>,
+    reference_price: Option<f64>,
+    observed_price: Option<f64>,
+    data_quality: &str,
+    features_json: String,
+    candidate: &str,
+    candidate_side: Option<String>,
+    intended_price: Option<f64>,
+    intended_usdc: Option<f64>,
+    eligible: bool,
+    reason: String,
+    now: i64,
+) {
+    let observation = StrategyShadowObservation {
+        strategy: strategy.to_string(), window_end_ts, underlying: underlying.to_string(),
+        condition_id: condition_id.to_string(), observed_ts: now, up_ask, down_ask,
+        reference_price, observed_price, data_quality: data_quality.to_string(), features_json,
+    };
+    match store.insert_strategy_shadow_observation(&observation) {
+        Ok(observation_id) => {
+            let decision = StrategyShadowDecision {
+                observation_id, strategy: strategy.to_string(), window_end_ts,
+                underlying: underlying.to_string(), candidate: candidate.to_string(), candidate_side,
+                intended_price, intended_usdc, eligible, reason, decided_ts: now,
+            };
+            if let Err(e) = store.insert_strategy_shadow_decision(&decision) {
+                tracing::warn!("fourh shadow decision write failed {strategy}/{underlying}: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("fourh shadow observation write failed {strategy}/{underlying}: {e}"),
     }
 }
 
@@ -348,6 +392,30 @@ pub async fn four_h_loop(
                                     }
                                     ts.fav_side = Some(fav.to_string());
                                     let act = trend_decide(&fh, up_ask, down_ask, ts);
+                                    let (candidate_side, intended_usdc, eligible, reason) = match &act {
+                                        TrendAction::None => (None, None, false, "trend_conditions_not_met".to_string()),
+                                        TrendAction::Probe { side, usdc } => {
+                                            (Some(side.clone()), Some(*usdc), true, "trend_probe_candidate".to_string())
+                                        }
+                                        TrendAction::Tier { side, tier_idx, usdc } => {
+                                            (Some(side.clone()), Some(*usdc), true, format!("trend_tier_{tier_idx}_candidate"))
+                                        }
+                                    };
+                                    let intended_price = candidate_side.as_deref().map(|s| if s == "up" { up_ask } else { down_ask });
+                                    record_fourh_shadow(
+                                        &store, "fourh_trend", end_ts, &underlying, &cond,
+                                        Some(up_ask), Some(down_ask), None, None, "legacy_trend_no_oracle",
+                                        serde_json::json!({
+                                            "favorite_side": fav,
+                                            "ask_size": ask_size,
+                                            "trend_done_tiers": ts.done_tiers,
+                                            "probed": ts.probed,
+                                        }).to_string(),
+                                        "trend", candidate_side, intended_price, intended_usdc, eligible, reason, now_ts(),
+                                    );
+                                    if fh.shadow_only {
+                                        continue;
+                                    }
                                     match act {
                                         TrendAction::None => {}
                                         TrendAction::Probe { side: ps, usdc } => {
@@ -373,6 +441,24 @@ pub async fn four_h_loop(
                         let _ = (cond, end_ts);
                     }
                     Ok(Some(MarketEvent::MarketResolved { assets_ids, winning_asset_id })) => {
+                        let winner_side = ctx.get(&winning_asset_id)
+                            .map(|(_, _, _, side)| side.as_str())
+                            .unwrap_or("");
+                        let mut shadow_labeled: HashSet<(String, i64)> = HashSet::new();
+                        for asset_id in &assets_ids {
+                            if let Some((_, underlying, end_ts, _)) = ctx.get(asset_id) {
+                                let key = (underlying.clone(), *end_ts);
+                                if !winner_side.is_empty() && shadow_labeled.insert(key) {
+                                    if let Err(e) = store.label_strategy_shadow_window(
+                                        "fourh_", underlying, *end_ts, winner_side, now_ts(),
+                                    ) {
+                                        tracing::warn!(
+                                            "fourh shadow label failed {underlying} end={end_ts}: {e}",
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         for asset_id in &assets_ids {
                             if let Some(positions) = bought.remove(asset_id) {
                                 let cond = ctx.get(asset_id).map(|(c, _, _, _)| c.clone()).unwrap_or_default();
@@ -643,8 +729,38 @@ async fn review_indicators(
             observed_price: Some(ind.observed_price),
             observed_ts: Some(ind.observed_at),
         });
+        let condition_id = ctx.values()
+            .find(|(_, und, e, _)| und == u && *e == end_ts)
+            .map(|(cond, _, _, _)| cond.as_str())
+            .unwrap_or("");
         let st = ind_state.entry(u.clone()).or_insert_with(IndicatorState::new);
-        match indicator_decide(&icfg, ind, up_ask, down_ask, st, now, end_ts) {
+        let decision = indicator_decide(&icfg, ind, up_ask, down_ask, st, now, end_ts);
+        let (candidate_side, intended_usdc, eligible, reason) = match &decision {
+            IndicatorDecision::None => (None, None, false, "indicator_conditions_not_met".to_string()),
+            IndicatorDecision::Open { side, usdc } => (Some(side.clone()), Some(*usdc), true, "indicator_open_candidate".to_string()),
+            IndicatorDecision::Add { usdc } => (st.side.clone(), Some(*usdc), true, "indicator_add_candidate".to_string()),
+        };
+        let intended_price = candidate_side.as_deref().map(|side| if side == "up" { up_ask } else { down_ask });
+        record_fourh_shadow(
+            store, "fourh_indicator", end_ts, u, condition_id,
+            Some(up_ask), Some(down_ask), Some(anchor_price), Some(ind.observed_price),
+            shared_direction.reason(),
+            serde_json::json!({
+                "ema_fast": ind.ema_fast,
+                "ema_slow": ind.ema_slow,
+                "rsi": ind.rsi,
+                "atr_pct": ind.atr_pct,
+                "vol_ratio": ind.vol_ratio,
+                "last_close": ind.last_close,
+                "prev_close": ind.prev_close,
+                "indicator_observed_at": ind.observed_at,
+            }).to_string(),
+            "indicator", candidate_side, intended_price, intended_usdc, eligible, reason, now,
+        );
+        if fh.shadow_only {
+            continue;
+        }
+        match decision {
             IndicatorDecision::None => {}
             IndicatorDecision::Open { side, usdc } => {
                 let Some(candidate_direction) = Direction::from_str(&side) else {
@@ -712,6 +828,13 @@ async fn settle_fourh_orphans(store: &mut Store, pb: &mut AnyBroker, now: i64) -
             Some("Down") => "down",
             _ => "",
         };
+        if !winner.is_empty() {
+            if let Err(e) = store.label_strategy_shadow_window(
+                "fourh_", &underlying, we, winner, now,
+            ) {
+                tracing::warn!("fourh orphan shadow label {underlying} {we}: {e}");
+            }
+        }
         for (cond, asset, marker, size, price, outcome) in fills {
             let (status, pnl) = if winner.is_empty() {
                 ("REFUND", 0.0)
@@ -783,8 +906,26 @@ async fn handle_follow(
         trig.insert(trig_key);
         // 按比例复制。
         let usdc = t.usdc_size * fh.scale;
+        record_fourh_shadow(
+            store, "fourh_follow", end_ts, &t.underlying, &t.condition_id,
+            if t.outcome == "Up" { Some(t.price) } else { None },
+            if t.outcome == "Down" { Some(t.price) } else { None },
+            None, None, "external_wallet_activity",
+            serde_json::json!({
+                "txhash": t.txhash,
+                "outcome": t.outcome,
+                "price": t.price,
+                "source_usdc_size": t.usdc_size,
+                "scale": fh.scale,
+            }).to_string(),
+            "follow", Some(t.outcome.clone()), Some(t.price), Some(usdc), true,
+            "follow_trade_candidate".to_string(), now_ts(),
+        );
         if usdc < 0.5 {
             continue; // 比例后太小,跳过
+        }
+        if fh.shadow_only {
+            continue;
         }
         match pb.place_buy_stake(&t.asset, &t.condition_id, usdc, t.price, 1e9).await {
             Ok(f) => {
