@@ -1388,6 +1388,8 @@ async fn main() -> Result<()> {
     // 键含 side(2026-08-11 限价单改造):up/down 各自 book 事件独立评估,保证 Yes/No 方向都能
     // 在本侧事件用本侧 best_ask 下限价单(否则只评估先到的一侧,另一方向错失)。
     let mut hm_eval_min: HashMap<(i64, String, String), i64> = HashMap::new();
+    // (window_end, underlying, side) -> 最近完整盘口。只有 Up/Down 均新鲜稳定时才可能形成可执行计划。
+    let mut hm_books: HashMap<(i64, String, String), hongmeng::BookSnapshot> = HashMap::new();
     // 止盈独立采样器(2026-08-11):买入评估每分钟一次,止盈按 take_profit_sample_s 单独高频
     // 采样(抓赢家尾盘秒拉的 0.40 交叉)。key = (window_end, underlying, side) → 上次采样 ts。
     let mut hm_tp_last: HashMap<(i64, String, String), i64> = HashMap::new();
@@ -1576,8 +1578,17 @@ async fn main() -> Result<()> {
                 // 独立 PaperBroker(hm_pb)+ 独立 hongmeng_* 表;阈值 = 红盟 P15(floor 取整)。
                 // 本块与 comeback 完全独立,不共享 pb/store 记账。
                 if hm_enabled {
+                    let hm_book_key = (w.end_ts, w.underlying.clone(), side.clone());
+                    let updates = hm_books.get(&hm_book_key).map(|b| b.updates.saturating_add(1)).unwrap_or(1);
+                    hm_books.insert(hm_book_key, hongmeng::BookSnapshot {
+                        best_bid: book.best_bid, asks: book.ask_levels.clone(), observed_ts: now, updates,
+                    });
+                    hm_books.retain(|(window_end, _, _), _| *window_end >= now - 600);
                     let mid = (book.best_bid + ask) / 2.0;
-                    let yes_prob = if side == "up" { mid } else { 1.0 - mid };
+                    let yes_prob = hm_books
+                        .get(&(w.end_ts, w.underlying.clone(), "up".to_string()))
+                        .and_then(hongmeng::BookSnapshot::midpoint)
+                        .unwrap_or_else(|| if side == "up" { mid } else { 1.0 - mid });
                     // 每分钟采样轨迹(忠实红盟:同分钟瞬态深跌不计入 winnerMinProb)。
                     hm_periods.update(&w.underlying, w.end_ts, yes_prob, now);
                     let ctx_key = (w.end_ts, w.underlying.clone());
@@ -1614,8 +1625,19 @@ async fn main() -> Result<()> {
                             );
                         }
                         if let Some((threshold, ma, momentum_yes)) = hm_ctx[&ctx_key] {
-                        let hm_shares = cfg.hongmeng.shares;
-                        let hm_max_bet = cfg.hongmeng.max_bet_usdc;
+                        let hm_shares = cfg.hongmeng.min_shares;
+                        let hm_execution_cfg = hongmeng::ExecutionCfg {
+                            min_shares: cfg.hongmeng.min_shares,
+                            price_floor: cfg.hongmeng.price_floor,
+                            price_cap: cfg.hongmeng.price_cap,
+                            target_notional_usdc: cfg.hongmeng.target_notional_usdc,
+                            max_order_notional_usdc: cfg.hongmeng.max_order_notional_usdc,
+                            book_max_age_s: cfg.hongmeng.book_max_age_s,
+                            book_parity_tolerance: cfg.hongmeng.book_parity_tolerance,
+                            book_stability_updates: cfg.hongmeng.book_stability_updates,
+                        };
+                        let up_book = hm_books.get(&(w.end_ts, w.underlying.clone(), "up".to_string()));
+                        let down_book = hm_books.get(&(w.end_ts, w.underlying.clone(), "down".to_string()));
                         // 范围限制:只跑配置的策略(空=RLD/RLT/RLM 全开)。
                         let mut hm_strats: Vec<&str> = if cfg.hongmeng.strategies.is_empty() {
                             vec!["RLD", "RLT", "RLM"]
@@ -1644,15 +1666,26 @@ async fn main() -> Result<()> {
                                 tracing::debug!("hongmeng eval {0} end={1} yes={yes_prob:.3} thr={threshold:.3} → {decision:?}",
                                     w.underlying, w.end_ts);
                             }
-                            let (candidate_side, intended_usdc, eligible, decision_reason) = match &decision {
+                            let (candidate_side, legacy_stake, legacy_reason) = match &decision {
                                 hongmeng::HmDecision::Buy { direction, bet } => {
-                                    (Some((*direction).to_string()), Some(*bet), true, "legacy_rule_candidate".to_string())
+                                    (Some((*direction).to_string()), Some(*bet), "legacy_rule_candidate".to_string())
                                 }
-                                hongmeng::HmDecision::Skip { reason } => (None, None, false, (*reason).to_string()),
+                                hongmeng::HmDecision::Skip { reason } => (None, None, (*reason).to_string()),
                             };
-                            let intended_price = candidate_side.as_deref().map(|d| {
-                                if d == "Yes" { yes_prob } else { 1.0 - yes_prob }
+                            let execution = candidate_side.as_deref().map(|direction| {
+                                hongmeng::assess_execution(direction, up_book, down_book, threshold, now, hm_execution_cfg)
                             });
+                            let (intended_price, intended_usdc, eligible, decision_reason, price_bucket, planned_shares, parity_residual) = match execution.as_ref() {
+                                Some(hongmeng::ExecutionDecision::Eligible { plan, price_bucket, parity_residual }) => (
+                                    Some(plan.vwap), Some(plan.notional_usdc), true,
+                                    "legacy_candidate;execution_eligible".to_string(), price_bucket.as_str().to_string(),
+                                    Some(plan.shares), Some(*parity_residual),
+                                ),
+                                Some(hongmeng::ExecutionDecision::Skip { price_bucket, reason }) => (
+                                    None, None, false, format!("{legacy_reason};{reason}"), price_bucket.as_str().to_string(), None, None,
+                                ),
+                                None => (None, None, false, legacy_reason, "unavailable".to_string(), None, None),
+                            };
                             let quality = shared_direction.reason().to_string();
                             let observation = StrategyShadowObservation {
                                 strategy: format!("hongmeng_{marker}"),
@@ -1660,19 +1693,29 @@ async fn main() -> Result<()> {
                                 underlying: w.underlying.clone(),
                                 condition_id: cond.clone(),
                                 observed_ts: now,
-                                up_ask: if side == "up" { Some(ask) } else { None },
-                                down_ask: if side == "down" { Some(ask) } else { None },
+                                up_ask: up_book.and_then(|snapshot| snapshot.asks.first().map(|(price, _)| *price)),
+                                down_ask: down_book.and_then(|snapshot| snapshot.asks.first().map(|(price, _)| *price)),
                                 reference_price: w.reference_price,
                                 observed_price: shared_observed_price,
                                 data_quality: quality.clone(),
                                 features_json: serde_json::json!({
-                                    "yes_prob": yes_prob,
-                                    "threshold_p15": threshold,
+                                    "yes_prob_single_side_mid": yes_prob,
+                                    "threshold_p15_feature": threshold,
                                     "ma_yes_open": ma,
                                     "momentum_yes": momentum_yes,
-                                    "time_preference": format!("{pref:?}"),
+                                    "time_preference_feature": format!("{pref:?}"),
                                     "trend": hm_streak.get(&w.underlying),
                                     "direction_quality": quality,
+                                    "price_bucket": price_bucket,
+                                    "legacy_stake_at_min_shares": legacy_stake,
+                                    "planned_shares": planned_shares,
+                                    "planned_vwap": intended_price,
+                                    "planned_notional_usdc": intended_usdc,
+                                    "parity_residual": parity_residual,
+                                    "up_book_age_s": up_book.map(|snapshot| now.saturating_sub(snapshot.observed_ts)),
+                                    "down_book_age_s": down_book.map(|snapshot| now.saturating_sub(snapshot.observed_ts)),
+                                    "up_book_updates": up_book.map(|snapshot| snapshot.updates),
+                                    "down_book_updates": down_book.map(|snapshot| snapshot.updates),
                                 }).to_string(),
                             };
                             match store.insert_strategy_shadow_observation(&observation) {
@@ -1696,8 +1739,10 @@ async fn main() -> Result<()> {
                                 }
                                 Err(e) => tracing::warn!("hongmeng shadow observation write failed: {e}"),
                             }
-                            // winner-P15/时段/连胜规则在默认影子模式或显式暂停买入时不得下单。
+                            // 默认影子模式与显式禁买均不得下单；未来解除影子时也只能使用同一
+                            // 条已写入影子表的新版执行计划，旧 P15/时段/连胜规则本身不能授权开仓。
                             if cfg.hongmeng.shadow_only || !cfg.hongmeng.buy_enabled { continue; }
+                            let Some(hongmeng::ExecutionDecision::Eligible { plan, .. }) = execution else { continue; };
                             if let hongmeng::HmDecision::Buy { direction, .. } = decision {
                                 // 风控门:日停/冷却触发时跳过 hongmeng 新开仓。
                                 if !risk_gate!(now) { continue; }
@@ -1738,26 +1783,19 @@ async fn main() -> Result<()> {
                                 // (side==asset_dir),才能用其 best_ask 作限价;反方向由另一侧 per-side
                                 // 评估处理(hm_eval_min 含 side)。
                                 if side != asset_dir { continue; }
-                                // 股数:GTC 挂单固定 shares 股(GTC 最小 5 股,max_bet 会把它压到
-                                // <5 股被 CLOB 拒);FOK 可成交路径按 USDC 上限 min(shares, max_bet/ask)。
-                                let sh = if cfg.hongmeng.order_mode == "gtc" {
-                                    hm_shares
-                                } else if hm_max_bet > 0.0 && ask > 0.0 {
-                                    (hm_shares).min(hm_max_bet / ask)
-                                } else { hm_shares };
-                                if sh < 1.0 { continue; }
+                                let under_open = match store.open_hongmeng_notional_for_underlying(&w.underlying) {
+                                    Ok(value) => value, Err(e) => { tracing::warn!("hongmeng open-underlying notional query failed: {e}"); continue; }
+                                };
+                                let total_open = match store.open_hongmeng_notional_total() {
+                                    Ok(value) => value, Err(e) => { tracing::warn!("hongmeng total open notional query failed: {e}"); continue; }
+                                };
+                                if (cfg.hongmeng.max_open_notional_per_underlying > 0.0 && under_open + plan.notional_usdc > cfg.hongmeng.max_open_notional_per_underlying)
+                                    || (cfg.hongmeng.max_total_open_notional > 0.0 && total_open + plan.notional_usdc > cfg.hongmeng.max_total_open_notional) {
+                                    continue;
+                                }
+                                let sh = plan.shares;
+                                let limit = plan.vwap;
                                 if cfg.hongmeng.order_mode == "gtc" {
-                                    // GTC 挂单限价(2026-08-11 方案 B):限价 = 信号入场价(中间价,低于 ask)
-                                    // → 挂盘口,等价格跌到限价成交。最小 5 股不限金额(市价/可成交单才卡 $1)。
-                                    // 成交 → 记持仓;挂单 → 记 pending OPEN + order_id(结算前核对 executor,
-                                    // 未成交取消,防幻影结算)。本窗口已尝试(hm_trig,不重复下单)。
-                                    let limit = if direction == "Yes" { yes_prob } else { 1.0 - yes_prob };
-                                    // 成交金额上限(2026-08-11):GTC 固定 5 股,但 5×限价 ≤ max_bet_usdc($0.5)。
-                                    // 入场 > max_bet/5(如 >0.10)时 5 股会超 $0.5,而 GTC 最小 5 股没法用更少股
-                                    // → 跳过该单(不买高价入场,只买深跌区)。防止成交金额超过配置上限。
-                                    if hm_max_bet > 0.0 && limit > 0.0 && hm_shares * limit > hm_max_bet {
-                                        continue;
-                                    }
                                     match hm_pb.place_buy_gtc(&buy_asset, &cond, sh, limit).await {
                                         Ok(GtcResult::Filled(f)) => {
                                             let cost = f.size * f.price;
@@ -1783,8 +1821,8 @@ async fn main() -> Result<()> {
                                         }
                                     }
                                 } else {
-                                    // 现有 FOK 可成交限价单路径(卡 $1 下限;保持不变)。
-                                    match hm_pb.place_buy_limit(&buy_asset, &cond, sh, ask).await {
+                                    // FOK 与 GTC 使用同一目标规模 VWAP 上限；不足深度已被上游拒绝。
+                                    match hm_pb.place_buy_limit(&buy_asset, &cond, sh, limit).await {
                                         Ok(f) => {
                                             let cost = f.size * f.price;
                                             let _ = store.insert_hongmeng_trade(now, &w.underlying, marker, direction,

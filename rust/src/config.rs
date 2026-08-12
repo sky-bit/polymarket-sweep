@@ -322,12 +322,40 @@ pub struct Hongmeng {
     /// 允许只把 hongmeng 切实盘而 comeback/4h/扫尾保持 paper(避免切全局 sidecar 让三引擎一起真金)。
     #[serde(default = "default_hm_mode")]
     pub mode: String,
-    /// 按股数下注(2026-08-11):每笔 stake = shares × 入场价(USDC,发市价单)。
-    /// 替代红盟 $5/$3/$1 档,控制小账户敞口。
+    /// 旧版固定股数配置，仅为兼容旧 TOML 保留；新版 sizing 不再使用它。
     #[serde(default = "default_hm_shares")]
     pub shares: f64,
-    /// 单笔下注上限(USDC):stake = min(shares × 入场价, max_bet_usdc)。
-    /// 0 = 不设上限(纯按股数)。实盘小账户用 0.5 锁死每笔风险。
+    /// CLOB 每笔可成交的最小股数。它是市场约束，不是风险预算。
+    #[serde(default = "default_hm_min_shares")]
+    pub min_shares: f64,
+    /// Hongmeng 研究/执行的最低目标方向 VWAP。低于该值的极端深跌仅记录影子观测。
+    #[serde(default = "default_hm_price_floor")]
+    pub price_floor: f64,
+    /// Hongmeng 研究/执行的最高目标方向 VWAP；实际候选上沿还受 P15 限制。
+    #[serde(default = "default_hm_price_cap")]
+    pub price_cap: f64,
+    /// 目标名义金额（USDC）。仓位按目标金额计算，再受最低股数和订单上限约束。
+    #[serde(default = "default_hm_target_notional")]
+    pub target_notional_usdc: f64,
+    /// 单笔最多可损失的名义金额（USDC）。必须与 min_shares × price_cap 兼容。
+    #[serde(default = "default_hm_max_order_notional")]
+    pub max_order_notional_usdc: f64,
+    /// 同一标的最多未平仓名义金额（USDC）。0 表示不额外限制。
+    #[serde(default = "default_hm_max_open_underlying")]
+    pub max_open_notional_per_underlying: f64,
+    /// Hongmeng 所有标的合计最多未平仓名义金额（USDC）。0 表示不额外限制。
+    #[serde(default = "default_hm_max_open_total")]
+    pub max_total_open_notional: f64,
+    /// 双边盘口在决策时最多允许陈旧秒数。任一边超过该值即 fail-closed。
+    #[serde(default = "default_hm_book_max_age")]
+    pub book_max_age_s: i64,
+    /// Up/Down 中间价之和偏离 1.0 的最大容忍值，用于识别不同步或异常盘口。
+    #[serde(default = "default_hm_book_parity_tolerance")]
+    pub book_parity_tolerance: f64,
+    /// 同一方向盘口须累积的独立更新数，防止单次瞬态报价触发候选。
+    #[serde(default = "default_hm_book_stability_updates")]
+    pub book_stability_updates: u32,
+    /// 旧版单笔下注上限（USDC），仅为兼容旧 TOML 保留；新版使用 max_order_notional_usdc。
     #[serde(default)]
     pub max_bet_usdc: f64,
     /// 实盘范围:只评估/交易列出的策略(RLD/RLT/RLM)。空 = 全部。
@@ -359,6 +387,16 @@ fn default_hm_shadow_only() -> bool { true }
 fn default_hm_buy_enabled() -> bool { true }
 fn default_hm_mode() -> String { "paper".into() }
 fn default_hm_shares() -> f64 { 5.0 }
+fn default_hm_min_shares() -> f64 { 5.0 }
+fn default_hm_price_floor() -> f64 { 0.20 }
+fn default_hm_price_cap() -> f64 { 0.40 }
+fn default_hm_target_notional() -> f64 { 1.50 }
+fn default_hm_max_order_notional() -> f64 { 2.00 }
+fn default_hm_max_open_underlying() -> f64 { 2.00 }
+fn default_hm_max_open_total() -> f64 { 4.00 }
+fn default_hm_book_max_age() -> i64 { 1 }
+fn default_hm_book_parity_tolerance() -> f64 { 0.02 }
+fn default_hm_book_stability_updates() -> u32 { 2 }
 fn default_hm_order_mode() -> String { "fok".into() }
 fn default_hm_take_profit() -> f64 { 0.0 }
 fn default_hm_take_profit_last_s() -> i64 { 60 }
@@ -369,6 +407,15 @@ impl Default for Hongmeng {
             enabled: default_hm_enabled(), shadow_only: default_hm_shadow_only(),
             buy_enabled: default_hm_buy_enabled(),
             mode: default_hm_mode(), shares: default_hm_shares(),
+            min_shares: default_hm_min_shares(),
+            price_floor: default_hm_price_floor(), price_cap: default_hm_price_cap(),
+            target_notional_usdc: default_hm_target_notional(),
+            max_order_notional_usdc: default_hm_max_order_notional(),
+            max_open_notional_per_underlying: default_hm_max_open_underlying(),
+            max_total_open_notional: default_hm_max_open_total(),
+            book_max_age_s: default_hm_book_max_age(),
+            book_parity_tolerance: default_hm_book_parity_tolerance(),
+            book_stability_updates: default_hm_book_stability_updates(),
             max_bet_usdc: 0.0, strategies: Vec::new(), underlyings: Vec::new(),
             order_mode: default_hm_order_mode(),
             take_profit_usdc: default_hm_take_profit(),
@@ -515,6 +562,48 @@ impl Config {
         if hm.max_bet_usdc < 0.0 {
             return Err(anyhow::anyhow!("hongmeng.max_bet_usdc={} 须 >= 0(0=不限)", hm.max_bet_usdc));
         }
+        if hm.min_shares < 5.0 {
+            return Err(anyhow::anyhow!("hongmeng.min_shares={} 须 >= 5(CLOB 最低可成交股数)", hm.min_shares));
+        }
+        if !(0.0..1.0).contains(&hm.price_floor) || !(0.0..1.0).contains(&hm.price_cap)
+            || hm.price_floor >= hm.price_cap {
+            return Err(anyhow::anyhow!(
+                "hongmeng price domain invalid: floor={} cap={} (须满足 0<floor<cap<1)",
+                hm.price_floor, hm.price_cap
+            ));
+        }
+        if hm.target_notional_usdc <= 0.0 || hm.max_order_notional_usdc <= 0.0
+            || hm.target_notional_usdc > hm.max_order_notional_usdc {
+            return Err(anyhow::anyhow!(
+                "hongmeng notional invalid: target={} max_order={} (须满足 0<target<=max_order)",
+                hm.target_notional_usdc, hm.max_order_notional_usdc
+            ));
+        }
+        if hm.max_order_notional_usdc + f64::EPSILON < hm.min_shares * hm.price_cap {
+            return Err(anyhow::anyhow!(
+                "hongmeng.max_order_notional_usdc={} 须 >= min_shares×price_cap={}，否则高价核心桶不可成交",
+                hm.max_order_notional_usdc, hm.min_shares * hm.price_cap
+            ));
+        }
+        if hm.max_open_notional_per_underlying < 0.0 || hm.max_total_open_notional < 0.0 {
+            return Err(anyhow::anyhow!(
+                "hongmeng open notional caps 须 >= 0(per_underlying={} total={})",
+                hm.max_open_notional_per_underlying, hm.max_total_open_notional
+            ));
+        }
+        if hm.max_total_open_notional > 0.0 && hm.max_open_notional_per_underlying > hm.max_total_open_notional {
+            return Err(anyhow::anyhow!(
+                "hongmeng.max_open_notional_per_underlying={} 不得大于 total={}",
+                hm.max_open_notional_per_underlying, hm.max_total_open_notional
+            ));
+        }
+        if hm.book_max_age_s <= 0 || !(0.0..1.0).contains(&hm.book_parity_tolerance)
+            || hm.book_stability_updates == 0 {
+            return Err(anyhow::anyhow!(
+                "hongmeng book quality invalid: max_age_s={} parity_tolerance={} stability_updates={}",
+                hm.book_max_age_s, hm.book_parity_tolerance, hm.book_stability_updates
+            ));
+        }
         for s in &hm.strategies {
             if !matches!(s.as_str(), "RLD" | "RLT" | "RLM") {
                 return Err(anyhow::anyhow!("hongmeng.strategies 含非法值 {s}(须 RLD/RLT/RLM)"));
@@ -652,9 +741,21 @@ mode = "paper"
         assert!(c.hongmeng.mode == "paper" || c.hongmeng.mode == "sidecar");
         assert!((c.hongmeng.shares - 5.0).abs() < 1e-9);
         assert!((c.hongmeng.max_bet_usdc - 0.5).abs() < 1e-9);
+        assert!((c.hongmeng.min_shares - 5.0).abs() < 1e-9);
+        assert!((c.hongmeng.price_floor - 0.20).abs() < 1e-9);
+        assert!((c.hongmeng.price_cap - 0.40).abs() < 1e-9);
+        assert!((c.hongmeng.target_notional_usdc - 1.50).abs() < 1e-9);
+        assert!((c.hongmeng.max_order_notional_usdc - 2.00).abs() < 1e-9);
         assert_eq!(c.hongmeng.strategies, vec!["RLD"]);
         assert_eq!(c.hongmeng.underlyings, vec!["eth", "btc"]);
         assert!(c.validate().is_ok(), "daily_stop=10 应通过校验");
+    }
+
+    #[test]
+    fn validate_rejects_hongmeng_order_cap_incompatible_with_core_price_bucket() {
+        let mut c = Config::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../config/strategy.toml")).unwrap();
+        c.hongmeng.max_order_notional_usdc = 1.99; // min_shares(5) × price_cap(0.40) = 2.00
+        assert!(c.validate().is_err());
     }
 
     #[test]

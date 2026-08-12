@@ -15,6 +15,155 @@ use crate::store::Store;
 use anyhow::Result;
 use std::collections::HashMap;
 
+/// 单方向盘口在决策时刻的不可变快照。asks 必须按价格升序保存，供目标规模 VWAP 计算。
+#[derive(Debug, Clone)]
+pub struct BookSnapshot {
+    pub best_bid: f64,
+    pub asks: Vec<(f64, f64)>,
+    pub observed_ts: i64,
+    pub updates: u32,
+}
+
+impl BookSnapshot {
+    pub fn midpoint(&self) -> Option<f64> {
+        let ask = self.asks.first()?.0;
+        if self.best_bid.is_finite() && self.best_bid > 0.0 && ask.is_finite() && ask > 0.0 {
+            Some((self.best_bid + ask) / 2.0)
+        } else {
+            None
+        }
+    }
+}
+
+/// Hongmeng 的订单可执行性配置。所有字段只描述市场与风险约束；方向规则独立处理。
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutionCfg {
+    pub min_shares: f64,
+    pub price_floor: f64,
+    pub price_cap: f64,
+    pub target_notional_usdc: f64,
+    pub max_order_notional_usdc: f64,
+    pub book_max_age_s: i64,
+    pub book_parity_tolerance: f64,
+    pub book_stability_updates: u32,
+}
+
+/// 按实际目标方向 VWAP 分类。所有价格桶都应被保存到影子数据，不能仅保存可交易的核心桶。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriceBucket {
+    Unavailable,
+    ExtremeTail,
+    LowRiskControl,
+    Core,
+    AboveCore,
+}
+
+impl PriceBucket {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::ExtremeTail => "lt_0_10",
+            Self::LowRiskControl => "0_10_to_floor",
+            Self::Core => "core",
+            Self::AboveCore => "above_core",
+        }
+    }
+}
+
+/// 新版仓位计划：所有名义金额均按实际目标规模 VWAP 计算，而不是由单侧中间价推导。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PositionPlan {
+    pub shares: f64,
+    pub vwap: f64,
+    pub notional_usdc: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExecutionDecision {
+    Eligible { plan: PositionPlan, price_bucket: PriceBucket, parity_residual: f64 },
+    Skip { price_bucket: PriceBucket, reason: &'static str },
+}
+
+fn vwap_for_shares(asks: &[(f64, f64)], shares: f64) -> Option<f64> {
+    if !shares.is_finite() || shares <= 0.0 { return None; }
+    let mut remaining = shares;
+    let mut cost = 0.0;
+    for &(price, size) in asks {
+        if !price.is_finite() || !size.is_finite() || price <= 0.0 || size <= 0.0 { continue; }
+        let filled = remaining.min(size);
+        cost += filled * price;
+        remaining -= filled;
+        if remaining <= 1e-9 { return Some(cost / shares); }
+    }
+    None
+}
+
+fn bucket_for(price: Option<f64>, floor: f64, cap: f64) -> PriceBucket {
+    let Some(price) = price.filter(|p| p.is_finite() && *p > 0.0) else { return PriceBucket::Unavailable; };
+    if price < 0.10 { PriceBucket::ExtremeTail }
+    else if price < floor { PriceBucket::LowRiskControl }
+    else if price < cap { PriceBucket::Core }
+    else { PriceBucket::AboveCore }
+}
+
+/// 评估双边盘口新鲜度、一致性、最小手数可执行性和新版目标名义金额 sizing。
+/// `threshold` 仍是旧规则的影子特征/上沿，不可替代价格下沿或订单风险约束。
+pub fn assess_execution(direction: &str, up: Option<&BookSnapshot>, down: Option<&BookSnapshot>,
+                        threshold: f64, now: i64, cfg: ExecutionCfg) -> ExecutionDecision {
+    let Some(up) = up else {
+        return ExecutionDecision::Skip { price_bucket: PriceBucket::Unavailable, reason: "missing_up_book" };
+    };
+    let Some(down) = down else {
+        return ExecutionDecision::Skip { price_bucket: PriceBucket::Unavailable, reason: "missing_down_book" };
+    };
+    for snapshot in [up, down] {
+        if snapshot.observed_ts > now || now - snapshot.observed_ts > cfg.book_max_age_s {
+            return ExecutionDecision::Skip { price_bucket: PriceBucket::Unavailable, reason: "stale_two_sided_book" };
+        }
+        if snapshot.updates < cfg.book_stability_updates {
+            return ExecutionDecision::Skip { price_bucket: PriceBucket::Unavailable, reason: "book_not_stable" };
+        }
+    }
+    let (Some(up_mid), Some(down_mid)) = (up.midpoint(), down.midpoint()) else {
+        return ExecutionDecision::Skip { price_bucket: PriceBucket::Unavailable, reason: "invalid_two_sided_book" };
+    };
+    let parity_residual = (up_mid + down_mid - 1.0).abs();
+    if parity_residual > cfg.book_parity_tolerance {
+        return ExecutionDecision::Skip { price_bucket: PriceBucket::Unavailable, reason: "book_parity_residual" };
+    }
+    let target = match direction {
+        "Yes" => up,
+        "No" => down,
+        _ => return ExecutionDecision::Skip { price_bucket: PriceBucket::Unavailable, reason: "invalid_candidate_direction" },
+    };
+    let Some(min_vwap) = vwap_for_shares(&target.asks, cfg.min_shares) else {
+        return ExecutionDecision::Skip { price_bucket: PriceBucket::Unavailable, reason: "insufficient_vwap_depth" };
+    };
+    let effective_cap = threshold.min(cfg.price_cap);
+    let initial_bucket = bucket_for(Some(min_vwap), cfg.price_floor, effective_cap);
+    if min_vwap < cfg.price_floor || min_vwap >= effective_cap {
+        return ExecutionDecision::Skip { price_bucket: initial_bucket, reason: "outside_price_bucket" };
+    }
+    let desired_shares = (cfg.target_notional_usdc / min_vwap).floor();
+    let max_shares = (cfg.max_order_notional_usdc / min_vwap).floor();
+    let shares = desired_shares.max(cfg.min_shares).min(max_shares);
+    if shares + 1e-9 < cfg.min_shares {
+        return ExecutionDecision::Skip { price_bucket: initial_bucket, reason: "minimum_shares_exceed_order_cap" };
+    }
+    let Some(vwap) = vwap_for_shares(&target.asks, shares) else {
+        return ExecutionDecision::Skip { price_bucket: initial_bucket, reason: "insufficient_vwap_depth" };
+    };
+    let notional_usdc = shares * vwap;
+    let final_bucket = bucket_for(Some(vwap), cfg.price_floor, effective_cap);
+    if vwap < cfg.price_floor || vwap >= effective_cap {
+        return ExecutionDecision::Skip { price_bucket: final_bucket, reason: "outside_price_bucket" };
+    }
+    if notional_usdc > cfg.max_order_notional_usdc + 1e-9 {
+        return ExecutionDecision::Skip { price_bucket: final_bucket, reason: "order_notional_cap" };
+    }
+    ExecutionDecision::Eligible { plan: PositionPlan { shares, vwap, notional_usdc }, price_bucket: final_bucket, parity_residual }
+}
+
 /// 红盟口径 P15:升序排序后取 `floor(pct/100 × n)` 索引(取整,非 comeback 的线性插值)。
 /// 空样本返回 None。越界防护(浮点舍入时索引可能 == n)。
 pub fn calc_p15_floor(samples: &[f64], pct: f64) -> Option<f64> {

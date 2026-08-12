@@ -29,6 +29,8 @@ pub struct OrderBook {
     pub cum_bid_depth: f64,
     /// 前 N 档累计 ask 深度(价格最低 N 档 size 之和)。
     pub cum_ask_depth: f64,
+    /// 升序 ask 档位，用于需要目标规模 VWAP 的策略；保留全量快照而非只保存最优档。
+    pub ask_levels: Vec<(f64, f64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -148,7 +150,7 @@ where
                                 bids_lv.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
                                 let cum_bid_depth = bids_lv.iter().take(DEPTH_LEVELS).map(|(_, s)| s).sum::<f64>();
                                 let cum_ask_depth = asks_lv.iter().take(DEPTH_LEVELS).map(|(_, s)| s).sum::<f64>();
-                                let book = OrderBook { best_bid, best_ask: best_ask_price, best_ask_size, cum_bid_depth, cum_ask_depth };
+                                let book = OrderBook { best_bid, best_ask: best_ask_price, best_ask_size, cum_bid_depth, cum_ask_depth, ask_levels: asks_lv };
                                 return Ok(Some(MarketEvent::Book { asset_id: m["asset_id"].as_str().unwrap_or("").into(), book }));
                             }
                             Some("market_resolved") => {
@@ -312,6 +314,7 @@ mod tests {
                 assert_eq!(asset_id, "tok1");
                 assert_eq!(book.best_ask, Some(0.99));
                 assert!((book.best_ask_size - 40.0).abs() < 1e-9);
+                assert_eq!(book.ask_levels, vec![(0.99, 40.0), (1.00, 5.0)]);
             }
             other => panic!("unexpected: {other:?}"),
         }

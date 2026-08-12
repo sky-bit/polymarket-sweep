@@ -107,9 +107,9 @@ trend_hedge_ratio = 0.1
 # winnerMinProb)≈34-38%,需 50 期结算(~4h)才触发;动量均线需 15 期 yesOpenProb(~75min)。
 # 2026-08-11 实盘配置:mode="sidecar"(仅 hongmeng 走真实 sidecar,comeback/4h 仍
 # [broker].mode=paper)。实盘范围:只跑 RLD(动态阈值)+ eth/btc;RLT/xrp 已砍。
-# shares=5 按股数 + max_bet_usdc=0.5 单笔上限(stake=min(5×入场, 0.5))。
-# order_mode="gtc":GTC 挂单限价单(最小 5 股不限金额;市价/FOK 单才卡 $1)。引擎下当前
-# ask 限价 + 深度守卫,挂单未成交立即取消(不留不可见仓位)。"fok"=现有可成交限价。
+# 旧版固定 5 股 + 0.5 USDC 上限会把可执行候选压缩到 price<=0.10，形成极端深跌样本偏差。
+# 新版按目标名义金额 sizing，min_shares 只是 CLOB 约束；price_floor/cap 定义研究核心桶。
+# order_mode="gtc" 仅在未来纸面验证阶段使用；当前所有候选继续记录影子，不创建订单。
 # 日停 daily_stop=10(见 [strategy]);risk_a 只记 live 引擎盈亏,次日跨日重置。
 # 中途止盈(2026-08-11):持仓 token 当前 bid ≥0.40 且不在窗口最后20s → 市价卖出锁利。
 # 时间门从 60s 放宽到 20s(08-11):赢家常尾盘秒拉(0.13→1.0),60s 门全跳过;
@@ -122,8 +122,20 @@ shadow_only = true
 # buy_enabled=false 停新开仓,结算/对账/止盈照常。改回 true 恢复。
 buy_enabled = false
 mode = "sidecar"
+# 兼容旧配置字段：新版不再使用 fixed shares / max_bet 计算仓位。
 shares = 5
 max_bet_usdc = 0.5
+# 研究核心桶：[0.20, min(P15, 0.40))；<0.10 为尾部诊断，0.10~0.20 为对照，不下单。
+min_shares = 5
+price_floor = 0.20
+price_cap = 0.40
+target_notional_usdc = 1.50
+max_order_notional_usdc = 2.00
+max_open_notional_per_underlying = 2.00
+max_total_open_notional = 4.00
+book_max_age_s = 1
+book_parity_tolerance = 0.02
+book_stability_updates = 2
 strategies = ["RLD"]
 underlyings = ["eth", "btc"]
 order_mode = "gtc"

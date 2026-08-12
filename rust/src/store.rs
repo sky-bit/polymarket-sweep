@@ -804,6 +804,24 @@ impl Store {
         Ok(out)
     }
 
+    /// 某标的所有 OPEN 红盟成交的已承诺名义金额（含 resting GTC），用于入场前风险上限。
+    pub fn open_hongmeng_notional_for_underlying(&self, underlying: &str) -> Result<f64> {
+        let value: Option<f64> = self.conn.query_row(
+            "SELECT SUM(bet_amount) FROM hongmeng_trades WHERE status='OPEN' AND underlying=?1",
+            rusqlite::params![underlying], |r| r.get(0),
+        )?;
+        Ok(value.unwrap_or(0.0))
+    }
+
+    /// 全部 OPEN 红盟成交的已承诺名义金额（含 resting GTC），用于总组合风险上限。
+    pub fn open_hongmeng_notional_total(&self) -> Result<f64> {
+        let value: Option<f64> = self.conn.query_row(
+            "SELECT SUM(bet_amount) FROM hongmeng_trades WHERE status='OPEN'",
+            [], |r| r.get(0),
+        )?;
+        Ok(value.unwrap_or(0.0))
+    }
+
     /// 结算某窗口红盟成交:winner_side 匹配 direction → WON(pnl=shares×(1-entry)),
     /// 否则 LOST(pnl=-bet_amount)。返回 (笔数, 已实现盈亏)。
     pub fn settle_hongmeng_window(&self, window_end_ts: i64, underlying: &str, winner_side: &str) -> Result<(usize, f64)> {
