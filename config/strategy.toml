@@ -108,7 +108,17 @@ atr_t2_max = 1.0           # 0.6~1.0% → 2U;>1.0% → 1U(高波动轻仓)
 add_move_pct = 0.05        # 加仓:买边有利移动 ≥5%
 add_min_age_s = 3600       # 加仓:入场 ≥60min
 add_usdc = 1.0             # 每次加仓追加额
-max_per_window = 4.0       # 每窗口投资上限
+max_per_window = 4.0
+# 4h v2：仅核心概率桶具备未来 paper 资格；其余桶完整影子记录。
+price_floor = 0.18
+price_cap = 0.45
+target_notional_usdc = 1.50
+max_order_notional_usdc = 2.00
+indicator_max_open_notional = 2.00
+trend_max_open_notional = 2.00
+total_max_open_notional = 4.00
+source_deviation_max_bps = 75
+       # 每窗口投资上限
 trend_probe_usdc = 1.0
 trend_tiers = [0.6, 0.7, 0.8, 0.9]
 trend_tier_usdc = [2.0, 3.0, 4.0, 5.0]

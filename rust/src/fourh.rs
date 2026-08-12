@@ -84,6 +84,30 @@ fn record_fourh_shadow(
     }
 }
 
+/// 4h v2 的价格域与源对齐资格。旧指标/趋势触发只能作为特征；此函数才描述未来 paper 资格。
+fn fourh_v2_eligibility(fh: &Fourh, intended_price: Option<f64>, observed_price: Option<f64>,
+                        reference_price: Option<f64>) -> (bool, &'static str, Option<f64>, Option<f64>, &'static str) {
+    let Some(price) = intended_price.filter(|p| p.is_finite() && *p > 0.0) else {
+        return (false, "unavailable", None, None, "missing_candidate_price");
+    };
+    let bucket = if price < fh.price_floor { "below_core" }
+        else if price < fh.price_cap { "core" } else { "above_core" };
+    let deviation_bps = match (observed_price, reference_price) {
+        (Some(observed), Some(reference)) if observed > 0.0 && reference > 0.0 =>
+            Some(((observed / reference) - 1.0).abs() * 10_000.0),
+        _ => None,
+    };
+    if bucket != "core" { return (false, bucket, None, deviation_bps, "outside_price_bucket"); }
+    let Some(deviation_bps) = deviation_bps else {
+        return (false, bucket, None, None, "missing_source_alignment");
+    };
+    if deviation_bps > fh.source_deviation_max_bps {
+        return (false, bucket, None, Some(deviation_bps), "source_deviation_exceeds_limit");
+    }
+    let notional = fh.target_notional_usdc.min(fh.max_order_notional_usdc);
+    (true, bucket, Some(notional), Some(deviation_bps), "v2_price_and_source_eligible")
+}
+
 /// marker 前缀 -> underlying(恢复幂等用)。F4B->btc, F4E->eth, F4S->sol, F4X->xrp。
 fn marker_underlying(marker: &str) -> &'static str {
     match marker {
@@ -413,7 +437,11 @@ pub async fn four_h_loop(
                                         }).to_string(),
                                         "trend", candidate_side, intended_price, intended_usdc, eligible, reason, now_ts(),
                                     );
-                                    if fh.shadow_only {
+                                    // 旧趋势 Book 事件尚未携带可比的 Binance/窗口参考价对，
+                                    // 在 source-alignment 记录完成前必须保持影子，不得因关闭全局
+                                    // shadow_only 而绕过 v2 资格门控。
+                                    let trend_v2_source_aligned = false;
+                                    if fh.shadow_only || !trend_v2_source_aligned {
                                         continue;
                                     }
                                     match act {
@@ -741,6 +769,11 @@ async fn review_indicators(
             IndicatorDecision::Add { usdc } => (st.side.clone(), Some(*usdc), true, "indicator_add_candidate".to_string()),
         };
         let intended_price = candidate_side.as_deref().map(|side| if side == "up" { up_ask } else { down_ask });
+        let (v2_eligible, price_bucket, v2_notional, source_deviation_bps, v2_reason) =
+            fourh_v2_eligibility(fh, intended_price, Some(ind.observed_price), Some(anchor_price));
+        let eligible = eligible && v2_eligible;
+        let intended_usdc = if eligible { v2_notional } else { intended_usdc };
+        let reason = format!("{reason};{v2_reason}");
         record_fourh_shadow(
             store, "fourh_indicator", end_ts, u, condition_id,
             Some(up_ask), Some(down_ask), Some(anchor_price), Some(ind.observed_price),
@@ -754,10 +787,13 @@ async fn review_indicators(
                 "last_close": ind.last_close,
                 "prev_close": ind.prev_close,
                 "indicator_observed_at": ind.observed_at,
+                "price_bucket": price_bucket,
+                "source_deviation_bps": source_deviation_bps,
+                "target_notional_usdc": v2_notional,
             }).to_string(),
             "indicator", candidate_side, intended_price, intended_usdc, eligible, reason, now,
         );
-        if fh.shadow_only {
+        if fh.shadow_only || !eligible {
             continue;
         }
         match decision {

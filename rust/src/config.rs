@@ -273,6 +273,26 @@ pub struct Fourh {
     pub add_usdc: f64,            // 每次加仓追加额
     #[serde(default = "default_fh_max_per_window")]
     pub max_per_window: f64,      // 每窗口投资上限
+    /// v2 研究核心价格域；indicator/trend 在域外只记录影子候选。
+    #[serde(default = "default_fh_price_floor")]
+    pub price_floor: f64,
+    #[serde(default = "default_fh_price_cap")]
+    pub price_cap: f64,
+    /// 统一的目标名义金额，替代指标/趋势路径依赖离散档位直接决定风险。
+    #[serde(default = "default_fh_target_notional")]
+    pub target_notional_usdc: f64,
+    #[serde(default = "default_fh_max_order_notional")]
+    pub max_order_notional_usdc: f64,
+    /// 指标与趋势风险预算独立，避免同方向双路径叠加。
+    #[serde(default = "default_fh_indicator_open_cap")]
+    pub indicator_max_open_notional: f64,
+    #[serde(default = "default_fh_trend_open_cap")]
+    pub trend_max_open_notional: f64,
+    #[serde(default = "default_fh_total_open_cap")]
+    pub total_max_open_notional: f64,
+    /// Binance 观测价格与 Polymarket 窗口参考价的最大相对偏差；超限仅影子记录。
+    #[serde(default = "default_fh_source_deviation_bps")]
+    pub source_deviation_max_bps: f64,
 }
 fn default_fh_enabled() -> bool { false }
 fn default_fh_shadow_only() -> bool { true }
@@ -306,6 +326,14 @@ fn default_fh_add_move_pct() -> f64 { 0.05 }
 fn default_fh_add_min_age_s() -> i64 { 3600 }
 fn default_fh_add_usdc() -> f64 { 1.0 }
 fn default_fh_max_per_window() -> f64 { 4.0 }
+fn default_fh_price_floor() -> f64 { 0.18 }
+fn default_fh_price_cap() -> f64 { 0.45 }
+fn default_fh_target_notional() -> f64 { 1.50 }
+fn default_fh_max_order_notional() -> f64 { 2.00 }
+fn default_fh_indicator_open_cap() -> f64 { 2.00 }
+fn default_fh_trend_open_cap() -> f64 { 2.00 }
+fn default_fh_total_open_cap() -> f64 { 4.00 }
+fn default_fh_source_deviation_bps() -> f64 { 75.0 }
 impl Default for Fourh {
     fn default() -> Self {
         Self {
@@ -339,6 +367,14 @@ impl Default for Fourh {
             add_min_age_s: default_fh_add_min_age_s(),
             add_usdc: default_fh_add_usdc(),
             max_per_window: default_fh_max_per_window(),
+            price_floor: default_fh_price_floor(),
+            price_cap: default_fh_price_cap(),
+            target_notional_usdc: default_fh_target_notional(),
+            max_order_notional_usdc: default_fh_max_order_notional(),
+            indicator_max_open_notional: default_fh_indicator_open_cap(),
+            trend_max_open_notional: default_fh_trend_open_cap(),
+            total_max_open_notional: default_fh_total_open_cap(),
+            source_deviation_max_bps: default_fh_source_deviation_bps(),
         }
     }
 }
@@ -683,7 +719,17 @@ impl Config {
         // (既非 "trend" 也非 "indicator" → 引擎两个分支都不走,不交易也不报错)。
         let f = &self.fourh;
         if f.enabled {
-            if f.mode != "trend" && f.mode != "indicator" {
+        if !(0.0..1.0).contains(&self.fourh.price_floor) || !(0.0..1.0).contains(&self.fourh.price_cap)
+            || self.fourh.price_floor >= self.fourh.price_cap
+            || self.fourh.target_notional_usdc <= 0.0
+            || self.fourh.max_order_notional_usdc < self.fourh.target_notional_usdc
+            || self.fourh.indicator_max_open_notional < 0.0
+            || self.fourh.trend_max_open_notional < 0.0
+            || self.fourh.total_max_open_notional < self.fourh.indicator_max_open_notional.max(self.fourh.trend_max_open_notional)
+            || self.fourh.source_deviation_max_bps <= 0.0 {
+            return Err(anyhow::anyhow!("invalid fourh v2 price/risk/source-alignment configuration"));
+        }
+        if self.fourh.mode != "trend" && self.fourh.mode != "indicator" {
                 return Err(anyhow::anyhow!("fourh.mode={} 须为 'trend' 或 'indicator'", f.mode));
             }
             if f.mode == "indicator" {
