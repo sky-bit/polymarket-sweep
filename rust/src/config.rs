@@ -85,6 +85,32 @@ pub struct Comeback {
     /// 每个资产方向的最低观测采样间隔；显著价格变化仍可立即记录。
     #[serde(default = "default_cb_observation_interval_s")]
     pub observation_interval_s: i64,
+    /// 新版核心执行域下界；低价桶只记录影子路径。
+    #[serde(default = "default_cb_price_floor")]
+    pub price_floor: f64,
+    /// 新版核心执行域上界；动态 P15 仅作为特征/附加上沿。
+    #[serde(default = "default_cb_price_cap")]
+    pub price_cap: f64,
+    #[serde(default = "default_cb_min_shares")]
+    pub min_shares: f64,
+    #[serde(default = "default_cb_target_notional")]
+    pub target_notional_usdc: f64,
+    #[serde(default = "default_cb_max_order_notional")]
+    pub max_order_notional_usdc: f64,
+    #[serde(default = "default_cb_max_open_underlying")]
+    pub max_open_notional_per_underlying: f64,
+    #[serde(default = "default_cb_max_open_total")]
+    pub max_total_open_notional: f64,
+    #[serde(default = "default_cb_book_max_age")]
+    pub book_max_age_s: i64,
+    #[serde(default = "default_cb_book_parity_tolerance")]
+    pub book_parity_tolerance: f64,
+    #[serde(default = "default_cb_book_stability_updates")]
+    pub book_stability_updates: u32,
+    #[serde(default = "default_cb_rebound_bps")]
+    pub rebound_min_bps: f64,
+    #[serde(default = "default_cb_rebound_absolute")]
+    pub rebound_min_absolute: f64,
 }
 
 fn default_cb_enabled() -> bool { false }
@@ -102,6 +128,18 @@ fn default_cb_t3_shares() -> u32 { 5 }
 fn default_cb_revert() -> f64 { 0.005 }
 fn default_cb_shadow_only() -> bool { true }
 fn default_cb_observation_interval_s() -> i64 { 5 }
+fn default_cb_price_floor() -> f64 { 0.18 }
+fn default_cb_price_cap() -> f64 { 0.35 }
+fn default_cb_min_shares() -> f64 { 5.0 }
+fn default_cb_target_notional() -> f64 { 1.50 }
+fn default_cb_max_order_notional() -> f64 { 2.00 }
+fn default_cb_max_open_underlying() -> f64 { 2.00 }
+fn default_cb_max_open_total() -> f64 { 4.00 }
+fn default_cb_book_max_age() -> i64 { 1 }
+fn default_cb_book_parity_tolerance() -> f64 { 0.02 }
+fn default_cb_book_stability_updates() -> u32 { 2 }
+fn default_cb_rebound_bps() -> f64 { 800.0 }
+fn default_cb_rebound_absolute() -> f64 { 0.01 }
 
 /// 订单流反转信号配置(comeback C 路反转确认门)。
 #[derive(Debug, Clone, Deserialize)]
@@ -523,6 +561,20 @@ impl Config {
                 "comeback.observation_interval_s={} 须 > 0",
                 self.comeback.observation_interval_s
             ));
+        }
+        let cb = &self.comeback;
+        if !(0.0..1.0).contains(&cb.price_floor) || !(0.0..1.0).contains(&cb.price_cap)
+            || cb.price_floor >= cb.price_cap || cb.min_shares < 5.0 {
+            return Err(anyhow::anyhow!("invalid comeback price domain/min_shares"));
+        }
+        if cb.target_notional_usdc <= 0.0 || cb.max_order_notional_usdc < cb.target_notional_usdc
+            || cb.max_order_notional_usdc + f64::EPSILON < cb.min_shares * cb.price_cap {
+            return Err(anyhow::anyhow!("invalid comeback target/order notional configuration"));
+        }
+        if cb.max_open_notional_per_underlying < 0.0 || cb.max_total_open_notional < cb.max_open_notional_per_underlying
+            || cb.book_max_age_s <= 0 || !(0.0..1.0).contains(&cb.book_parity_tolerance)
+            || cb.book_stability_updates == 0 || cb.rebound_min_bps <= 0.0 || cb.rebound_min_absolute <= 0.0 {
+            return Err(anyhow::anyhow!("invalid comeback risk or book quality configuration"));
         }
         // [orderflow]:theta_depth>0(防 fail-open,<=0 深度门失效);mid_window>=2(momentum 需前后半)。
         if self.orderflow.enabled {

@@ -33,6 +33,19 @@ revert = 0.005           # 旧回升阈值；影子模式中仅记录为特征�
 shadow_only = true
 # 同一资产方向的常规观测最小间隔；显著价格变化仍应被记录。
 observation_interval_s = 5
+# 新版仅将 [0.18, 0.35) 的目标规模 L2 VWAP 标为未来 paper 核心候选；其余桶持续影子记录。
+price_floor = 0.18
+price_cap = 0.35
+min_shares = 5
+target_notional_usdc = 1.50
+max_order_notional_usdc = 2.00
+max_open_notional_per_underlying = 2.00
+max_total_open_notional = 4.00
+book_max_age_s = 1
+book_parity_tolerance = 0.02
+book_stability_updates = 2
+rebound_min_bps = 800
+rebound_min_absolute = 0.01
 tier1_max = 0.15
 tier1_size = 5.0
 tier2_max = 0.25

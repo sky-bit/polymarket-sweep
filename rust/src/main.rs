@@ -1265,6 +1265,8 @@ async fn main() -> Result<()> {
     // 以免“只有跌破赢家 P15 才开始追踪”再次造成选择偏差。
     let mut cb_shadow_low: HashMap<String, f64> = HashMap::new();
     let mut cb_shadow_last: HashMap<(i64, String, String), (i64, f64)> = HashMap::new();
+    // (window_end, underlying, side) 双边完整 book，用于新版目标规模 VWAP 与平价质量评估。
+    let mut cb_books: HashMap<(i64, String, String), hongmeng::BookSnapshot> = HashMap::new();
     // REV/REVM 的 down 触底跟踪:down token 盘中最低 best_ask。
     // 信号(up 跌破 p15)出现后,等 down 触底(不再创新低)才买,抓 down 最低入场价。
     let mut down_running_min: HashMap<String, f64> = HashMap::new();
@@ -1906,6 +1908,12 @@ async fn main() -> Result<()> {
                         .or_insert_with(|| orderflow::MidRingBuffer::new(cfg.orderflow.mid_window))
                         .push(mid);
 
+                    let cb_book_key = (w.end_ts, w.underlying.clone(), side.clone());
+                    let cb_updates = cb_books.get(&cb_book_key).map(|b| b.updates.saturating_add(1)).unwrap_or(1);
+                    cb_books.insert(cb_book_key, hongmeng::BookSnapshot {
+                        best_bid: book.best_bid, asks: book.ask_levels.clone(), observed_ts: now, updates: cb_updates,
+                    });
+                    cb_books.retain(|(window_end, _, _), _| *window_end >= now - 600);
                     // P0:完整双边路径与旧规则影子评估。P15、回升与订单流均只作为
                     // 可回放特征，不能由此分支返回真实订单。即使没有赢家 P15(冷启动/缺失)，
                     // 也记录观测，避免再次把“触发样本”误当成完整训练集。
@@ -1938,6 +1946,26 @@ async fn main() -> Result<()> {
                     let shadow_assessment = comeback_shadow::assess(
                         ask, shadow_threshold, *shadow_low, cb.revert, shadow_orderflow,
                     );
+                    let cb_execution_cfg = hongmeng::ExecutionCfg {
+                        min_shares: cfg.comeback.min_shares,
+                        price_floor: cfg.comeback.price_floor,
+                        price_cap: cfg.comeback.price_cap,
+                        target_notional_usdc: cfg.comeback.target_notional_usdc,
+                        max_order_notional_usdc: cfg.comeback.max_order_notional_usdc,
+                        book_max_age_s: cfg.comeback.book_max_age_s,
+                        book_parity_tolerance: cfg.comeback.book_parity_tolerance,
+                        book_stability_updates: cfg.comeback.book_stability_updates,
+                    };
+                    let up_book = cb_books.get(&(w.end_ts, w.underlying.clone(), "up".to_string()));
+                    let down_book = cb_books.get(&(w.end_ts, w.underlying.clone(), "down".to_string()));
+                    let candidate_side = if side == "up" { "Yes" } else { "No" };
+                    let relative_rebound_bps = shadow_assessment.rebound_bps;
+                    let relative_rebound_ok = relative_rebound_bps >= cfg.comeback.rebound_min_bps
+                        && ask - *shadow_low >= cfg.comeback.rebound_min_absolute;
+                    let v2_execution = hongmeng::assess_execution(
+                        candidate_side, up_book, down_book,
+                        shadow_threshold.unwrap_or(cfg.comeback.price_cap), now, cb_execution_cfg,
+                    );
                     let shadow_key = (w.end_ts, w.underlying.clone(), side.clone());
                     let previous = cb_shadow_last.get(&shadow_key).copied();
                     if comeback_shadow::should_sample(
@@ -1949,6 +1977,50 @@ async fn main() -> Result<()> {
                         };
                         let direction = shared_direction.direction().map(|d| d.as_str().to_string());
                         let direction_aligned = shared_direction.direction().map(|d| d.as_str() == side);
+                        let (v2_price, v2_notional, v2_shares, v2_bucket, v2_reason, v2_parity) = match &v2_execution {
+                            hongmeng::ExecutionDecision::Eligible { plan, price_bucket, parity_residual } => (
+                                Some(plan.vwap), Some(plan.notional_usdc), Some(plan.shares),
+                                price_bucket.as_str(), "v2_execution_quality_pass", Some(*parity_residual),
+                            ),
+                            hongmeng::ExecutionDecision::Skip { price_bucket, reason } =>
+                                (None, None, None, price_bucket.as_str(), *reason, None),
+                        };
+                        let v2_eligible = matches!(v2_execution, hongmeng::ExecutionDecision::Eligible { .. })
+                            && relative_rebound_ok && shadow_orderflow && direction_aligned == Some(true);
+                        let v2_observation = StrategyShadowObservation {
+                            strategy: "comeback_v2".into(), window_end_ts: w.end_ts, underlying: w.underlying.clone(),
+                            condition_id: cond.clone(), observed_ts: now,
+                            up_ask: up_book.and_then(|snapshot| snapshot.asks.first().map(|(p, _)| *p)),
+                            down_ask: down_book.and_then(|snapshot| snapshot.asks.first().map(|(p, _)| *p)),
+                            reference_price: w.reference_price, observed_price: oracle_price,
+                            data_quality: shared_direction.reason().to_string(),
+                            features_json: serde_json::json!({
+                                "price_bucket": v2_bucket, "planned_vwap": v2_price,
+                                "planned_notional_usdc": v2_notional, "planned_shares": v2_shares,
+                                "parity_residual": v2_parity, "running_low": *shadow_low,
+                                "relative_rebound_bps": relative_rebound_bps,
+                                "relative_rebound_ok": relative_rebound_ok,
+                                "orderflow_confirmed": shadow_orderflow,
+                                "direction_aligned": direction_aligned,
+                                "legacy_p15_feature": shadow_threshold,
+                                "v2_execution_reason": v2_reason,
+                            }).to_string(),
+                        };
+                        if let Ok(v2_observation_id) = store.insert_strategy_shadow_observation(&v2_observation) {
+                            let v2_decision = StrategyShadowDecision {
+                                observation_id: v2_observation_id, strategy: "comeback_v2".into(),
+                                window_end_ts: w.end_ts, underlying: w.underlying.clone(), candidate: "rebound_v2".into(),
+                                candidate_side: Some(candidate_side.to_string()), intended_price: v2_price,
+                                intended_usdc: v2_notional, eligible: v2_eligible,
+                                reason: format!("{v2_reason};relative_rebound_ok={relative_rebound_ok};orderflow={shadow_orderflow};direction_aligned={:?}", direction_aligned),
+                                decided_ts: now,
+                            };
+                            if let Err(e) = store.insert_strategy_shadow_decision(&v2_decision) {
+                                tracing::warn!("comeback v2 shadow decision write failed: {e}");
+                            }
+                        } else {
+                            tracing::warn!("comeback v2 shadow observation write failed");
+                        }
                         let observation = ComebackObservation {
                             window_end_ts: w.end_ts,
                             underlying: w.underlying.clone(),
@@ -2002,7 +2074,7 @@ async fn main() -> Result<()> {
 
                     // 非影子兼容分支保留旧直接下单实现；配置默认与主配置均为 shadow_only，
                     // 因此赢家 P15 不再授权开仓，且本事件会继续流入 sweep。
-                    if !cfg.comeback.shadow_only {
+                    if !cfg.comeback.shadow_only && v2_eligible {
                     // (3) 止血:只买 up。down 方向仅 update_lowest(阈值需 winner 视角)不交易,
                     //     但策略 D 例外(每路独立):某路连胜中断激活后,down 跌入深跌区(<=max_ask)
                     //     时该路买 down shares 股(顺势追反转)。每路各自 marker(CMDA/CMDAS/...)。
@@ -2516,11 +2588,17 @@ async fn main() -> Result<()> {
                                     "comeback settle {} end={} winner={} labeled_shadow_observations={rows}",
                                     w.underlying, w.end_ts, winner_side,
                                 ),
-                                Err(e) => tracing::warn!(
-                                    "comeback shadow label failed {} end={}: {e}",
-                                    w.underlying, w.end_ts,
-                                ),
-                            }
+                                                            Err(e) => tracing::warn!(
+                                "comeback shadow label failed {} end={}: {e}",
+                                w.underlying, w.end_ts,
+                            ),
+                        }
+                        if let Err(e) = store.label_strategy_shadow_window(
+                            "comeback_v2", &w.underlying, w.end_ts, &winner_side, now,
+                        ) {
+                            tracing::warn!("comeback v2 shadow label failed {} end={}: {e}", w.underlying, w.end_ts);
+                        }
+
                         }
                         // 结算后退役旧窗口 tracker(释放内存:该期已结算,tracker 不再需要)。
                         recorder.evict(w.end_ts);
